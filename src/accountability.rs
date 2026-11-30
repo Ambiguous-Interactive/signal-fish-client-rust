@@ -659,11 +659,12 @@ impl DeliveryAccountability {
             self.unadvised_unsupported_gap = unsupported_gap;
         }
         self.counters = Some(report.per_class);
-        for (index, gap) in report.gaps.iter().enumerate() {
-            let already_retired = report.gaps.iter().take(index).any(|previous| {
-                previous.from_player == gap.from_player && previous.epoch == gap.epoch
-            });
-            if already_retired {
+        for gap in &report.gaps {
+            let key = (gap.from_player, gap.epoch);
+            // `report_ranges` is already allocated by validation. Removing a
+            // key on its first report occurrence preserves the old per-gap
+            // retirement order without a second set or a quadratic scan.
+            if report_ranges.remove(&key).is_none() {
                 continue;
             }
             #[cfg(test)]
