@@ -77,6 +77,10 @@ pub struct DeliveryAccountability {
     unadvised_unsupported_gap: Option<DeliveryGap>,
     counters: Option<DeliveryCountersByClass>,
     last_relay_stats: Option<RelayStatsSnapshot>,
+    #[cfg(test)]
+    report_sort_passes: usize,
+    #[cfg(test)]
+    report_retire_passes: usize,
 }
 
 impl Default for DeliveryAccountability {
@@ -97,6 +101,10 @@ impl DeliveryAccountability {
             unadvised_unsupported_gap: None,
             counters: None,
             last_relay_stats: None,
+            #[cfg(test)]
+            report_sort_passes: 0,
+            #[cfg(test)]
+            report_retire_passes: 0,
         }
     }
 
@@ -630,9 +638,20 @@ impl DeliveryAccountability {
                 .entry((gap.from_player, gap.epoch))
                 .or_default();
             gaps.push(gap.clone());
-            // Ties are impossible: equal `from_seq` ranges overlap and were
-            // already rejected, so the unstable sort is fully deterministic.
-            gaps.sort_unstable_by_key(|candidate| candidate.from_seq);
+        }
+        // `report_ranges` already holds one entry per sender/epoch from
+        // validation, so reuse its keys instead of allocating a second group
+        // map. Each affected pending list is sorted once.
+        for key in report_ranges.keys() {
+            #[cfg(test)]
+            {
+                self.report_sort_passes = self.report_sort_passes.saturating_add(1);
+            }
+            if let Some(gaps) = self.pending_gaps.get_mut(key) {
+                // Ties are impossible: equal `from_seq` ranges overlap and were
+                // already rejected, so the unstable sort is fully deterministic.
+                gaps.sort_unstable_by_key(|candidate| candidate.from_seq);
+            }
         }
         if unsupported_gap.is_some() {
             // Arm causality from an unsupported-format range regardless of its
@@ -641,6 +660,17 @@ impl DeliveryAccountability {
         }
         self.counters = Some(report.per_class);
         for gap in &report.gaps {
+            let key = (gap.from_player, gap.epoch);
+            // `report_ranges` is already allocated by validation. Removing a
+            // key on its first report occurrence preserves the old per-gap
+            // retirement order without a second set or a quadratic scan.
+            if report_ranges.remove(&key).is_none() {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.report_retire_passes = self.report_retire_passes.saturating_add(1);
+            }
             self.try_retire_departed(gap.from_player, gap.epoch)?;
         }
         Ok(())
@@ -1313,6 +1343,64 @@ mod tests {
             to_seq,
             reason: DeliveryGapReason::LatestSuperseded,
         }
+    }
+
+    #[test]
+    fn report_batches_sort_and_retirement_per_sender_epoch() {
+        let sender_a = id(1);
+        let sender_b = id(2);
+        let sender_c = id(3);
+        let sender_d = id(4);
+        let mut state = DeliveryAccountability::default();
+        for sender in [sender_a, sender_b] {
+            state.note_player_joined(&player_at(sender, 1, 0)).unwrap();
+            state
+                .record_game_data(sender, Some(1), Some(1), None, None)
+                .unwrap();
+            state.note_player_joined(&player_at(sender, 2, 0)).unwrap();
+            state
+                .record_game_data(sender, Some(1), Some(2), None, None)
+                .unwrap();
+        }
+        for sender in [sender_c, sender_d] {
+            state.note_player_joined(&player_at(sender, 1, 0)).unwrap();
+            state
+                .record_game_data(sender, Some(1), Some(1), None, None)
+                .unwrap();
+        }
+        let mut per_class = counters(0);
+        per_class.latest.superseded = 2;
+        per_class.latest.dropped_full = 2;
+        per_class.volatile.dropped = 2;
+        per_class.reliable.unsupported_format = 2;
+        let gap = |sender, epoch, from_seq, to_seq, reason| DeliveryGap {
+            from_player: sender,
+            epoch,
+            from_seq,
+            to_seq,
+            reason,
+        };
+        let gaps = vec![
+            gap(sender_a, 2, 2, 2, DeliveryGapReason::LatestSuperseded),
+            gap(sender_a, 2, 4, 4, DeliveryGapReason::LatestDroppedFull),
+            gap(sender_b, 2, 2, 2, DeliveryGapReason::LatestSuperseded),
+            gap(sender_b, 2, 4, 4, DeliveryGapReason::LatestDroppedFull),
+            gap(sender_c, 1, 2, 2, DeliveryGapReason::VolatileDropped),
+            gap(sender_c, 1, 4, 4, DeliveryGapReason::UnsupportedFormat),
+            gap(sender_d, 1, 2, 2, DeliveryGapReason::VolatileDropped),
+            gap(sender_d, 1, 4, 4, DeliveryGapReason::UnsupportedFormat),
+        ];
+        state
+            .record_report(&DeliveryReportPayload { per_class, gaps })
+            .unwrap();
+        assert_eq!(
+            state.report_sort_passes, 4,
+            "each sender/epoch sorts once per report"
+        );
+        assert_eq!(
+            state.report_retire_passes, 4,
+            "each sender/epoch retires once per report"
+        );
     }
 
     #[test]
