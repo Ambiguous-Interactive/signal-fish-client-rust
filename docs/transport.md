@@ -94,7 +94,7 @@ datagram protocol, or a server-authentication mechanism. `TransportFrame` carrie
 no source address or peer identity, so the client attributes every yielded
 frame to that server. The built-in transports connect to the server's
 WebSocket endpoint, and the pinned Server 0.9.1
-[AsyncAPI contract](https://github.com/Ambiguous-Interactive/signal-fish-server/blob/24a5d10b9e1700cdbef24f05dfe7fe1f0719ac3d/spec/signal-fish-protocol.asyncapi.yaml)
+[AsyncAPI contract](https://raw.githubusercontent.com/Ambiguous-Interactive/signal-fish-server/24a5d10b9e1700cdbef24f05dfe7fe1f0719ac3d/spec/signal-fish-protocol.asyncapi.yaml)
 defines one bidirectional WebSocket channel for signaling and relayed
 `GameData`. Its room service
 [accepts but ignores `JoinRoom.relay_transport`](https://github.com/Ambiguous-Interactive/signal-fish-server/blob/24a5d10b9e1700cdbef24f05dfe7fe1f0719ac3d/src/server/room_service.rs#L452-L468),
