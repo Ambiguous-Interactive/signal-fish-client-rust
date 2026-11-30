@@ -632,23 +632,26 @@ impl DeliveryAccountability {
                 "delivery accountability violation: loss counter deltas {counter_deltas:?} do not match exact gap units {causal_counts:?}"
             ));
         }
-        let mut grouped: BTreeMap<(PlayerId, u32), Vec<&DeliveryGap>> = BTreeMap::new();
         for gap in &report.gaps {
-            grouped
+            let gaps = self
+                .pending_gaps
                 .entry((gap.from_player, gap.epoch))
-                .or_default()
-                .push(gap);
+                .or_default();
+            gaps.push(gap.clone());
         }
-        for ((player, epoch), added) in &grouped {
+        // `report_ranges` already holds one entry per sender/epoch from
+        // validation, so reuse its keys instead of allocating a second group
+        // map. Each affected pending list is sorted once.
+        for key in report_ranges.keys() {
             #[cfg(test)]
             {
                 self.report_sort_passes = self.report_sort_passes.saturating_add(1);
             }
-            let gaps = self.pending_gaps.entry((*player, *epoch)).or_default();
-            gaps.extend(added.iter().map(|gap| (*gap).clone()));
-            // Ties are impossible: equal `from_seq` ranges overlap and were
-            // already rejected, so the unstable sort is fully deterministic.
-            gaps.sort_unstable_by_key(|candidate| candidate.from_seq);
+            if let Some(gaps) = self.pending_gaps.get_mut(key) {
+                // Ties are impossible: equal `from_seq` ranges overlap and were
+                // already rejected, so the unstable sort is fully deterministic.
+                gaps.sort_unstable_by_key(|candidate| candidate.from_seq);
+            }
         }
         if unsupported_gap.is_some() {
             // Arm causality from an unsupported-format range regardless of its
@@ -656,12 +659,12 @@ impl DeliveryAccountability {
             self.unadvised_unsupported_gap = unsupported_gap;
         }
         self.counters = Some(report.per_class);
-        for (player, epoch) in grouped.keys() {
+        for key in report_ranges.keys() {
             #[cfg(test)]
             {
                 self.report_retire_passes = self.report_retire_passes.saturating_add(1);
             }
-            self.try_retire_departed(*player, *epoch)?;
+            self.try_retire_departed(key.0, key.1)?;
         }
         Ok(())
     }
