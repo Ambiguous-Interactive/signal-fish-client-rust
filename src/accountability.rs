@@ -659,12 +659,18 @@ impl DeliveryAccountability {
             self.unadvised_unsupported_gap = unsupported_gap;
         }
         self.counters = Some(report.per_class);
-        for key in report_ranges.keys() {
+        for (index, gap) in report.gaps.iter().enumerate() {
+            let already_retired = report.gaps.iter().take(index).any(|previous| {
+                previous.from_player == gap.from_player && previous.epoch == gap.epoch
+            });
+            if already_retired {
+                continue;
+            }
             #[cfg(test)]
             {
                 self.report_retire_passes = self.report_retire_passes.saturating_add(1);
             }
-            self.try_retire_departed(key.0, key.1)?;
+            self.try_retire_departed(gap.from_player, gap.epoch)?;
         }
         Ok(())
     }
