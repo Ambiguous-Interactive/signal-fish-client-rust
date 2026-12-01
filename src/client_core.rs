@@ -6277,18 +6277,25 @@ mod tests {
     /// the server now excludes, without narrowing valid unicast or DNS names.
     #[test]
     fn direct_endpoint_aliases_match_server_group_and_unspecified_boundaries() {
+        // Every numeric zero spelling in every one-to-four-component alias,
+        // with and without the DNS root dot, matching server #1658.
+        for components in 1..=4 {
+            for zero in ["0", "00", "000", "0x0", "0X000"] {
+                let host = vec![zero; components].join(".");
+                for host in [host.clone(), format!("{host}.")] {
+                    assert!(
+                        !direct_host_is_usable(&host),
+                        "server-excluded Direct endpoint {host:?} must be unusable"
+                    );
+                }
+            }
+        }
+
         for host in [
-            // Unspecified IPv4 literals and numeric aliases.
-            "0.0.0.0",
-            "0",
-            "00",
-            "000",
-            "0x0",
-            "0X000",
+            // Mixed numeric zero and mapped IPv4 forms.
             "0x0.00.0.0X0",
             "0.0x0",
             "0x0.0.0.0",
-            "0.0.0.0.",
             // Unspecified IPv6 and mapped IPv4 forms.
             "::",
             "::0000",
