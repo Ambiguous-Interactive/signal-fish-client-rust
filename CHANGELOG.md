@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RoomOperationPending`. The frame still surfaces as a `ProtocolViolation`;
   membership is unchanged and the failed operation may be retried. Wrong-kind,
   forged, mismatched-ID, and wrong-identity answers stay fenced. (#307)
+- Direct session plans now reject unspecified, multicast, limited-broadcast,
+  and numeric alias endpoints, including IPv4-mapped IPv6 forms, matching the
+  server's host-election boundary. Relay fallback and valid DNS or unicast
+  targets are unchanged. (#301)
 
 ## [0.14.0] - 2026-09-18
 
