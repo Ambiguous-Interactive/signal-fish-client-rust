@@ -521,9 +521,12 @@ The client accepts only the server's four canonical combinations:
 `relay + relay`, `host + direct`, `host + webrtc`, and `mesh + webrtc`.
 It also checks the required/forbidden host, direct-endpoint, peer, and ICE
 fields, rejects self/duplicate/non-room peers, and validates direct host/port
-syntax before replacing the prior plan. A rejected plan emits
-`ProtocolViolation` and leaves the previous plan intact. The client always
-obeys each accepted peer's server-assigned `initiate` value verbatim.
+syntax before replacing the prior plan. Direct endpoints also reject
+unspecified, multicast, limited-broadcast, and numeric alias spellings,
+including IPv4-mapped IPv6 forms, matching the server's host-election boundary.
+A rejected plan emits `ProtocolViolation` and leaves the previous plan intact.
+The client always obeys each accepted peer's server-assigned `initiate` value
+verbatim.
 
 ---
 

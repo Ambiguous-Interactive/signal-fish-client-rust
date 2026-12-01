@@ -2977,10 +2977,24 @@ fn direct_host_is_usable(host: &str) -> bool {
 
     let hostname = host.strip_suffix('.').unwrap_or(host);
     if let Ok(address) = hostname.parse::<IpAddr>() {
-        return hostname == host && !address.is_unspecified();
+        // A trailing root dot is DNS syntax, not IP-literal syntax. Reject the
+        // ambiguous form instead of letting an unusable IP masquerade as a
+        // syntactically valid absolute DNS name.
+        let unusable = match address {
+            IpAddr::V4(address) => is_unusable_ipv4_address(address),
+            IpAddr::V6(address) => {
+                address.is_unspecified()
+                    || address.is_multicast()
+                    || address
+                        .to_ipv4_mapped()
+                        .is_some_and(is_unusable_ipv4_address)
+            }
+        };
+        return hostname == host && !unusable;
     }
 
-    !hostname.is_empty()
+    !is_unusable_ipv4_alias(hostname)
+        && !hostname.is_empty()
         && hostname.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -2996,6 +3010,84 @@ fn direct_host_is_usable(host: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+fn is_unusable_ipv4_address(address: std::net::Ipv4Addr) -> bool {
+    address.is_unspecified() || address.is_multicast() || address.is_broadcast()
+}
+
+/// Interpret the WHATWG numeric IPv4 forms the server excludes from host
+/// election. A numeric alias is only unusable when it resolves to an
+/// unspecified, multicast, or limited-broadcast address; loopback and other
+/// unicast aliases remain valid Direct targets.
+fn is_unusable_ipv4_alias(hostname: &str) -> bool {
+    parse_ipv4_alias(hostname).is_some_and(is_unusable_ipv4_address)
+}
+
+fn parse_ipv4_alias(hostname: &str) -> Option<std::net::Ipv4Addr> {
+    let mut numbers = Vec::new();
+    for part in hostname.split('.') {
+        if numbers.len() >= 4 {
+            return None;
+        }
+        numbers.push(parse_ipv4_number(part)?);
+    }
+
+    let last = *numbers.last()?;
+    let part_count = numbers.len();
+    if numbers
+        .iter()
+        .take(part_count.saturating_sub(1))
+        .any(|number| *number > u32::from(u8::MAX))
+    {
+        return None;
+    }
+    let last_limit = match part_count {
+        1 => u64::from(u32::MAX),
+        2 => 0x00FF_FFFF,
+        3 => 0x0000_FFFF,
+        4 => 0x0000_00FF,
+        _ => return None,
+    };
+    if u64::from(last) > last_limit {
+        return None;
+    }
+
+    let mut address = u64::from(last);
+    for (index, number) in numbers
+        .iter()
+        .take(part_count.saturating_sub(1))
+        .enumerate()
+    {
+        let remaining = 3usize.saturating_sub(index);
+        let shift = u32::try_from(remaining).ok()?.checked_mul(8)?;
+        address = address.checked_add(u64::from(*number).checked_shl(shift)?)?;
+    }
+    Some(std::net::Ipv4Addr::from(u32::try_from(address).ok()?))
+}
+
+/// Parse one WHATWG IPv4 component: decimal, `0x` hexadecimal, or a leading
+/// zero octal form. Empty digit runs and digits outside the radix are not
+/// numeric aliases, so the caller falls back to DNS syntax.
+fn parse_ipv4_number(part: &str) -> Option<u32> {
+    let (digits, radix) =
+        if let Some(digits) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            (digits, 16)
+        } else if part.len() > 1 && part.starts_with('0') {
+            (part.strip_prefix('0')?, 8)
+        } else {
+            (part, 10)
+        };
+    if digits.is_empty() {
+        return None;
+    }
+
+    let mut value = 0_u32;
+    for byte in digits.bytes() {
+        let digit = char::from(byte).to_digit(radix)?;
+        value = value.checked_mul(radix)?.checked_add(digit)?;
+    }
+    Some(value)
 }
 
 #[cfg(test)]
@@ -6178,6 +6270,223 @@ mod tests {
             assert_eq!(core.session_peers, peers_before);
             assert_eq!(core.snapshot().session_transport, transport_before);
         }
+    }
+
+    /// Server #1658/#1663: Direct endpoints must reject the same numeric
+    /// unspecified, multicast, and limited-broadcast forms in every spelling
+    /// the server now excludes, without narrowing valid unicast or DNS names.
+    #[test]
+    fn direct_endpoint_aliases_match_server_group_and_unspecified_boundaries() {
+        for host in [
+            // Unspecified IPv4 literals and numeric aliases.
+            "0.0.0.0",
+            "0",
+            "00",
+            "000",
+            "0x0",
+            "0X000",
+            "0x0.00.0.0X0",
+            "0.0x0",
+            "0x0.0.0.0",
+            "0.0.0.0.",
+            // Unspecified IPv6 and mapped IPv4 forms.
+            "::",
+            "::0000",
+            "::ffff:0.0.0.0",
+            "::ffff:0:0",
+            "0:0:0:0:0:ffff:0:0",
+            "::0.0.0.0",
+            // Multicast and limited-broadcast literals.
+            "224.0.0.1",
+            "239.255.255.255",
+            "255.255.255.255",
+            "ff02::1",
+            "ff0e::1",
+            "::ffff:224.0.0.1",
+            "::ffff:255.255.255.255",
+            // Numeric multicast/broadcast aliases.
+            "224.1",
+            "239.65535",
+            "4009754625",
+            "4294967295",
+            "0xef000001",
+            "0XFFFFFFFF",
+            "0357.0.0.1",
+            "037777777777",
+            "0xef.0.1",
+            "255.0xffffff",
+            "239.1.",
+        ] {
+            assert!(
+                !direct_host_is_usable(host),
+                "server-excluded Direct endpoint {host:?} must be unusable"
+            );
+        }
+
+        for host in [
+            // Unicast literals and numeric aliases remain valid.
+            "223.255.255.255",
+            "240.0.0.1",
+            "4026531841",
+            "192.0.2.255",
+            "127.1",
+            "0x7f000001",
+            "2130706433",
+            "::1",
+            "2001:db8::1",
+            "::ffff:192.0.2.1",
+            "::ffff:c000:20a",
+            "::192.0.2.10",
+            // DNS-looking names are not numeric aliases.
+            "host.example",
+            "host.example.",
+            "0.example",
+            "host.0",
+            "0x0.example",
+            "0.0.0.0.example",
+            "0.0.0.0.0",
+            "0x",
+            "0X",
+            "0x.0",
+            "0XHost",
+            "123abc",
+        ] {
+            assert!(
+                direct_host_is_usable(host),
+                "usable Direct endpoint {host:?} must retain its spelling"
+            );
+        }
+    }
+
+    /// #301: the server's Relay fallback for an unusable host is accepted,
+    /// a later usable Direct host applies exactly, and the previous Direct
+    /// generation is retired. A server bug that still sends the alias as a
+    /// Direct endpoint is rejected without changing the applied plan.
+    #[test]
+    fn direct_alias_replan_accepts_relay_and_applies_the_usable_successor() {
+        let generation_a = SessionGeneration::from_u128(10);
+        let generation_b = SessionGeneration::from_u128(11);
+        let generation_c = SessionGeneration::from_u128(12);
+        let mut core = v3_room(ProtocolViolationPolicy::Observe);
+
+        let mut initial = plan(Topology::Host, TransportKind::Direct);
+        initial.generation = Some(generation_a);
+        initial.host = Some(PlayerId::from_u128(PEER));
+        initial.direct_endpoint = Some(DirectEndpoint {
+            host: "192.0.2.10".into(),
+            port: 7_777,
+        });
+        let outcome = process(&mut core, ServerMessage::SessionPlan(Box::new(initial)));
+        assert!(matches!(
+            outcome.events.as_slice(),
+            [SignalFishEvent::SessionPlan {
+                generation: Some(generation),
+                topology: Topology::Host,
+                transport: TransportKind::Direct,
+                host: Some(host),
+                direct_endpoint: Some(DirectEndpoint { host: endpoint, port: 7_777 }),
+                peers,
+                ..
+            }] if *generation == generation_a
+                && *host == PlayerId::from_u128(PEER)
+                && endpoint == "192.0.2.10"
+                && peers.iter().map(|peer| peer.player_id).collect::<Vec<_>>()
+                    == vec![PlayerId::from_u128(PEER)]
+        ));
+        let initial_snapshot = core.snapshot();
+        assert_eq!(initial_snapshot.session_generation, Some(generation_a));
+        assert_eq!(initial_snapshot.session_topology, Some(Topology::Host));
+        assert_eq!(
+            initial_snapshot.session_transport,
+            Some(TransportKind::Direct)
+        );
+
+        let mut alias = plan(Topology::Host, TransportKind::Direct);
+        alias.generation = Some(generation_b);
+        alias.host = Some(PlayerId::from_u128(PEER));
+        alias.direct_endpoint = Some(DirectEndpoint {
+            host: "0".into(),
+            port: 7_777,
+        });
+        let before_alias = core.snapshot();
+        let peers_before_alias = core.session_peers.clone();
+        let outcome = process(&mut core, ServerMessage::SessionPlan(Box::new(alias)));
+        assert_lifecycle_violation(&outcome);
+        assert_eq!(core.snapshot(), before_alias);
+        assert_eq!(core.session_peers, peers_before_alias);
+        assert!(!core.retired_session_generations.contains(&generation_a));
+
+        let mut relay = plan(Topology::Relay, TransportKind::Relay);
+        relay.generation = Some(generation_b);
+        let outcome = process(&mut core, ServerMessage::SessionPlan(Box::new(relay)));
+        assert!(matches!(
+            outcome.events.as_slice(),
+            [SignalFishEvent::SessionPlan {
+                generation: Some(generation),
+                topology: Topology::Relay,
+                transport: TransportKind::Relay,
+                host: None,
+                direct_endpoint: None,
+                peers,
+                ..
+            }] if *generation == generation_b && peers.is_empty()
+        ));
+        assert_eq!(core.snapshot().session_generation, Some(generation_b));
+        assert_eq!(core.snapshot().session_topology, Some(Topology::Relay));
+        assert_eq!(
+            core.snapshot().session_transport,
+            Some(TransportKind::Relay)
+        );
+        assert!(core.session_peers.is_empty());
+        assert!(core.retired_session_generations.contains(&generation_a));
+
+        let stale = process(
+            &mut core,
+            ServerMessage::Signal {
+                from: PlayerId::from_u128(PEER),
+                generation: Some(generation_a),
+                signal: serde_json::json!({"Offer": "stale-direct"}),
+            },
+        );
+        assert!(stale.events.is_empty());
+        assert!(!stale.disconnect);
+
+        let mut successor = plan(Topology::Host, TransportKind::Direct);
+        successor.generation = Some(generation_c);
+        successor.host = Some(PlayerId::from_u128(PEER));
+        successor.direct_endpoint = Some(DirectEndpoint {
+            host: "198.51.100.7".into(),
+            port: 9_001,
+        });
+        successor.peers = vec![peer(PEER)];
+        let outcome = process(&mut core, ServerMessage::SessionPlan(Box::new(successor)));
+        assert!(matches!(
+            outcome.events.as_slice(),
+            [SignalFishEvent::SessionPlan {
+                generation: Some(generation),
+                topology: Topology::Host,
+                transport: TransportKind::Direct,
+                host: Some(host),
+                direct_endpoint: Some(DirectEndpoint { host: endpoint, port: 9_001 }),
+                peers,
+                ..
+            }] if *generation == generation_c
+                && *host == PlayerId::from_u128(PEER)
+                && endpoint == "198.51.100.7"
+                && peers.iter().map(|peer| peer.player_id).collect::<Vec<_>>()
+                    == vec![PlayerId::from_u128(PEER)]
+        ));
+        assert_eq!(core.snapshot().session_generation, Some(generation_c));
+        assert_eq!(core.snapshot().session_topology, Some(Topology::Host));
+        assert_eq!(
+            core.snapshot().session_transport,
+            Some(TransportKind::Direct)
+        );
+        assert!(core.retired_session_generations.contains(&generation_b));
+        assert_eq!(
+            core.session_peers,
+            HashSet::from([PlayerId::from_u128(PEER)])
+        );
     }
 
     #[test]
