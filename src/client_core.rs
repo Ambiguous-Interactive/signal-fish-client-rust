@@ -162,8 +162,12 @@ impl FrameOutcome {
 /// `PromoteToMesh` has no top-level face: its fresh plan already arrived as a
 /// `SessionPlan`, and the correlated result only settles the pending operation
 /// and reports the generation to the caller.
+#[allow(clippy::large_enum_variant)]
 enum NormalizedRoomMessage {
-    Message(Box<ServerMessage>),
+    // Boxing the common message path would add one allocation to every
+    // inbound frame, including high-rate GameData, for a short-lived local
+    // value; the stack size is bounded and this enum never escapes.
+    Message(ServerMessage),
     Failed {
         reason: String,
         error_code: Option<crate::ErrorCode>,
@@ -1112,7 +1116,7 @@ impl ClientCore {
             return outcome;
         }
         let server_msg = match self.normalize_room_operation_result(server_msg) {
-            Ok(NormalizedRoomMessage::Message(message)) => *message,
+            Ok(NormalizedRoomMessage::Message(message)) => message,
             Ok(NormalizedRoomMessage::Failed { reason, error_code }) => {
                 self.clear_pending_operation_after_correlated_failure();
                 outcome
@@ -1360,7 +1364,7 @@ impl ClientCore {
                     server_message_name(&message)
                 ));
             }
-            return Ok(NormalizedRoomMessage::Message(Box::new(message)));
+            return Ok(NormalizedRoomMessage::Message(message));
         };
 
         if !self.room_operation_ids {
@@ -1391,7 +1395,7 @@ impl ClientCore {
                 Ok(NormalizedRoomMessage::SessionPromoted { generation })
             }
             result => match result.into_server_message() {
-                Ok(message) => Ok(NormalizedRoomMessage::Message(Box::new(message))),
+                Ok(message) => Ok(NormalizedRoomMessage::Message(message)),
                 Err((reason, error_code)) => {
                     Ok(NormalizedRoomMessage::Failed { reason, error_code })
                 }

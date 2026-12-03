@@ -1777,10 +1777,8 @@ impl SignalFishClient {
     ///
     /// This is opt-in and additive. The server publishes one fresh
     /// per-recipient [`SessionPlan`](SignalFishEvent::SessionPlan) generation
-    /// and answers with
-    /// [`SignalFishEvent::SessionPromoted`](crate::event::SignalFishEvent::SessionPromoted);
-    /// a refusal is the correlated
-    /// [`SignalFishEvent::RoomOperationFailed`](crate::event::SignalFishEvent::RoomOperationFailed).
+    /// and answers with [`SignalFishEvent::SessionPromoted`]; a refusal is the
+    /// correlated [`SignalFishEvent::RoomOperationFailed`].
     /// Apply the fresh plan and retire superseded pairs exactly as for any
     /// other replacement plan; relay delivery stays available throughout.
     ///
