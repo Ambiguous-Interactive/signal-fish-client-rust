@@ -1773,6 +1773,33 @@ impl SignalFishClient {
         self.send_operation(ClientOperation::ProvideConnectionInfo(connection_info))
     }
 
+    /// Ask a finalized relay-floor room to promote to mesh + WebRTC.
+    ///
+    /// This is opt-in and additive. The server publishes one fresh
+    /// per-recipient [`SessionPlan`](SignalFishEvent::SessionPlan) generation
+    /// and answers with
+    /// [`SignalFishEvent::SessionPromoted`](crate::event::SignalFishEvent::SessionPromoted);
+    /// a refusal is the correlated
+    /// [`SignalFishEvent::RoomOperationFailed`](crate::event::SignalFishEvent::RoomOperationFailed).
+    /// Apply the fresh plan and retire superseded pairs exactly as for any
+    /// other replacement plan; relay delivery stays available throughout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignalFishError::RoomOperationIdsUnsupported`] unless the
+    /// connection negotiated protocol v3 and the `room_operation_ids`
+    /// capability,
+    /// [`SignalFishError::NotAuthenticated`] before authentication,
+    /// [`SignalFishError::NotInRoom`] or
+    /// [`SignalFishError::WrongRoomRole`] outside a seated player role,
+    /// [`SignalFishError::RoomOperationPending`] during another room
+    /// transition, [`SignalFishError::NotConnected`] if the transport has
+    /// closed, or [`SignalFishError::SendBufferFull`] if the outgoing command
+    /// queue is full (the message is **not** queued).
+    pub fn promote_to_mesh(&mut self) -> Result<()> {
+        self.send_operation(ClientOperation::PromoteToMesh)
+    }
+
     /// Reconnect to a room after a disconnection.
     ///
     /// # Errors
@@ -2359,6 +2386,10 @@ impl crate::client_api::SignalFishClientApi for SignalFishClient {
 
     fn provide_connection_info(&mut self, connection_info: ConnectionInfo) -> Result<()> {
         SignalFishClient::provide_connection_info(self, connection_info)
+    }
+
+    fn promote_to_mesh(&mut self) -> Result<()> {
+        SignalFishClient::promote_to_mesh(self)
     }
 
     fn reconnect(
@@ -4093,7 +4124,8 @@ mod tests {
                                 | RoomOperationRequest::SetRoomAccess { .. }
                                 | RoomOperationRequest::BanPlayer { .. }
                                 | RoomOperationRequest::UnbanPlayer { .. }
-                                | RoomOperationRequest::TransferAuthority { .. } => None,
+                                | RoomOperationRequest::TransferAuthority { .. }
+                                | RoomOperationRequest::PromoteToMesh => None,
                             }
                         }
                         _ => None,

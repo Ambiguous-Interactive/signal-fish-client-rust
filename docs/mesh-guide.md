@@ -341,6 +341,23 @@ status (above) is what lets the server make these fallback decisions.
 
 ---
 
+## Relay-to-mesh promotion
+
+A finalized room that settled on the relay floor can promote to mesh + WebRTC
+when every routed seat supports it. Call `promote_to_mesh()` on a protocol-v3
+connection that negotiated `room_operation_ids`:
+
+```rust,ignore
+client.promote_to_mesh()?;
+```
+
+The server sends every member one fresh replacement `SessionPlan` and answers
+the requester with `SignalFishEvent::SessionPromoted { generation }`. A refusal
+arrives as `RoomOperationFailed`. Apply the plan through the normal replacement
+path; relay delivery stays available during negotiation.
+
+---
+
 ## Reconnect behavior
 
 After a reconnect, the server rebuilds the mesh session by re-sending a fresh,

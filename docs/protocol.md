@@ -601,7 +601,7 @@ pub enum ClientMessage { /* ... */ }
 | `Reconnect` | Reconnect to a room after a disconnection. |
 | `JoinAsSpectator` | Join a room as a read-only spectator. |
 | `LeaveSpectator` | Leave spectator mode. |
-| `RoomOperation` | **(negotiated v3)** Wrap one of the five directed room commands with a fresh canonical UUID after `room_operation_ids` is echoed. The wire envelope also carries the upstream authority-only `KickPlayer`/`RegenerateRoomCode` and access-control (`SetRoomAccess`/`BanPlayer`/`UnbanPlayer`/`TransferAuthority`) operations, which this SDK types but never issues. |
+| `RoomOperation` | **(negotiated v3)** Wrap one of the five directed room commands with a fresh canonical UUID after `room_operation_ids` is echoed. The wire envelope also carries the upstream authority-only `KickPlayer`/`RegenerateRoomCode`, access-control (`SetRoomAccess`/`BanPlayer`/`UnbanPlayer`/`TransferAuthority`), and `PromoteToMesh` operations; this SDK issues only the five directed commands and `PromoteToMesh`. |
 | `StartGame` | **(v2)** Explicitly start the game, finalizing the lobby (via `client.start_game()`). |
 | `Signal` | **(v3)** Relay an opaque WebRTC signal to a single peer (via `client.send_signal(...)`). |
 | `TransportStatus` | **(v3)** Report whether a data-path transport is established (via `client.report_transport_status(...)`). |
@@ -690,7 +690,10 @@ safely ignores any of these it doesn't recognize.
 form. After `room_operation_ids` is requested and echoed on v3, `JoinRoom`,
 `LeaveRoom`, `Reconnect`, `JoinAsSpectator`, and `LeaveSpectator` are carried in
 `RoomOperation`; their terminal response arrives in `RoomOperationResult` with
-the identical ID. (The wire envelope also carries the upstream authority-only
+the identical ID. `promote_to_mesh()` uses the same envelope to ask a finalized
+relay-floor room for a fresh mesh + WebRTC generation; its success arrives as
+`SessionPromoted { generation }` and its refusal as `OperationFailed`. (The wire
+envelope also carries the upstream authority-only
 `KickPlayer`/`RegenerateRoomCode` and access-control operations and their
 results; the SDK types them for decoding but issues no moderation or
 access-control operations, and its operation fences never match those

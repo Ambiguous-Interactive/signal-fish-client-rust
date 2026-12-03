@@ -4,7 +4,7 @@ Decoded messages from the Signal Fish server, plus locally generated lifecycle
 and diagnostic events, are surfaced as [`SignalFishEvent`] variants through the
 event receiver returned by [`SignalFishClient::start`].
 
-This page documents all **38 variants** grouped by category, with field
+This page documents all **39 variants** grouped by category, with field
 descriptions and usage examples.
 
 !!! info "Protocol v2 relay + v3 mesh"
@@ -210,6 +210,7 @@ Events related to joining, failing to join, or leaving a room.
 | `RoomJoinFailed` | `reason: String`, `error_code: Option<ErrorCode>` | Failed to join a room. |
 | `RoomLeft` | — | Successfully left the current room. |
 | `RoomOperationFailed` | `reason: String`, `error_code: Option<ErrorCode>` | A UUID-correlated room operation failed without an operation-specific terminal result. The exact pending fence is released. |
+| `SessionPromoted` | `generation: SessionGeneration` | A correlated `PromoteToMesh` succeeded. The matching fresh mesh + WebRTC `SessionPlan` arrived with this generation; the pending fence is released. |
 
 ### `RoomJoined`
 

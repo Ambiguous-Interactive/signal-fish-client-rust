@@ -637,6 +637,25 @@ impl<T: Transport> SignalFishPollingClient<T> {
         self.queue_operation(ClientOperation::ProvideConnectionInfo(connection_info))
     }
 
+    /// Ask a finalized relay-floor room to promote to mesh + WebRTC.
+    ///
+    /// See [`SignalFishClient::promote_to_mesh`](crate::SignalFishClient::promote_to_mesh).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignalFishError::RoomOperationIdsUnsupported`] unless the
+    /// connection negotiated protocol v3 and the `room_operation_ids`
+    /// capability, [`SignalFishError::NotAuthenticated`] before
+    /// authentication, [`SignalFishError::NotInRoom`] or
+    /// [`SignalFishError::WrongRoomRole`] outside a seated player role,
+    /// [`SignalFishError::RoomOperationPending`] during another room
+    /// transition, [`SignalFishError::NotConnected`] if the transport has
+    /// closed, or [`SignalFishError::SendBufferFull`] if the outgoing command
+    /// queue is full (the message is **not** queued).
+    pub fn promote_to_mesh(&mut self) -> Result<()> {
+        self.queue_operation(ClientOperation::PromoteToMesh)
+    }
+
     /// Reconnect to a room after disconnection.
     ///
     /// # Errors
@@ -1570,6 +1589,10 @@ impl<T: Transport> crate::client_api::SignalFishClientApi for SignalFishPollingC
         SignalFishPollingClient::provide_connection_info(self, connection_info)
     }
 
+    fn promote_to_mesh(&mut self) -> Result<()> {
+        SignalFishPollingClient::promote_to_mesh(self)
+    }
+
     fn reconnect(
         &mut self,
         player_id: PlayerId,
@@ -2105,6 +2128,23 @@ mod tests {
         }
     }
 
+    fn prime_correlated_v3_room<T: Transport>(client: &mut SignalFishPollingClient<T>) {
+        let room = finalized_v3_room_incoming(uuid::Uuid::from_u128(7), [])
+            .into_iter()
+            .nth(2)
+            .and_then(|item| item)
+            .expect("v3 room fixture")
+            .expect("valid v3 room fixture");
+        let _ = client
+            .core
+            .process_frame(TransportFrame::Text(authenticated_json_str().into()));
+        let _ = client.core.process_frame(TransportFrame::Text(
+            PROTOCOL_INFO_V3_ROOM_OPERATIONS.into(),
+        ));
+        admit_player_join(client);
+        let _ = client.core.process_frame(TransportFrame::Text(room));
+    }
+
     fn prime_spectator<T: Transport>(client: &mut SignalFishPollingClient<T>) {
         prime_connection(client);
         admit_spectator_join(client);
@@ -2618,6 +2658,7 @@ mod tests {
     // ── Protocol v2/v3: start_game, signaling, negotiation guard ────
 
     const PROTOCOL_INFO_V3: &str = r#"{"type":"ProtocolInfo","data":{"capabilities":[],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"]}}"#;
+    const PROTOCOL_INFO_V3_ROOM_OPERATIONS: &str = r#"{"type":"ProtocolInfo","data":{"capabilities":["room_operation_ids"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"]}}"#;
     // A v2 negotiation omits the version fields entirely (so the bytes stay
     // identical to a v2 server), which deserializes to `protocol_version: None`.
     const PROTOCOL_INFO_V2: &str = r#"{"type":"ProtocolInfo","data":{"capabilities":[],"game_data_formats":["json","message_pack"]}}"#;
@@ -4357,6 +4398,59 @@ mod tests {
         assert_eq!(sent_json["type"], "ProvideConnectionInfo");
         assert_eq!(sent_json["data"]["connection_info"]["host"], "127.0.0.1");
         assert_eq!(sent_json["data"]["connection_info"]["port"], 7777);
+    }
+
+    #[test]
+    fn promote_to_mesh_queues_correlated_operation() {
+        let transport = MockTransport::new();
+        let mut client = SignalFishPollingClient::new(
+            transport,
+            SignalFishConfig::new("test_app_id").enable_v3(),
+        );
+        prime_correlated_v3_room(&mut client);
+        let _ = client.poll(); // flush auth
+
+        client
+            .promote_to_mesh()
+            .expect("promote_to_mesh must succeed on a correlated v3 room");
+        let _ = client.poll();
+
+        let last_sent = client
+            .transport
+            .sent
+            .last()
+            .expect("transport must have at least one sent message");
+        let sent_json: serde_json::Value =
+            serde_json::from_str(last_sent).expect("sent message must be valid JSON");
+        assert_eq!(sent_json["type"], "RoomOperation");
+        assert_eq!(sent_json["data"]["operation"]["type"], "PromoteToMesh");
+        assert!(
+            sent_json["data"]["operation_id"]
+                .as_str()
+                .is_some_and(|id| id.len() == 36),
+            "promotion must use a correlated canonical operation id"
+        );
+    }
+
+    #[test]
+    fn promote_to_mesh_without_the_capability_fails_fast() {
+        let transport = MockTransport::new();
+        let mut client =
+            SignalFishPollingClient::new(transport, SignalFishConfig::new("test_app_id_length"));
+        prime_v3_room(&mut client);
+        let _ = client.poll();
+
+        assert!(matches!(
+            client.promote_to_mesh(),
+            Err(SignalFishError::RoomOperationIdsUnsupported)
+        ));
+        assert!(
+            client.transport.sent.iter().all(|message| {
+                serde_json::from_str::<serde_json::Value>(message)
+                    .is_ok_and(|value| value["data"]["operation"]["type"] != "PromoteToMesh")
+            }),
+            "a refused promotion must not reach the wire"
+        );
     }
 
     #[test]

@@ -498,6 +498,7 @@ impl EventAccumulator {
             // indices.
             SignalFishEvent::Reconnecting { .. } => 36,
             SignalFishEvent::ReconnectAbandoned { .. } => 37,
+            SignalFishEvent::SessionPromoted { .. } => 38,
         };
         let count = self
             .counts

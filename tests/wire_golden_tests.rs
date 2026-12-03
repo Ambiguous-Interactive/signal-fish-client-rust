@@ -607,6 +607,9 @@ fn room_operation_outbound_pin(operation: &RoomOperationRequest) -> &'static str
         RoomOperationRequest::TransferAuthority { .. } => {
             "`access_control_surface_round_trips_with_exact_wire_tokens` (TransferAuthority case)"
         }
+        RoomOperationRequest::PromoteToMesh => {
+            "`promotion_operation_round_trips_with_exact_wire_tokens` (PromoteToMesh case)"
+        }
     }
 }
 
@@ -636,6 +639,10 @@ fn every_outbound_wire_face_has_a_named_pin() {
             operation_id: probe_operation_id(),
             operation: Box::new(RoomOperationRequest::RegenerateRoomCode),
         },
+        ClientMessage::RoomOperation {
+            operation_id: probe_operation_id(),
+            operation: Box::new(RoomOperationRequest::PromoteToMesh),
+        },
     ];
     for message in &messages {
         let _ = client_message_outbound_pin(message);
@@ -645,6 +652,7 @@ fn every_outbound_wire_face_has_a_named_pin() {
         RoomOperationRequest::LeaveRoom,
         RoomOperationRequest::LeaveSpectator,
         RoomOperationRequest::RegenerateRoomCode,
+        RoomOperationRequest::PromoteToMesh,
     ];
     for operation in &operations {
         let _ = room_operation_outbound_pin(operation);

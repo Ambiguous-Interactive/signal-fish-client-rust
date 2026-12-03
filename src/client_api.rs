@@ -48,6 +48,14 @@ pub trait SignalFishClientApi {
     fn request_authority(&mut self, become_authority: bool) -> Result<()>;
     /// Provide peer connection information.
     fn provide_connection_info(&mut self, connection_info: ConnectionInfo) -> Result<()>;
+    /// Ask a finalized relay-floor room to promote to mesh + WebRTC.
+    ///
+    /// Requires negotiated protocol v3 and the `room_operation_ids`
+    /// capability. The correlated answer arrives as
+    /// [`SignalFishEvent::SessionPromoted`](crate::event::SignalFishEvent::SessionPromoted)
+    /// or
+    /// [`SignalFishEvent::RoomOperationFailed`](crate::event::SignalFishEvent::RoomOperationFailed).
+    fn promote_to_mesh(&mut self) -> Result<()>;
     /// Reconnect using a server-issued token.
     fn reconnect(&mut self, player_id: PlayerId, room_id: RoomId, auth_token: String)
         -> Result<()>;

@@ -198,7 +198,8 @@ fn advance_room_command_requirements(json: &str, gate: &mut RoomCommandRequireme
             | RoomOperationResult::RoomAccessUpdated { .. }
             | RoomOperationResult::PlayerBanned { .. }
             | RoomOperationResult::PlayerUnbanned { .. }
-            | RoomOperationResult::AuthorityTransferred { .. } => return,
+            | RoomOperationResult::AuthorityTransferred { .. }
+            | RoomOperationResult::SessionPromoted { .. } => return,
         },
         message => message,
     };
@@ -1961,6 +1962,9 @@ fn canonical_event(event: &SignalFishEvent) -> String {
         } => event_fields!("Error", message, error_code),
         SignalFishEvent::RoomOperationFailed { reason, error_code } => {
             event_fields!("RoomOperationFailed", reason, error_code)
+        }
+        SignalFishEvent::SessionPromoted { generation } => {
+            event_fields!("SessionPromoted", generation)
         }
         SignalFishEvent::Reconnecting {
             attempt,
