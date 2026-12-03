@@ -1125,9 +1125,20 @@ impl ClientCore {
                 return outcome;
             }
             Ok(NormalizedRoomMessage::SessionPromoted { generation }) => {
-                // The authoritative plan already arrived; this result only
-                // settles the operation fence and reports success.
+                // The authoritative plan must already be the applied session;
+                // a result without that plan cannot authorize a mesh caller.
                 self.pending_room_operation = None;
+                if self.snapshot.session_generation != Some(generation) {
+                    self.reject_inbound(
+                        &mut outcome,
+                        format!(
+                            "lifecycle violation: SessionPromoted generation {generation} does not \
+                             match the applied session plan {:?}",
+                            self.snapshot.session_generation
+                        ),
+                    );
+                    return outcome;
+                }
                 outcome
                     .events
                     .push(SignalFishEvent::SessionPromoted { generation });
@@ -4019,9 +4030,53 @@ mod tests {
     }
 
     #[test]
+    fn promotion_result_without_an_applied_plan_is_a_lifecycle_violation() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            ),
+        );
+        assert_lifecycle_violation_containing(&outcome, "does not match the applied session plan");
+        assert!(
+            core.pending_room_operation.is_none(),
+            "a mismatched promotion result must still settle the fence"
+        );
+    }
+
+    #[test]
+    fn promotion_result_with_a_replaced_plan_is_a_lifecycle_violation() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let mut replaced = plan(Topology::Mesh, TransportKind::WebRtc);
+        replaced.generation = Some(SessionGeneration::from_u128(GENERATION + 1));
+        let _ = process(&mut core, ServerMessage::SessionPlan(Box::new(replaced)));
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            ),
+        );
+        assert_lifecycle_violation_containing(&outcome, "does not match the applied session plan");
+        assert!(core.pending_room_operation.is_none());
+    }
+
+    #[test]
     fn duplicate_promotion_result_is_a_lifecycle_violation() {
         let mut core = correlated_room(ProtocolViolationPolicy::Observe);
         let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let _ = process(
+            &mut core,
+            ServerMessage::SessionPlan(Box::new(plan(Topology::Mesh, TransportKind::WebRtc))),
+        );
         let result = || {
             correlated_result(
                 operation_id,
