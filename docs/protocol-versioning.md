@@ -64,8 +64,9 @@ v3 is **purely additive** on v2. It introduces:
 - **Reconnect accountability:** rotating tokens, replay status, sender
   watermarks, and lifecycle epoch/sequence metadata.
 - **New events:** mesh events plus typed delivery reports, relay statistics,
-  graceful-drain advisories, categorized protocol violations, and attributed
-  `RoomOperationFailed` outcomes.
+  graceful-drain advisories, categorized protocol violations, attributed
+  `RoomOperationFailed` outcomes, and correlated `SessionPromoted` promotion
+  successes.
 - **New optional fields** on existing messages: `Authenticate`
   (`protocol_version` / `supported_transports` / `supported_topologies` /
   `requested_capabilities`),

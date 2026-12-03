@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Breaking:** `promote_to_mesh()` on both drivers and the
+  `SignalFishClientApi` trait asks a finalized relay-floor room to promote to
+  mesh + WebRTC through the correlated room-operation envelope. The exhaustive
+  `RoomOperationRequest` adds `PromoteToMesh`, `RoomOperationResult` adds
+  `SessionPromoted { generation }`, `SignalFishEvent` adds `SessionPromoted
+  { generation }`, and `SignalFishError` adds
+  `RoomOperationIdsUnsupported`; add arms to exhaustive matches. The fresh plan
+  arrives as the usual replacement `SessionPlan`, and refusals surface as
+  `RoomOperationFailed`. (#313)
+
 ### Changed
 
 - **Breaking:** `ServerMessage::PlayerReconnected` and

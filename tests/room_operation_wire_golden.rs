@@ -20,9 +20,11 @@ use uuid::Uuid;
 const OPERATION_ID: Uuid = Uuid::from_u128(0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa);
 const PLAYER_ID: Uuid = Uuid::from_u128(0xbbbb_bbbb_bbbb_bbbb_bbbb_bbbb_bbbb_bbbb);
 const ROOM_ID: Uuid = Uuid::from_u128(0xcccc_cccc_cccc_cccc_cccc_cccc_cccc_cccc);
+const GENERATION: Uuid = Uuid::from_u128(0xdddd_dddd_dddd_dddd_dddd_dddd_dddd_dddd);
 const OPERATION_ID_STR: &str = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const PLAYER_ID_STR: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 const ROOM_ID_STR: &str = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+const GENERATION_STR: &str = "dddddddd-dddd-dddd-dddd-dddddddddddd";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -177,6 +179,15 @@ fn correlated_client_operations_have_exact_nested_shapes() {
             },
             json!({"type":"RoomOperation","data":{"operation_id":OPERATION_ID_STR,"operation":{"type":"LeaveSpectator"}}}),
             "82a474797065ad526f6f6d4f7065726174696f6ea46461746182ac6f7065726174696f6e5f6964c410aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa96f7065726174696f6e81a474797065ae4c65617665537065637461746f72",
+        ),
+        (
+            "promote_to_mesh",
+            ClientMessage::RoomOperation {
+                operation_id: OPERATION_ID,
+                operation: Box::new(RoomOperationRequest::PromoteToMesh),
+            },
+            json!({"type":"RoomOperation","data":{"operation_id":OPERATION_ID_STR,"operation":{"type":"PromoteToMesh"}}}),
+            "82a474797065ad526f6f6d4f7065726174696f6ea46461746182ac6f7065726174696f6e5f6964c410aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa96f7065726174696f6e81a474797065ad50726f6d6f7465546f4d657368",
         ),
     ];
 
@@ -386,6 +397,14 @@ fn correlated_server_results_have_exact_nested_shapes() {
             },
             json!({"type":"SpectatorLeft","data":{"room_id":ROOM_ID_STR,"room_code":"ABC123","reason":"voluntary_leave","current_spectators":[]}}),
             "82a474797065b3526f6f6d4f7065726174696f6e526573756c74a46461746182ac6f7065726174696f6e5f6964c410aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6726573756c7482a474797065ad537065637461746f724c656674a46461746184a7726f6f6d5f6964c410cccccccccccccccccccccccccccccccca9726f6f6d5f636f6465a6414243313233a6726561736f6eaf766f6c756e746172795f6c65617665b263757272656e745f737065637461746f727390",
+        ),
+        (
+            "session_promoted",
+            RoomOperationResult::SessionPromoted {
+                generation: GENERATION,
+            },
+            json!({"type":"SessionPromoted","data":{"generation":GENERATION_STR}}),
+            "82a474797065b3526f6f6d4f7065726174696f6e526573756c74a46461746182ac6f7065726174696f6e5f6964c410aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6726573756c7482a474797065af53657373696f6e50726f6d6f746564a46461746181aa67656e65726174696f6ec410dddddddddddddddddddddddddddddddd",
         ),
         (
             "operation_failed",

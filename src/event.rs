@@ -281,6 +281,16 @@ pub enum SignalFishEvent {
         error_code: Option<ErrorCode>,
     },
 
+    /// A correlated relay-to-mesh promotion succeeded.
+    ///
+    /// **Protocol v3 only.** The server already sent every routed member a
+    /// fresh mesh + WebRTC [`SessionPlan`](Self::SessionPlan) with this
+    /// generation. The relay floor stays available during negotiation.
+    SessionPromoted {
+        /// The fresh signaling generation shared by the published plans.
+        generation: SessionGeneration,
+    },
+
     // ── Player presence ─────────────────────────────────────────────
     /// Another player joined the room.
     PlayerJoined {
@@ -659,6 +669,7 @@ impl std::fmt::Debug for SignalFishEvent {
             Self::RoomJoinFailed { .. } => "RoomJoinFailed",
             Self::RoomLeft => "RoomLeft",
             Self::RoomOperationFailed { .. } => "RoomOperationFailed",
+            Self::SessionPromoted { .. } => "SessionPromoted",
             Self::PlayerJoined { .. } => "PlayerJoined",
             Self::PlayerLeft { .. } => "PlayerLeft",
             Self::GameData { .. } => "GameData",

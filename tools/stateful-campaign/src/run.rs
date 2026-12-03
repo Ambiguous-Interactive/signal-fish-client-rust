@@ -129,6 +129,7 @@ pub fn event_name(ev: &SignalFishEvent) -> &'static str {
         SignalFishEvent::RoomJoinFailed { .. } => "RoomJoinFailed",
         SignalFishEvent::RoomLeft => "RoomLeft",
         SignalFishEvent::RoomOperationFailed { .. } => "RoomOperationFailed",
+        SignalFishEvent::SessionPromoted { .. } => "SessionPromoted",
         SignalFishEvent::PlayerJoined { .. } => "PlayerJoined",
         SignalFishEvent::PlayerLeft { .. } => "PlayerLeft",
         SignalFishEvent::GameData { .. } => "GameData",
@@ -1319,6 +1320,14 @@ impl Oracle {
                 phase(self.authenticated)?;
             }
             SignalFishEvent::RoomOperationFailed { .. } => {}
+            SignalFishEvent::SessionPromoted { .. } => {
+                phase(
+                    self.authenticated
+                        && self.membership == Some(Role::Player)
+                        && self.v3
+                        && self.plan_seen,
+                )?;
+            }
             SignalFishEvent::PlayerJoined { .. }
             | SignalFishEvent::PlayerLeft { .. }
             | SignalFishEvent::GameData { .. }

@@ -257,6 +257,18 @@ pub enum SignalFishError {
         mode: &'static str,
     },
 
+    /// Attempted a room operation that requires the server's negotiated
+    /// `room_operation_ids` capability.
+    ///
+    /// The call was **not** queued. Request the capability by enabling the v3
+    /// room-operation surface before connecting; a server that does not
+    /// advertise it cannot answer the correlated envelope.
+    #[error(
+        "operation requires the negotiated room_operation_ids capability; \
+         enable v3 room-operation IDs before connecting"
+    )]
+    RoomOperationIdsUnsupported,
+
     /// No authoritative WebRTC session plan currently authorizes this signal.
     ///
     /// This covers signaling before a plan, targeting self, an unknown or

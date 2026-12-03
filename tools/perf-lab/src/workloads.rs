@@ -498,6 +498,12 @@ impl EventAccumulator {
             // indices.
             SignalFishEvent::Reconnecting { .. } => 36,
             SignalFishEvent::ReconnectAbandoned { .. } => 37,
+            SignalFishEvent::SessionPromoted { .. } => {
+                return Err(
+                    "perf-lab ledger has no SessionPromoted slot; extend and re-pin the ledger"
+                        .into(),
+                );
+            }
         };
         let count = self
             .counts

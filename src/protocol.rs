@@ -1083,6 +1083,15 @@ pub enum RoomOperationRequest {
         /// Seated member that becomes the room's authority.
         player_id: PlayerId,
     },
+    /// Ask a finalized relay-floor room to promote to mesh + WebRTC.
+    ///
+    /// Available to any routed seated member after negotiating protocol v3
+    /// and the `room_operation_ids` capability. The server checks every
+    /// routed seat and either publishes one fresh per-recipient
+    /// `SessionPlan` generation or refuses with a correlated
+    /// [`RoomOperationResult::OperationFailed`]. The relay floor remains
+    /// available throughout negotiation.
+    PromoteToMesh,
 }
 
 impl std::fmt::Debug for RoomOperationRequest {
@@ -1099,6 +1108,7 @@ impl std::fmt::Debug for RoomOperationRequest {
             Self::BanPlayer { .. } => "BanPlayer",
             Self::UnbanPlayer { .. } => "UnbanPlayer",
             Self::TransferAuthority { .. } => "TransferAuthority",
+            Self::PromoteToMesh => "PromoteToMesh",
         })
     }
 }
@@ -1191,6 +1201,15 @@ pub enum RoomOperationResult {
         /// The member that now holds the authority role.
         player_id: PlayerId,
     },
+    /// The requested [`RoomOperationRequest::PromoteToMesh`] succeeded.
+    ///
+    /// Every routed member received one fresh mesh + WebRTC `SessionPlan`
+    /// generation with this value. The relay floor stays available during
+    /// negotiation and after it.
+    SessionPromoted {
+        /// The fresh signaling generation shared by the published plans.
+        generation: SessionGeneration,
+    },
 }
 
 impl std::fmt::Debug for RoomOperationResult {
@@ -1211,6 +1230,7 @@ impl std::fmt::Debug for RoomOperationResult {
             Self::PlayerBanned { .. } => "PlayerBanned",
             Self::PlayerUnbanned { .. } => "PlayerUnbanned",
             Self::AuthorityTransferred { .. } => "AuthorityTransferred",
+            Self::SessionPromoted { .. } => "SessionPromoted",
         })
     }
 }
@@ -1297,6 +1317,14 @@ impl RoomOperationResult {
                 return Err((
                     "the room authority transferred the authority role (AuthorityTransferred); \
                      this SDK does not issue access-control operations"
+                        .to_string(),
+                    None,
+                ));
+            }
+            Self::SessionPromoted { .. } => {
+                return Err((
+                    "the server promoted the room session (SessionPromoted) without a matching \
+                     pending promote operation"
                         .to_string(),
                     None,
                 ));

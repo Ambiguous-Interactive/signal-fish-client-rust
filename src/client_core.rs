@@ -122,6 +122,7 @@ pub(crate) enum ClientOperation {
     Reconnect(PlayerId, RoomId, String),
     JoinAsSpectator(String, String, String, Option<String>),
     LeaveSpectator,
+    PromoteToMesh,
     Ping,
     Signal(PlayerId, SignalGeneration, PeerSignal),
     RawSignal(PlayerId, SignalGeneration, serde_json::Value),
@@ -152,6 +153,28 @@ impl FrameOutcome {
             input_error: None,
         }
     }
+}
+
+/// One correlated room-operation answer after envelope validation.
+///
+/// Most results still map to their legacy top-level server message so the
+/// existing state/accountability path applies unchanged. A successful
+/// `PromoteToMesh` has no top-level face: its fresh plan already arrived as a
+/// `SessionPlan`, and the correlated result only settles the pending operation
+/// and reports the generation to the caller.
+#[allow(clippy::large_enum_variant)]
+enum NormalizedRoomMessage {
+    // Boxing the common message path would add one allocation to every
+    // inbound frame, including high-rate GameData, for a short-lived local
+    // value; the stack size is bounded and this enum never escapes.
+    Message(ServerMessage),
+    Failed {
+        reason: String,
+        error_code: Option<crate::ErrorCode>,
+    },
+    SessionPromoted {
+        generation: SessionGeneration,
+    },
 }
 
 /// How many recently superseded plan generations stay fenced against
@@ -230,6 +253,10 @@ pub(crate) struct ClientCore {
     // fresh authoritative room baseline.
     retired_reconnect_incarnations: VecDeque<(PlayerId, u32)>,
     pending_room_operation: Option<PendingRoomOperationState>,
+    // Plan evidence for a pending `PromoteToMesh`: the generation before the
+    // request and the fresh mesh + WebRTC plan accepted after it. The
+    // correlated success must name the accepted generation.
+    pending_promotion: Option<PendingPromotion>,
     // The reply to an admitted voluntary spectator leave may legally arrive
     // after an authoritative exit (`Disconnected`/`Removed`/`RoomClosed`)
     // already tore down the room: the server must still answer the request it
@@ -299,12 +326,23 @@ pub(crate) enum PendingRoomOperation {
     ReconnectPlayer,
     JoinSpectator,
     LeaveSpectator,
+    PromoteToMesh,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PendingRoomOperationState {
     kind: PendingRoomOperation,
     operation_id: Option<RoomOperationId>,
+}
+
+/// One admitted `PromoteToMesh` request's plan evidence.
+///
+/// The operation can only succeed against a **fresh** mesh + WebRTC plan: a
+/// replayed or already-applied plan generation must not authorize promotion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPromotion {
+    baseline_generation: Option<SessionGeneration>,
+    accepted_generation: Option<SessionGeneration>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -390,6 +428,7 @@ impl ClientCore {
             retired_signal_peers: HashSet::new(),
             retired_reconnect_incarnations: VecDeque::new(),
             pending_room_operation: None,
+            pending_promotion: None,
             absorbed_spectator_leave: None,
             pending_reconnects: VecDeque::new(),
             #[cfg(feature = "tokio-runtime")]
@@ -514,6 +553,7 @@ impl ClientCore {
                 | ClientOperation::Reconnect(..)
                 | ClientOperation::JoinAsSpectator(..)
                 | ClientOperation::LeaveSpectator
+                | ClientOperation::PromoteToMesh
         ) && !self.snapshot.authenticated
         {
             // The inbound lifecycle gates require `authenticated` for every
@@ -525,6 +565,11 @@ impl ClientCore {
         }
         if self.pending_room_operation.is_some() && !matches!(operation, ClientOperation::Ping) {
             return Err(crate::SignalFishError::RoomOperationPending);
+        }
+        if matches!(operation, ClientOperation::PromoteToMesh) && !self.room_operation_ids {
+            // Promotion has no legacy top-level face: without the negotiated
+            // capability the request cannot be correlated or answered.
+            return Err(crate::SignalFishError::RoomOperationIdsUnsupported);
         }
         if matches!(
             operation,
@@ -545,7 +590,8 @@ impl ClientCore {
             | ClientOperation::ProvideConnectionInfo(_)
             | ClientOperation::Signal(..)
             | ClientOperation::RawSignal(..)
-            | ClientOperation::TransportStatus(..) => Some(RoomRole::Player),
+            | ClientOperation::TransportStatus(..)
+            | ClientOperation::PromoteToMesh => Some(RoomRole::Player),
             ClientOperation::LeaveSpectator => Some(RoomRole::Spectator),
             ClientOperation::JoinRoom(_)
             | ClientOperation::Reconnect(..)
@@ -821,6 +867,21 @@ impl ClientCore {
                 }
             }
             ClientOperation::LeaveSpectator => ClientMessage::LeaveSpectator,
+            ClientOperation::PromoteToMesh => {
+                let Some(operation_id) = admission
+                    .as_ref()
+                    .and_then(|admission| admission.pending.operation_id)
+                else {
+                    // Validation already refused this before building the
+                    // message; keep the invariant fail-closed if a future
+                    // caller bypasses it.
+                    return Err(crate::SignalFishError::RoomOperationIdsUnsupported);
+                };
+                ClientMessage::RoomOperation {
+                    operation_id,
+                    operation: Box::new(RoomOperationRequest::PromoteToMesh),
+                }
+            }
             ClientOperation::Ping => ClientMessage::Ping,
             ClientOperation::Signal(to, requested_generation, signal) => {
                 let generation = match requested_generation {
@@ -855,7 +916,9 @@ impl ClientCore {
                 }
             }
         };
-        let message = if let Some(operation_id) = admission
+        let message = if matches!(&message, ClientMessage::RoomOperation { .. }) {
+            message
+        } else if let Some(operation_id) = admission
             .as_ref()
             .and_then(|admission| admission.pending.operation_id)
         {
@@ -909,6 +972,7 @@ impl ClientCore {
             ),
             ClientOperation::JoinAsSpectator(..) => (PendingRoomOperation::JoinSpectator, None),
             ClientOperation::LeaveSpectator => (PendingRoomOperation::LeaveSpectator, None),
+            ClientOperation::PromoteToMesh => (PendingRoomOperation::PromoteToMesh, None),
             _ => return None,
         };
         Some(ClientOperationAdmission {
@@ -924,7 +988,14 @@ impl ClientCore {
         let Some(admission) = admission else {
             return;
         };
+        let promotion = (admission.pending.kind == PendingRoomOperation::PromoteToMesh).then_some(
+            PendingPromotion {
+                baseline_generation: self.snapshot.session_generation,
+                accepted_generation: None,
+            },
+        );
         self.pending_room_operation = Some(admission.pending);
+        self.pending_promotion = promotion;
         if let Some(reconnect) = admission.reconnect {
             self.pending_reconnects.push_back(reconnect);
         }
@@ -968,6 +1039,7 @@ impl ClientCore {
         self.retired_signal_peers.clear();
         self.retired_reconnect_incarnations.clear();
         self.pending_room_operation = None;
+        self.pending_promotion = None;
         self.absorbed_spectator_leave = None;
         self.pending_reconnects.clear();
         // Deliberately NOT clearing `auto_reconnect`: this is the disconnect
@@ -1067,12 +1139,44 @@ impl ClientCore {
             return outcome;
         }
         let server_msg = match self.normalize_room_operation_result(server_msg) {
-            Ok(Ok(message)) => message,
-            Ok(Err((reason, error_code))) => {
+            Ok(NormalizedRoomMessage::Message(message)) => message,
+            Ok(NormalizedRoomMessage::Failed { reason, error_code }) => {
                 self.clear_pending_operation_after_correlated_failure();
                 outcome
                     .events
                     .push(SignalFishEvent::RoomOperationFailed { reason, error_code });
+                return outcome;
+            }
+            Ok(NormalizedRoomMessage::SessionPromoted { generation }) => {
+                // The operation's own fresh mesh + WebRTC replacement plan
+                // must have been accepted while the request was pending; an
+                // older or replayed plan cannot authorize a promotion.
+                let accepted_plan = self
+                    .pending_promotion
+                    .take()
+                    .and_then(|promotion| promotion.accepted_generation);
+                self.pending_room_operation = None;
+                if accepted_plan != Some(generation)
+                    || self.snapshot.session_generation != Some(generation)
+                    || self.snapshot.session_topology != Some(Topology::Mesh)
+                    || self.snapshot.session_transport != Some(TransportKind::WebRtc)
+                {
+                    self.reject_inbound(
+                        &mut outcome,
+                        format!(
+                            "lifecycle violation: SessionPromoted generation {generation} does not \
+                             match a replacement mesh + WebRTC plan accepted by this operation \
+                             ({accepted_plan:?}/{:?}/{:?}/{:?})",
+                            self.snapshot.session_generation,
+                            self.snapshot.session_topology,
+                            self.snapshot.session_transport
+                        ),
+                    );
+                    return outcome;
+                }
+                outcome
+                    .events
+                    .push(SignalFishEvent::SessionPromoted { generation });
                 return outcome;
             }
             Err(diagnostic) => {
@@ -1288,7 +1392,7 @@ impl ClientCore {
     fn normalize_room_operation_result(
         &self,
         message: ServerMessage,
-    ) -> Result<Result<ServerMessage, (String, Option<crate::ErrorCode>)>, String> {
+    ) -> Result<NormalizedRoomMessage, String> {
         let ServerMessage::RoomOperationResult {
             operation_id,
             result,
@@ -1306,7 +1410,7 @@ impl ClientCore {
                     server_message_name(&message)
                 ));
             }
-            return Ok(Ok(message));
+            return Ok(NormalizedRoomMessage::Message(message));
         };
 
         if !self.room_operation_ids {
@@ -1332,7 +1436,17 @@ impl ClientCore {
                 pending.kind
             ));
         }
-        Ok(result.into_server_message())
+        match *result {
+            RoomOperationResult::SessionPromoted { generation } => {
+                Ok(NormalizedRoomMessage::SessionPromoted { generation })
+            }
+            result => match result.into_server_message() {
+                Ok(message) => Ok(NormalizedRoomMessage::Message(message)),
+                Err((reason, error_code)) => {
+                    Ok(NormalizedRoomMessage::Failed { reason, error_code })
+                }
+            },
+        }
     }
 
     fn clear_pending_operation_after_correlated_failure(&mut self) {
@@ -1344,6 +1458,7 @@ impl ClientCore {
             self.pending_reconnects.pop_front();
         }
         self.pending_room_operation = None;
+        self.pending_promotion = None;
     }
 
     /// Retire an admitted directed room operation's fence once a frame
@@ -1446,6 +1561,7 @@ impl ClientCore {
                 RoomOperationRequest::Reconnect { .. } => PendingRoomOperation::ReconnectPlayer,
                 RoomOperationRequest::JoinAsSpectator { .. } => PendingRoomOperation::JoinSpectator,
                 RoomOperationRequest::LeaveSpectator => PendingRoomOperation::LeaveSpectator,
+                RoomOperationRequest::PromoteToMesh => PendingRoomOperation::PromoteToMesh,
                 // The SDK issues no moderation or access-control operations,
                 // so no fence can ever be keyed to their request kinds.
                 RoomOperationRequest::KickPlayer { .. }
@@ -2474,6 +2590,7 @@ impl ClientCore {
         self.retired_signal_peers.clear();
         self.retired_reconnect_incarnations.clear();
         self.pending_room_operation = None;
+        self.pending_promotion = None;
         self.absorbed_spectator_leave = None;
         self.pending_reconnects.clear();
         // A fresh authoritative baseline replaces any retained reconnection
@@ -2584,6 +2701,16 @@ impl ClientCore {
         self.snapshot.session_transport = Some(transport);
         self.session_plan_seen = true;
         self.session_peers = peers;
+        if let Some(promotion) = self.pending_promotion.as_mut() {
+            promotion.accepted_generation = if generation != promotion.baseline_generation
+                && topology == Topology::Mesh
+                && transport == TransportKind::WebRtc
+            {
+                generation
+            } else {
+                None
+            };
+        }
         #[cfg(feature = "tokio-runtime")]
         self.advance_session_plan_revision();
     }
@@ -2726,6 +2853,9 @@ fn terminal_message_matches(kind: PendingRoomOperation, message: &ServerMessage)
             }
             _ => false,
         },
+        // Promotion has no legacy top-level reply; its correlated result is
+        // handled before this classifier.
+        PendingRoomOperation::PromoteToMesh => false,
     }
 }
 
@@ -2753,6 +2883,7 @@ fn room_operation_result_matches(
             PendingRoomOperation::LeaveSpectator,
             RoomOperationResult::SpectatorLeft { reason, .. },
         ) => spectator_exit_answers_voluntary_leave(reason.as_ref()),
+        (PendingRoomOperation::PromoteToMesh, RoomOperationResult::SessionPromoted { .. }) => true,
         _ => false,
     }
 }
@@ -2784,6 +2915,7 @@ fn room_operation_result_name(result: &RoomOperationResult) -> &'static str {
         RoomOperationResult::PlayerBanned { .. } => "PlayerBanned",
         RoomOperationResult::PlayerUnbanned { .. } => "PlayerUnbanned",
         RoomOperationResult::AuthorityTransferred { .. } => "AuthorityTransferred",
+        RoomOperationResult::SessionPromoted { .. } => "SessionPromoted",
     }
 }
 
@@ -3357,6 +3489,15 @@ mod tests {
         core
     }
 
+    fn correlated_room(policy: ProtocolViolationPolicy) -> ClientCore {
+        let mut core = correlated_outside(policy);
+        core.record_admission(ClientCore::admission_for(&ClientOperation::JoinRoom(
+            JoinRoomParams::new("game", "local"),
+        )));
+        assert_eq!(process(&mut core, room_joined()).events.len(), 1);
+        core
+    }
+
     fn prepare_and_admit(
         core: &mut ClientCore,
         operation: ClientOperation,
@@ -3820,6 +3961,244 @@ mod tests {
             .is_ok(),
             "a fresh join must be admitted after the rejected answer"
         );
+    }
+
+    #[test]
+    fn promote_to_mesh_requires_the_negotiated_capability_and_player_role() {
+        let legacy = v3_room(ProtocolViolationPolicy::Observe);
+        assert!(matches!(
+            legacy.prepare_with_admission(ClientOperation::PromoteToMesh),
+            Err(crate::SignalFishError::RoomOperationIdsUnsupported)
+        ));
+        assert!(legacy.pending_room_operation.is_none());
+
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (command, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let CoreCommand::Message(ClientMessage::RoomOperation {
+            operation_id: emitted_id,
+            operation,
+        }) = command
+        else {
+            panic!("promote must use the correlated room-operation envelope");
+        };
+        assert_eq!(emitted_id, operation_id);
+        assert!(matches!(*operation, RoomOperationRequest::PromoteToMesh));
+        assert_eq!(
+            core.pending_room_operation
+                .as_ref()
+                .map(|pending| pending.kind),
+            Some(PendingRoomOperation::PromoteToMesh)
+        );
+    }
+
+    #[test]
+    fn promoted_plan_and_result_settle_the_fence_and_report_the_generation() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+
+        let plan_outcome = process(
+            &mut core,
+            ServerMessage::SessionPlan(Box::new(plan(Topology::Mesh, TransportKind::WebRtc))),
+        );
+        assert!(matches!(
+            plan_outcome.events.as_slice(),
+            [SignalFishEvent::SessionPlan {
+                generation: Some(generation),
+                topology: Topology::Mesh,
+                transport: TransportKind::WebRtc,
+                ..
+            }] if *generation == SessionGeneration::from_u128(GENERATION)
+        ));
+
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            ),
+        );
+        assert!(matches!(
+            outcome.events.as_slice(),
+            [SignalFishEvent::SessionPromoted { generation }]
+                if *generation == SessionGeneration::from_u128(GENERATION)
+        ));
+        assert!(
+            core.pending_room_operation.is_none(),
+            "the promotion result must release its admission fence"
+        );
+        assert!(
+            core.prepare_with_admission(ClientOperation::LeaveRoom)
+                .is_ok(),
+            "a later room operation must be admitted"
+        );
+    }
+
+    #[test]
+    fn promote_refusal_releases_the_fence_without_a_promotion_event() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::OperationFailed {
+                    reason: "every routed seat must support mesh over WebRTC".into(),
+                    error_code: Some(crate::ErrorCode::RoomSessionIncompatible),
+                },
+            ),
+        );
+        assert!(matches!(
+            outcome.events.as_slice(),
+            [SignalFishEvent::RoomOperationFailed {
+                error_code: Some(crate::ErrorCode::RoomSessionIncompatible),
+                ..
+            }]
+        ));
+        assert!(core.pending_room_operation.is_none());
+    }
+
+    #[test]
+    fn promote_result_kind_mismatch_keeps_the_fence() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let outcome = process(
+            &mut core,
+            correlated_result(operation_id, RoomOperationResult::RoomLeft),
+        );
+        assert_lifecycle_violation_containing(&outcome, "conflicts");
+        assert_eq!(
+            core.pending_room_operation
+                .as_ref()
+                .map(|pending| pending.kind),
+            Some(PendingRoomOperation::PromoteToMesh)
+        );
+    }
+
+    #[test]
+    fn promotion_result_without_an_applied_plan_is_a_lifecycle_violation() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            ),
+        );
+        assert_lifecycle_violation_containing(
+            &outcome,
+            "does not match a replacement mesh + WebRTC plan accepted by this operation",
+        );
+        assert!(
+            core.pending_room_operation.is_none(),
+            "a mismatched promotion result must still settle the fence"
+        );
+    }
+
+    #[test]
+    fn promotion_result_cannot_reuse_a_plan_applied_before_the_request() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let _ = process(
+            &mut core,
+            ServerMessage::SessionPlan(Box::new(plan(Topology::Mesh, TransportKind::WebRtc))),
+        );
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        // A replay of the same pre-request plan cannot become the promotion
+        // plan merely because it arrives while the request is pending.
+        let _ = process(
+            &mut core,
+            ServerMessage::SessionPlan(Box::new(plan(Topology::Mesh, TransportKind::WebRtc))),
+        );
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            ),
+        );
+        assert_lifecycle_violation_containing(
+            &outcome,
+            "does not match a replacement mesh + WebRTC plan accepted by this operation",
+        );
+        assert!(core.pending_room_operation.is_none());
+    }
+
+    #[test]
+    fn promotion_result_with_a_replaced_plan_is_a_lifecycle_violation() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let mut replaced = plan(Topology::Mesh, TransportKind::WebRtc);
+        replaced.generation = Some(SessionGeneration::from_u128(GENERATION + 1));
+        let _ = process(&mut core, ServerMessage::SessionPlan(Box::new(replaced)));
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            ),
+        );
+        assert_lifecycle_violation_containing(
+            &outcome,
+            "does not match a replacement mesh + WebRTC plan accepted by this operation",
+        );
+        assert!(core.pending_room_operation.is_none());
+    }
+
+    #[test]
+    fn promotion_result_with_a_non_mesh_plan_is_a_lifecycle_violation() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let _ = process(
+            &mut core,
+            ServerMessage::SessionPlan(Box::new(plan(Topology::Relay, TransportKind::Relay))),
+        );
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            ),
+        );
+        assert_lifecycle_violation_containing(
+            &outcome,
+            "does not match a replacement mesh + WebRTC plan accepted by this operation",
+        );
+        assert!(core.pending_room_operation.is_none());
+    }
+
+    #[test]
+    fn duplicate_promotion_result_is_a_lifecycle_violation() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let _ = process(
+            &mut core,
+            ServerMessage::SessionPlan(Box::new(plan(Topology::Mesh, TransportKind::WebRtc))),
+        );
+        let result = || {
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            )
+        };
+        let first = process(&mut core, result());
+        assert!(matches!(
+            first.events.as_slice(),
+            [SignalFishEvent::SessionPromoted { .. }]
+        ));
+        let second = process(&mut core, result());
+        assert_lifecycle_violation_containing(&second, "without a pending room operation");
     }
 
     #[test]
