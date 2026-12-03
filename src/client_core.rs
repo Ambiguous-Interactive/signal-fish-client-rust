@@ -1128,13 +1128,18 @@ impl ClientCore {
                 // The authoritative plan must already be the applied session;
                 // a result without that plan cannot authorize a mesh caller.
                 self.pending_room_operation = None;
-                if self.snapshot.session_generation != Some(generation) {
+                if self.snapshot.session_generation != Some(generation)
+                    || self.snapshot.session_topology != Some(Topology::Mesh)
+                    || self.snapshot.session_transport != Some(TransportKind::WebRtc)
+                {
                     self.reject_inbound(
                         &mut outcome,
                         format!(
                             "lifecycle violation: SessionPromoted generation {generation} does not \
-                             match the applied session plan {:?}",
-                            self.snapshot.session_generation
+                             match the applied mesh + WebRTC session plan {:?}/{:?}/{:?}",
+                            self.snapshot.session_generation,
+                            self.snapshot.session_topology,
+                            self.snapshot.session_transport
                         ),
                     );
                     return outcome;
@@ -4042,7 +4047,10 @@ mod tests {
                 },
             ),
         );
-        assert_lifecycle_violation_containing(&outcome, "does not match the applied session plan");
+        assert_lifecycle_violation_containing(
+            &outcome,
+            "does not match the applied mesh + WebRTC session plan",
+        );
         assert!(
             core.pending_room_operation.is_none(),
             "a mismatched promotion result must still settle the fence"
@@ -4065,7 +4073,31 @@ mod tests {
                 },
             ),
         );
-        assert_lifecycle_violation_containing(&outcome, "does not match the applied session plan");
+        assert_lifecycle_violation_containing(
+            &outcome,
+            "does not match the applied mesh + WebRTC session plan",
+        );
+        assert!(core.pending_room_operation.is_none());
+    }
+
+    #[test]
+    fn promotion_result_with_a_non_mesh_plan_is_a_lifecycle_violation() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let _ = process(
+            &mut core,
+            ServerMessage::SessionPlan(Box::new(plan(Topology::Relay, TransportKind::Relay))),
+        );
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            ),
+        );
+        assert_lifecycle_violation_containing(&outcome, "does not match the applied mesh + WebRTC");
         assert!(core.pending_room_operation.is_none());
     }
 
