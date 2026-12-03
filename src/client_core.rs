@@ -253,6 +253,10 @@ pub(crate) struct ClientCore {
     // fresh authoritative room baseline.
     retired_reconnect_incarnations: VecDeque<(PlayerId, u32)>,
     pending_room_operation: Option<PendingRoomOperationState>,
+    // Latest authoritative plan accepted while a `PromoteToMesh` operation is
+    // pending. The correlated success must name this generation: an already
+    // applied room plan cannot authorize a new promotion by itself.
+    pending_promotion_plan: Option<SessionGeneration>,
     // The reply to an admitted voluntary spectator leave may legally arrive
     // after an authoritative exit (`Disconnected`/`Removed`/`RoomClosed`)
     // already tore down the room: the server must still answer the request it
@@ -414,6 +418,7 @@ impl ClientCore {
             retired_signal_peers: HashSet::new(),
             retired_reconnect_incarnations: VecDeque::new(),
             pending_room_operation: None,
+            pending_promotion_plan: None,
             absorbed_spectator_leave: None,
             pending_reconnects: VecDeque::new(),
             #[cfg(feature = "tokio-runtime")]
@@ -974,6 +979,7 @@ impl ClientCore {
             return;
         };
         self.pending_room_operation = Some(admission.pending);
+        self.pending_promotion_plan = None;
         if let Some(reconnect) = admission.reconnect {
             self.pending_reconnects.push_back(reconnect);
         }
@@ -1017,6 +1023,7 @@ impl ClientCore {
         self.retired_signal_peers.clear();
         self.retired_reconnect_incarnations.clear();
         self.pending_room_operation = None;
+        self.pending_promotion_plan = None;
         self.absorbed_spectator_leave = None;
         self.pending_reconnects.clear();
         // Deliberately NOT clearing `auto_reconnect`: this is the disconnect
@@ -1125,10 +1132,14 @@ impl ClientCore {
                 return outcome;
             }
             Ok(NormalizedRoomMessage::SessionPromoted { generation }) => {
-                // The authoritative plan must already be the applied session;
-                // a result without that plan cannot authorize a mesh caller.
+                // The operation's own replacement plan must have been accepted
+                // while the request was pending; an older applied plan cannot
+                // authorize a promotion by reusing its generation.
+                let accepted_plan = self.pending_promotion_plan;
                 self.pending_room_operation = None;
-                if self.snapshot.session_generation != Some(generation)
+                self.pending_promotion_plan = None;
+                if accepted_plan != Some(generation)
+                    || self.snapshot.session_generation != Some(generation)
                     || self.snapshot.session_topology != Some(Topology::Mesh)
                     || self.snapshot.session_transport != Some(TransportKind::WebRtc)
                 {
@@ -1136,7 +1147,8 @@ impl ClientCore {
                         &mut outcome,
                         format!(
                             "lifecycle violation: SessionPromoted generation {generation} does not \
-                             match the applied mesh + WebRTC session plan {:?}/{:?}/{:?}",
+                             match a replacement mesh + WebRTC plan accepted by this operation \
+                             ({accepted_plan:?}/{:?}/{:?}/{:?})",
                             self.snapshot.session_generation,
                             self.snapshot.session_topology,
                             self.snapshot.session_transport
@@ -1428,6 +1440,7 @@ impl ClientCore {
             self.pending_reconnects.pop_front();
         }
         self.pending_room_operation = None;
+        self.pending_promotion_plan = None;
     }
 
     /// Retire an admitted directed room operation's fence once a frame
@@ -2559,6 +2572,7 @@ impl ClientCore {
         self.retired_signal_peers.clear();
         self.retired_reconnect_incarnations.clear();
         self.pending_room_operation = None;
+        self.pending_promotion_plan = None;
         self.absorbed_spectator_leave = None;
         self.pending_reconnects.clear();
         // A fresh authoritative baseline replaces any retained reconnection
@@ -2669,6 +2683,13 @@ impl ClientCore {
         self.snapshot.session_transport = Some(transport);
         self.session_plan_seen = true;
         self.session_peers = peers;
+        if self
+            .pending_room_operation
+            .as_ref()
+            .is_some_and(|pending| pending.kind == PendingRoomOperation::PromoteToMesh)
+        {
+            self.pending_promotion_plan = generation;
+        }
         #[cfg(feature = "tokio-runtime")]
         self.advance_session_plan_revision();
     }
@@ -4049,12 +4070,36 @@ mod tests {
         );
         assert_lifecycle_violation_containing(
             &outcome,
-            "does not match the applied mesh + WebRTC session plan",
+            "does not match a replacement mesh + WebRTC plan accepted by this operation",
         );
         assert!(
             core.pending_room_operation.is_none(),
             "a mismatched promotion result must still settle the fence"
         );
+    }
+
+    #[test]
+    fn promotion_result_cannot_reuse_a_plan_applied_before_the_request() {
+        let mut core = correlated_room(ProtocolViolationPolicy::Observe);
+        let _ = process(
+            &mut core,
+            ServerMessage::SessionPlan(Box::new(plan(Topology::Mesh, TransportKind::WebRtc))),
+        );
+        let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        let outcome = process(
+            &mut core,
+            correlated_result(
+                operation_id,
+                RoomOperationResult::SessionPromoted {
+                    generation: SessionGeneration::from_u128(GENERATION),
+                },
+            ),
+        );
+        assert_lifecycle_violation_containing(
+            &outcome,
+            "does not match a replacement mesh + WebRTC plan accepted by this operation",
+        );
+        assert!(core.pending_room_operation.is_none());
     }
 
     #[test]
@@ -4075,7 +4120,7 @@ mod tests {
         );
         assert_lifecycle_violation_containing(
             &outcome,
-            "does not match the applied mesh + WebRTC session plan",
+            "does not match a replacement mesh + WebRTC plan accepted by this operation",
         );
         assert!(core.pending_room_operation.is_none());
     }
@@ -4097,7 +4142,10 @@ mod tests {
                 },
             ),
         );
-        assert_lifecycle_violation_containing(&outcome, "does not match the applied mesh + WebRTC");
+        assert_lifecycle_violation_containing(
+            &outcome,
+            "does not match a replacement mesh + WebRTC plan accepted by this operation",
+        );
         assert!(core.pending_room_operation.is_none());
     }
 
