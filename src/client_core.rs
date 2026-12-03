@@ -253,10 +253,10 @@ pub(crate) struct ClientCore {
     // fresh authoritative room baseline.
     retired_reconnect_incarnations: VecDeque<(PlayerId, u32)>,
     pending_room_operation: Option<PendingRoomOperationState>,
-    // Latest authoritative plan accepted while a `PromoteToMesh` operation is
-    // pending. The correlated success must name this generation: an already
-    // applied room plan cannot authorize a new promotion by itself.
-    pending_promotion_plan: Option<SessionGeneration>,
+    // Plan evidence for a pending `PromoteToMesh`: the generation before the
+    // request and the fresh mesh + WebRTC plan accepted after it. The
+    // correlated success must name the accepted generation.
+    pending_promotion: Option<PendingPromotion>,
     // The reply to an admitted voluntary spectator leave may legally arrive
     // after an authoritative exit (`Disconnected`/`Removed`/`RoomClosed`)
     // already tore down the room: the server must still answer the request it
@@ -333,6 +333,16 @@ pub(crate) enum PendingRoomOperation {
 pub(crate) struct PendingRoomOperationState {
     kind: PendingRoomOperation,
     operation_id: Option<RoomOperationId>,
+}
+
+/// One admitted `PromoteToMesh` request's plan evidence.
+///
+/// The operation can only succeed against a **fresh** mesh + WebRTC plan: a
+/// replayed or already-applied plan generation must not authorize promotion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingPromotion {
+    baseline_generation: Option<SessionGeneration>,
+    accepted_generation: Option<SessionGeneration>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -418,7 +428,7 @@ impl ClientCore {
             retired_signal_peers: HashSet::new(),
             retired_reconnect_incarnations: VecDeque::new(),
             pending_room_operation: None,
-            pending_promotion_plan: None,
+            pending_promotion: None,
             absorbed_spectator_leave: None,
             pending_reconnects: VecDeque::new(),
             #[cfg(feature = "tokio-runtime")]
@@ -978,8 +988,14 @@ impl ClientCore {
         let Some(admission) = admission else {
             return;
         };
+        let promotion = (admission.pending.kind == PendingRoomOperation::PromoteToMesh).then_some(
+            PendingPromotion {
+                baseline_generation: self.snapshot.session_generation,
+                accepted_generation: None,
+            },
+        );
         self.pending_room_operation = Some(admission.pending);
-        self.pending_promotion_plan = None;
+        self.pending_promotion = promotion;
         if let Some(reconnect) = admission.reconnect {
             self.pending_reconnects.push_back(reconnect);
         }
@@ -1023,7 +1039,7 @@ impl ClientCore {
         self.retired_signal_peers.clear();
         self.retired_reconnect_incarnations.clear();
         self.pending_room_operation = None;
-        self.pending_promotion_plan = None;
+        self.pending_promotion = None;
         self.absorbed_spectator_leave = None;
         self.pending_reconnects.clear();
         // Deliberately NOT clearing `auto_reconnect`: this is the disconnect
@@ -1132,12 +1148,14 @@ impl ClientCore {
                 return outcome;
             }
             Ok(NormalizedRoomMessage::SessionPromoted { generation }) => {
-                // The operation's own replacement plan must have been accepted
-                // while the request was pending; an older applied plan cannot
-                // authorize a promotion by reusing its generation.
-                let accepted_plan = self.pending_promotion_plan;
+                // The operation's own fresh mesh + WebRTC replacement plan
+                // must have been accepted while the request was pending; an
+                // older or replayed plan cannot authorize a promotion.
+                let accepted_plan = self
+                    .pending_promotion
+                    .take()
+                    .and_then(|promotion| promotion.accepted_generation);
                 self.pending_room_operation = None;
-                self.pending_promotion_plan = None;
                 if accepted_plan != Some(generation)
                     || self.snapshot.session_generation != Some(generation)
                     || self.snapshot.session_topology != Some(Topology::Mesh)
@@ -1440,7 +1458,7 @@ impl ClientCore {
             self.pending_reconnects.pop_front();
         }
         self.pending_room_operation = None;
-        self.pending_promotion_plan = None;
+        self.pending_promotion = None;
     }
 
     /// Retire an admitted directed room operation's fence once a frame
@@ -2572,7 +2590,7 @@ impl ClientCore {
         self.retired_signal_peers.clear();
         self.retired_reconnect_incarnations.clear();
         self.pending_room_operation = None;
-        self.pending_promotion_plan = None;
+        self.pending_promotion = None;
         self.absorbed_spectator_leave = None;
         self.pending_reconnects.clear();
         // A fresh authoritative baseline replaces any retained reconnection
@@ -2683,12 +2701,15 @@ impl ClientCore {
         self.snapshot.session_transport = Some(transport);
         self.session_plan_seen = true;
         self.session_peers = peers;
-        if self
-            .pending_room_operation
-            .as_ref()
-            .is_some_and(|pending| pending.kind == PendingRoomOperation::PromoteToMesh)
-        {
-            self.pending_promotion_plan = generation;
+        if let Some(promotion) = self.pending_promotion.as_mut() {
+            promotion.accepted_generation = if generation != promotion.baseline_generation
+                && topology == Topology::Mesh
+                && transport == TransportKind::WebRtc
+            {
+                generation
+            } else {
+                None
+            };
         }
         #[cfg(feature = "tokio-runtime")]
         self.advance_session_plan_revision();
@@ -4086,6 +4107,12 @@ mod tests {
             ServerMessage::SessionPlan(Box::new(plan(Topology::Mesh, TransportKind::WebRtc))),
         );
         let (_, operation_id) = prepare_and_admit(&mut core, ClientOperation::PromoteToMesh);
+        // A replay of the same pre-request plan cannot become the promotion
+        // plan merely because it arrives while the request is pending.
+        let _ = process(
+            &mut core,
+            ServerMessage::SessionPlan(Box::new(plan(Topology::Mesh, TransportKind::WebRtc))),
+        );
         let outcome = process(
             &mut core,
             correlated_result(
