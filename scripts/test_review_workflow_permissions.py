@@ -12,9 +12,17 @@ class ReviewWritePolicyTests(unittest.TestCase):
         source = (root / "scripts/check-workflows.sh").read_text()
         policy = source.split("# Phase 9: forbid checked-in Dependabot auto-merge.")[1]
         policy = policy.split("# Result.")[0]
-        caller = (root / ".github/workflows/openai-review.yml").read_text()
+        caller = (root / "tests/fixtures/legacy-advisory-review.yml").read_text()
+        dispatcher = (root / ".github/workflows/openai-review.yml").read_text()
         quoted_caller = caller[:caller.index("    uses:")] + '    name: "display\n    uses: ambiguous-interactive/review-tools/.github/workflows/openai-review.yml@v1.1.0\n    display"\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      pull-requests: write\n    steps:\n      - name: Ordinary job\n        run: echo should-not-receive-write\n'
         cases = [
+            ("coordinated-dispatch", "openai-review.yml", dispatcher, True),
+            (
+                "coordinated-dispatch-write",
+                "openai-review.yml",
+                dispatcher.replace("    permissions: {}", "    permissions:\n      pull-requests: write"),
+                False,
+            ),
             ("trusted", "openai-review.yml", caller, True),
             ("permissions-first", "openai-review.yml", caller.replace("    permissions:\n      contents: read\n      pull-requests: write\n", "").replace("    uses:", "    permissions:\n      contents: read\n      pull-requests: write\n    uses:"), True),
             ("commented-job", "openai-review.yml", caller.replace("  review:", "  review: # advisory"), True),

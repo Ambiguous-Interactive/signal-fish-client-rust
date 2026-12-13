@@ -4990,7 +4990,12 @@ mod dependency_policy {
             assert!(has_forbidden_dependabot_merge_workflow(forbidden));
         }
         assert!(workflow_requests_write("permissions: write-all"));
-        let review = read_project_file(".github/workflows/openai-review.yml");
+        let dispatcher = read_project_file(".github/workflows/openai-review.yml");
+        assert!(!workflow_requests_write(&dispatcher));
+        assert!(dispatcher.contains(
+            "uses: Ambiguous-Interactive/review-tools/.github/workflows/dispatch-coordinated-review.yml@v"
+        ));
+        let review = read_project_file("tests/fixtures/legacy-advisory-review.yml");
         assert!(advisory_review_has_scoped_write(&review));
         for forbidden in ["contents: write", "issues: write", "permissions: write-all"] {
             assert!(!advisory_review_has_scoped_write(&format!(
