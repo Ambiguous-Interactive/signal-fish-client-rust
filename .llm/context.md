@@ -73,7 +73,7 @@ the sole documented exception for the platform C API. Required WASM policy and
 terminal deletion failure intentionally leaks the small allocation instead of
 risking late-callback use-after-free. Change-scoped, scheduled, and manual
 Deep Safety runs Miri protocol tests, ThreadSanitizer, three raw-byte
-JSON/MessagePack fuzz targets plus the token-binding facade target, and
+JSON/MessagePack fuzz targets plus the token-binding and compact-frame facade targets, and
 focused mutation testing (protocol.rs, protocol/binary.rs,
 terminal_drain.rs, error_codes.rs, error.rs); required Clippy
 and WASM gates enforce compiler safety on every PR. Every member denies

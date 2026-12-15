@@ -18,6 +18,30 @@ pub use binary::{
     V3BinaryGameDataFrame,
 };
 
+// Crate-internal until the next slice of #318 wires the compact codec into
+// `ClientCore`; until then only its tests and the fuzz facade reach it.
+#[allow(dead_code)]
+pub(crate) mod compact;
+
+/// Internal entry points for the repository's `fuzz_compact_frame`
+/// cargo-fuzz target.
+///
+/// This module is `#[doc(hidden)]`, gated behind the non-default
+/// `internal-fuzz-facade` feature, and explicitly **not part of the public
+/// API**: no semver guarantee covers anything here, the surface may change
+/// or vanish at any time, and production code must never enable the
+/// feature. It exists so the fuzz target can drive the crate-internal
+/// compact codec without widening the supported API.
+#[cfg(feature = "internal-fuzz-facade")]
+#[doc(hidden)]
+pub mod __internal_compact_fuzz_facade {
+    pub use super::compact::{
+        decode_compact_client_frame, decode_compact_server_frame, encode_compact_client_frame,
+        encode_compact_server_frame, CompactClientFrame, CompactCodecSection, CompactEncoding,
+        CompactFrameError, CompactServerFrame, GameDataCodec,
+    };
+}
+
 // ── Type aliases ────────────────────────────────────────────────────
 
 /// Unique identifier for players.

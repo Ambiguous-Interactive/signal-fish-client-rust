@@ -25,6 +25,14 @@ vendored verbatim into `tests/wire-samples/` and consumed by
 `tests/wire-samples/PROVENANCE.toml` records the upstream commit, the protocol
 version range, the sync date, and a SHA-256 per file.
 
+The compact game-data frame goldens (server issues #2049 and #2057) are
+transcribed, not vendored as files: the test module of the crate-internal
+codec in `src/protocol/compact.rs` records the server commit and the SHA-256
+of each upstream source (`tests/v3_compact_wire_golden.rs`,
+`src/protocol/compact.rs`, `docs/protocol.md`). To refresh, compare those
+files at a newer commit against the recorded hashes, transcribe the changed
+goldens, and fix the codec — never a golden.
+
 The server's machine-readable AsyncAPI spec
 (`spec/signal-fish-protocol.asyncapi.yaml`) is vendored the same way into
 `tests/server-spec/` (own `PROVENANCE.toml`) and consumed by

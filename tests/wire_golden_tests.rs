@@ -774,3 +774,56 @@ fn fuzz_binary_game_data_seed_corpus_decodes() {
         "v3_canonical.msgpack must remain a decodable canonical envelope; refresh the fuzz seed corpus"
     );
 }
+
+/// The `fuzz_compact_frame` seed corpus must stay decodable and canonical.
+///
+/// Each seed is a server compact-frame golden (`server_*`) or a client one
+/// (`client_*`). If the compact wire shape ever drifts, this pin forces the
+/// corpus to move with it instead of silently starting the fuzzer at the
+/// header refusals.
+#[cfg(feature = "internal-fuzz-facade")]
+#[test]
+fn fuzz_compact_frame_seed_corpus_decodes() {
+    use signal_fish_client::protocol::__internal_compact_fuzz_facade as compact;
+
+    let dir = "fuzz/seeds/fuzz_compact_frame";
+    let mut seeds = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("missing fuzz seed corpus {dir}: {e}"))
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|e| panic!("unreadable entry in {dir}: {e}"))
+                .path()
+        })
+        .collect::<Vec<_>>();
+    seeds.sort();
+    let (mut server, mut client) = (0, 0);
+    for path in &seeds {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_else(|| panic!("non-UTF-8 seed name {}", path.display()));
+        let wire = std::fs::read(path)
+            .unwrap_or_else(|e| panic!("unreadable seed {}: {e}", path.display()));
+        let mut encoded = Vec::new();
+        if name.starts_with("server_") {
+            let frame = compact::decode_compact_server_frame(&wire)
+                .unwrap_or_else(|e| panic!("{name} must decode as a server frame: {e}"));
+            compact::encode_compact_server_frame(&frame, &mut encoded)
+                .unwrap_or_else(|e| panic!("{name} must re-encode: {e}"));
+            server += 1;
+        } else if name.starts_with("client_") {
+            let frame = compact::decode_compact_client_frame(&wire)
+                .unwrap_or_else(|e| panic!("{name} must decode as a client frame: {e}"));
+            compact::encode_compact_client_frame(&frame, &mut encoded)
+                .unwrap_or_else(|e| panic!("{name} must re-encode: {e}"));
+            client += 1;
+        } else {
+            panic!("{name}: compact seeds are named server_* or client_*");
+        }
+        assert_eq!(encoded, wire, "{name} must be in its one wire form");
+    }
+    assert!(
+        server > 0 && client > 0,
+        "the compact seed corpus needs both directions"
+    );
+}

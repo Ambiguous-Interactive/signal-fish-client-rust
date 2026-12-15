@@ -41,3 +41,8 @@ doc = false
 name = "fuzz_token_binding"
 path = "fuzz_targets/fuzz_token_binding.rs"
 doc = false
+
+[[bin]]
+name = "fuzz_compact_frame"
+path = "fuzz_targets/fuzz_compact_frame.rs"
+doc = false
