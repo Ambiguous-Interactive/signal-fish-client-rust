@@ -491,6 +491,7 @@ impl FortressScenario {
                 payload,
                 seq,
                 epoch,
+                ..
             } => self.receive_relay(from_player, encoding, payload, seq, epoch),
             SignalFishEvent::ProtocolViolation { diagnostic, .. } => {
                 self.fail(format!("Signal Fish protocol violation: {diagnostic}"));

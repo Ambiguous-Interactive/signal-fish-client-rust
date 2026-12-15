@@ -1630,6 +1630,7 @@ mod tests {
             connection_info: None,
             epoch: Some(1),
             seq: Some(0),
+            sender_index: None,
         }];
         current_players.extend(peers.iter().map(|peer| crate::protocol::PlayerInfo {
             id: *peer,
@@ -1640,6 +1641,7 @@ mod tests {
             connection_info: None,
             epoch: Some(1),
             seq: Some(0),
+            sender_index: None,
         }));
         let payload = crate::protocol::RoomJoinedPayload {
             room_id: uuid(100),
@@ -1729,6 +1731,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 })
                 .collect(),
             is_authority: false,

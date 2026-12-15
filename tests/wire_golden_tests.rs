@@ -488,6 +488,237 @@ fn binary_game_data_server_wire_fixtures_conform() {
     );
 }
 
+/// Compact game-data lifecycle and event faces (server issue #2049).
+///
+/// A compact recipient gets `sender_index` beside `epoch` on every
+/// `PlayerInfo` and on `PlayerReconnected` itself; the compact event mapping
+/// gives `GameDataBinary` the `class`/`key` pair of a text `GameData`. The
+/// lines follow the server's field order (`epoch, seq, sender_index` and
+/// `player_id, epoch, sender_index, player`).
+#[test]
+fn compact_sender_index_and_class_server_wire_fixtures_conform() {
+    const SERVER_MESSAGES: &str = r#"
+{"type": "PlayerJoined", "data": {"player": {"id": "00000000-0000-0000-0000-00000000000b", "name": "Bob", "is_authority": false, "is_ready": false, "connected_at": "2024-01-02T03:04:05Z", "epoch": 1, "seq": 0, "sender_index": 4}}}
+{"type": "PlayerReconnected", "data": {"player_id": "00000000-0000-0000-0000-00000000000a", "epoch": 2, "sender_index": 5, "player": {"id": "00000000-0000-0000-0000-00000000000a", "name": "Current Name", "is_authority": false, "is_ready": false, "epoch": 2, "seq": 0, "sender_index": 5}}}
+{"type": "GameDataBinary", "data": {"from_player": "00000000-0000-0000-0000-00000000000a", "encoding": "message_pack", "payload": [129, 161, 120, 1], "seq": 300, "epoch": 1, "class": "latest", "key": 7}}
+{"type": "GameDataBinary", "data": {"from_player": "00000000-0000-0000-0000-00000000000a", "encoding": "message_pack", "payload": [129, 161, 120, 1], "seq": 301, "epoch": 1, "class": "volatile"}}
+"#;
+    assert_conformance::<ServerMessage>("compact-game-data-fixtures", SERVER_MESSAGES);
+}
+
+/// The server's compact goldens (server issue #2049, `docs/protocol.md`
+/// "Compact game data"; signal-fish-server `tests/v3_compact_wire_golden.rs`)
+/// through a real driver, in both directions.
+///
+/// Inbound, the three server broadcast goldens decode to the events their
+/// senders' sender indexes and relay baselines name. Outbound, the client's
+/// latest MessagePack golden is the exact frame on the wire, and the opted-in
+/// `Authenticate` requests `compact_game_data` after `room_operation_ids`.
+#[cfg(feature = "polling-client")]
+#[test]
+fn compact_frames_through_the_polling_driver_match_the_server_goldens() {
+    use signal_fish_client::protocol::{
+        DeliveryClass, GameDataEncoding, LobbyState, PlayerInfo, RoomJoinedPayload,
+    };
+    use signal_fish_client::transport::TransportFrame;
+    use signal_fish_client::{
+        GameDataDelivery, JoinRoomParams, SignalFishConfig, SignalFishError, SignalFishEvent,
+        SignalFishPollingClient, Transport,
+    };
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    #[derive(Clone, Default)]
+    struct Script {
+        incoming: Arc<Mutex<VecDeque<TransportFrame>>>,
+        sent: Arc<Mutex<Vec<TransportFrame>>>,
+    }
+
+    impl Transport for Script {
+        fn poll_send(
+            &mut self,
+            _cx: &mut Context<'_>,
+            frame: &mut Option<TransportFrame>,
+        ) -> Poll<Result<(), SignalFishError>> {
+            if let Some(frame) = frame.take() {
+                self.sent.lock().unwrap().push(frame);
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<TransportFrame, SignalFishError>>> {
+            match self.incoming.lock().unwrap().pop_front() {
+                Some(frame) => Poll::Ready(Some(Ok(frame))),
+                None => Poll::Pending,
+            }
+        }
+
+        fn poll_close(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), SignalFishError>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn abort(&mut self) {}
+    }
+
+    fn text(json: &str) -> TransportFrame {
+        TransportFrame::Text(json.to_string())
+    }
+
+    fn hex(raw: &str) -> Vec<u8> {
+        let digits: Vec<u8> = raw.bytes().filter(u8::is_ascii_hexdigit).collect();
+        digits
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn player(id: u128, seq: u64, sender_index: u32) -> PlayerInfo {
+        PlayerInfo {
+            id: uuid::Uuid::from_u128(id),
+            name: format!("player-{id}"),
+            is_authority: id == 1,
+            is_ready: false,
+            connected_at: "2026-01-01T00:00:00Z".into(),
+            connection_info: None,
+            epoch: Some(1),
+            seq: Some(seq),
+            sender_index: Some(sender_index),
+        }
+    }
+
+    let script = Script::default();
+    script.incoming.lock().unwrap().extend([
+        text(r#"{"type":"Authenticated","data":{"app_name":"test","rate_limits":{"per_minute":60,"per_hour":1000,"per_day":10000}}}"#),
+        text(r#"{"type":"ProtocolInfo","data":{"capabilities":["compact_game_data"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"]}}"#),
+    ]);
+    let mut config = SignalFishConfig::new("app")
+        .enable_v3()
+        .enable_compact_game_data();
+    config.game_data_format = Some(GameDataEncoding::MessagePack);
+    let mut client = SignalFishPollingClient::new(script.clone(), config);
+    for _ in 0..8 {
+        let _ = client.poll();
+    }
+    assert!(client.is_authenticated());
+
+    let first_sent = script.sent.lock().unwrap()[0].clone();
+    let TransportFrame::Text(authenticate) = first_sent else {
+        panic!("Authenticate is a text frame");
+    };
+    let authenticate: serde_json::Value = serde_json::from_str(&authenticate).unwrap();
+    assert_eq!(
+        authenticate["data"]["requested_capabilities"],
+        serde_json::json!(["room_operation_ids", "compact_game_data"])
+    );
+
+    client
+        .join_room(JoinRoomParams::new("game", "local"))
+        .expect("join must be admitted");
+    let _ = client.poll();
+    // Baselines put each golden's seq right after its sender's watermark.
+    let room = ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
+        room_id: uuid::Uuid::from_u128(10),
+        room_code: "ROOM".into(),
+        player_id: uuid::Uuid::from_u128(1),
+        game_name: "game".into(),
+        max_players: 8,
+        supports_authority: true,
+        current_players: vec![
+            player(1, 0, 0),
+            player(3, 42, 3),
+            player(127, 2_097_150, 127),
+            player(130, 299, 130),
+        ],
+        is_authority: true,
+        lobby_state: LobbyState::Lobby,
+        ready_players: vec![],
+        relay_type: "websocket".into(),
+        current_spectators: vec![],
+        ice_servers: vec![],
+        reconnection_token: Some("token".into()),
+    }));
+    let long_json = format!("\"{}\"", "a".repeat(254));
+    assert_eq!(long_json.len(), 256);
+    let mut latest_json = hex("01 7f ff ff 7f 7f");
+    latest_json.extend_from_slice(long_json.as_bytes());
+    assert_eq!(latest_json.len(), 262);
+    script.incoming.lock().unwrap().extend([
+        text(&serde_json::to_string(&room).unwrap()),
+        TransportFrame::Binary(hex("00 03 2b 7b 22 78 22 3a 31 7d")),
+        TransportFrame::Binary(hex("05 82 01 ac 02 07 81 a1 78 01")),
+        TransportFrame::Binary(latest_json),
+    ]);
+    let mut events = Vec::new();
+    for _ in 0..8 {
+        events.extend(client.poll());
+    }
+    let game_data = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                SignalFishEvent::GameData { .. } | SignalFishEvent::GameDataBinary { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SignalFishEvent::ProtocolViolation { .. })),
+        "{events:?}"
+    );
+    assert!(matches!(
+        game_data.as_slice(),
+        [
+            SignalFishEvent::GameData {
+                from_player: first,
+                data,
+                seq: Some(43),
+                epoch: Some(1),
+                class: None,
+                key: None,
+            },
+            SignalFishEvent::GameDataBinary {
+                from_player: second,
+                encoding: GameDataEncoding::MessagePack,
+                payload,
+                seq: Some(300),
+                epoch: Some(1),
+                class: Some(DeliveryClass::Latest),
+                key: Some(7),
+            },
+            SignalFishEvent::GameData {
+                from_player: third,
+                seq: Some(2_097_151),
+                class: Some(DeliveryClass::Latest),
+                key: Some(127),
+                ..
+            },
+        ] if *first == uuid::Uuid::from_u128(3)
+            && *data == serde_json::json!({"x": 1})
+            && *second == uuid::Uuid::from_u128(130)
+            && *payload == [0x81, 0xa1, 0x78, 0x01]
+            && *third == uuid::Uuid::from_u128(127)
+    ));
+
+    script.sent.lock().unwrap().clear();
+    client
+        .send_binary_game_data_with_delivery(
+            vec![0x81, 0xa1, 0x78, 0x01],
+            GameDataDelivery::Latest { key: 7 },
+        )
+        .expect("a latest binary send needs compact frames, which are negotiated");
+    let _ = client.poll();
+    assert_eq!(
+        *script.sent.lock().unwrap(),
+        [TransportFrame::Binary(hex("05 07 81 a1 78 01"))]
+    );
+}
+
 /// The v2-dialect client-message floor must parse from hand-built wire
 /// lines.
 ///
@@ -531,7 +762,9 @@ fn v2_client_message_wire_fixtures_conform() {
 fn client_message_outbound_pin(message: &ClientMessage) -> &'static str {
     match message {
         ClientMessage::Authenticate { .. } => {
-            "v3-client corpus `Authenticate` line (both faces) plus the perf-lab lobby ledgers"
+            "v3-client corpus `Authenticate` line (both faces) plus the perf-lab lobby ledgers; \
+             the compact-opt-in `requested_capabilities` face by \
+             `compact_frames_through_the_polling_driver_match_the_server_goldens`"
         }
         ClientMessage::JoinRoom { .. } => {
             "`quick_match_join_room_omits_every_unset_optional_member` (omission and \

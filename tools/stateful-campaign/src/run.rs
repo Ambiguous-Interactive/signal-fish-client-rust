@@ -1841,6 +1841,7 @@ fn build_echo_message(
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 }],
                 is_authority: false,
                 lobby_state: LobbyState::Waiting,

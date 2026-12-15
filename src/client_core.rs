@@ -13,11 +13,17 @@ use crate::client::{
     GameDataDelivery, JoinRoomParams, ProtocolViolationPolicy, RoomRole, SignalFishConfig,
 };
 use crate::event::{ProtocolViolationKind, ServerErrorInfo, SignalFishEvent};
+use crate::protocol::compact::{
+    decode_compact_server_frame, encode_compact_client_frame, CompactClientFrame, CompactEncoding,
+    CompactServerFrame,
+};
 use crate::protocol::{
     ClientMessage, ConnectionInfo, DeliveryClass, GameDataEncoding, PlayerId, RoomId,
     RoomOperationId, RoomOperationRequest, RoomOperationResult, ServerMessage, SessionGeneration,
-    SessionPlanPayload, Topology, TransportKind, ROOM_OPERATION_IDS_CAPABILITY,
+    SessionPlanPayload, Topology, TransportKind, COMPACT_GAME_DATA_CAPABILITY,
+    ROOM_OPERATION_IDS_CAPABILITY,
 };
+use crate::sender_index::SenderIndexTable;
 use crate::signal::PeerSignal;
 #[cfg(feature = "tokio-runtime")]
 use crate::transport::TransportDiagnostics;
@@ -32,6 +38,80 @@ pub(crate) struct FrameOutcome {
     /// the backend's own contract, so both drivers treat this exactly like a
     /// terminal transport receive error regardless of the violation policy.
     pub(crate) input_error: Option<String>,
+    /// Set by the frame that negotiated `compact_game_data`. The driver then
+    /// calls [`Transport::set_compact_game_data`](crate::Transport::set_compact_game_data)
+    /// before it hands the transport any compact frame.
+    pub(crate) compact_game_data_negotiated: bool,
+}
+
+/// One `Authenticate.requested_capabilities` token that the client knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Capability {
+    /// [`ROOM_OPERATION_IDS_CAPABILITY`].
+    RoomOperationIds,
+    /// [`COMPACT_GAME_DATA_CAPABILITY`].
+    CompactGameData,
+}
+
+impl Capability {
+    /// Every known capability, in the order `Authenticate` lists them.
+    const ALL: [Self; 2] = [Self::RoomOperationIds, Self::CompactGameData];
+
+    pub(crate) const fn token(self) -> &'static str {
+        match self {
+            Self::RoomOperationIds => ROOM_OPERATION_IDS_CAPABILITY,
+            Self::CompactGameData => COMPACT_GAME_DATA_CAPABILITY,
+        }
+    }
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::RoomOperationIds => 0b01,
+            Self::CompactGameData => 0b10,
+        }
+    }
+}
+
+/// A set of known capabilities: the ones the client requested, or the ones
+/// `ProtocolInfo` echoed. Both follow one rule: an echo of a token the
+/// client did not request is a protocol violation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CapabilitySet(u8);
+
+impl CapabilitySet {
+    pub(crate) const EMPTY: Self = Self(0);
+
+    #[must_use]
+    pub(crate) const fn with(self, capability: Capability) -> Self {
+        Self(self.0 | capability.bit())
+    }
+
+    pub(crate) const fn contains(self, capability: Capability) -> bool {
+        self.0 & capability.bit() != 0
+    }
+
+    /// The known capabilities among `tokens`. Unknown tokens are ignored.
+    fn from_tokens(tokens: &[String]) -> Self {
+        Capability::ALL
+            .into_iter()
+            .filter(|capability| tokens.iter().any(|token| token == capability.token()))
+            .fold(Self::EMPTY, Self::with)
+    }
+
+    const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// The `requested_capabilities` wire list, or `None` when empty so the
+    /// field is omitted.
+    fn tokens(self) -> Option<Vec<String>> {
+        let tokens: Vec<String> = Capability::ALL
+            .into_iter()
+            .filter(|capability| self.contains(*capability))
+            .map(|capability| capability.token().to_string())
+            .collect();
+        (!tokens.is_empty()).then_some(tokens)
+    }
 }
 
 pub(crate) enum CoreCommand {
@@ -114,7 +194,7 @@ pub(crate) enum ClientOperation {
     JoinRoom(JoinRoomParams),
     LeaveRoom,
     GameData(serde_json::Value, GameDataDelivery),
-    Binary(Vec<u8>),
+    Binary(Vec<u8>, GameDataDelivery),
     SetReady,
     StartGame,
     RequestAuthority(bool),
@@ -151,6 +231,7 @@ impl FrameOutcome {
             events: Vec::new(),
             disconnect: false,
             input_error: None,
+            compact_game_data_negotiated: false,
         }
     }
 }
@@ -198,8 +279,11 @@ const ABSOLUTE_ROSTER_CAPACITY: usize = 256;
 pub(crate) struct ClientCore {
     snapshot: ClientSnapshot,
     protocol_info_seen: bool,
-    requested_room_operation_ids: bool,
-    room_operation_ids: bool,
+    /// Capabilities `Authenticate` requested.
+    requested_capabilities: CapabilitySet,
+    /// Capabilities negotiated on this connection: requested, echoed by a
+    /// v3 `ProtocolInfo`.
+    capabilities: CapabilitySet,
     mesh_capable: bool,
     /// Inbound per-frame bound declared by the transport via
     /// [`Transport::max_frame_hint`](crate::Transport::max_frame_hint).
@@ -222,6 +306,9 @@ pub(crate) struct ClientCore {
     authority_player: Option<PlayerId>,
     room_finalized: bool,
     room_players: HashSet<PlayerId>,
+    // Compact sender indexes of the current room (empty unless
+    // `compact_game_data` was negotiated).
+    sender_indexes: SenderIndexTable,
     // Player-slot capacity advertised by the latest authoritative baseline
     // (`RoomJoined`/`Reconnected`). Spectator baselines omit the field on the
     // wire, leaving the absolute [`ABSOLUTE_ROSTER_CAPACITY`] fallback as the
@@ -374,9 +461,7 @@ impl ClientCore {
             protocol_version: config.protocol_version,
             supported_transports: config.supported_transports.clone(),
             supported_topologies: config.supported_topologies.clone(),
-            requested_capabilities: config
-                .requests_room_operation_ids()
-                .then(|| vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()]),
+            requested_capabilities: config.requested_capabilities().tokens(),
             connect_token: config.connect_token.clone(),
         }
     }
@@ -395,11 +480,31 @@ impl ClientCore {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_room_operation_ids(
         requested_game_data_format: Option<GameDataEncoding>,
         violation_policy: ProtocolViolationPolicy,
         mesh_capable: bool,
         requested_room_operation_ids: bool,
+    ) -> Self {
+        let requested = if requested_room_operation_ids {
+            CapabilitySet::EMPTY.with(Capability::RoomOperationIds)
+        } else {
+            CapabilitySet::EMPTY
+        };
+        Self::new_with_capabilities(
+            requested_game_data_format,
+            violation_policy,
+            mesh_capable,
+            requested,
+        )
+    }
+
+    pub(crate) fn new_with_capabilities(
+        requested_game_data_format: Option<GameDataEncoding>,
+        violation_policy: ProtocolViolationPolicy,
+        mesh_capable: bool,
+        requested_capabilities: CapabilitySet,
     ) -> Self {
         Self {
             snapshot: ClientSnapshot {
@@ -408,8 +513,8 @@ impl ClientCore {
                 ..ClientSnapshot::default()
             },
             protocol_info_seen: false,
-            requested_room_operation_ids,
-            room_operation_ids: false,
+            requested_capabilities,
+            capabilities: CapabilitySet::EMPTY,
             mesh_capable,
             max_inbound_frame: None,
             stats: ClientStats::default(),
@@ -421,6 +526,7 @@ impl ClientCore {
             authority_player: None,
             room_finalized: false,
             room_players: HashSet::new(),
+            sender_indexes: SenderIndexTable::default(),
             room_max_players: None,
             session_plan_seen: false,
             session_peers: HashSet::new(),
@@ -490,6 +596,15 @@ impl ClientCore {
 
     pub(crate) fn effective_game_data_format(&self) -> Option<GameDataEncoding> {
         self.snapshot.effective_game_data_format
+    }
+
+    fn room_operation_ids(&self) -> bool {
+        self.capabilities.contains(Capability::RoomOperationIds)
+    }
+
+    /// Whether this connection negotiated compact game-data frames.
+    pub(crate) fn compact_game_data(&self) -> bool {
+        self.capabilities.contains(Capability::CompactGameData)
     }
 
     #[cfg(all(feature = "mesh", feature = "tokio-runtime"))]
@@ -566,7 +681,7 @@ impl ClientCore {
         if self.pending_room_operation.is_some() && !matches!(operation, ClientOperation::Ping) {
             return Err(crate::SignalFishError::RoomOperationPending);
         }
-        if matches!(operation, ClientOperation::PromoteToMesh) && !self.room_operation_ids {
+        if matches!(operation, ClientOperation::PromoteToMesh) && !self.room_operation_ids() {
             // Promotion has no legacy top-level face: without the negotiated
             // capability the request cannot be correlated or answered.
             return Err(crate::SignalFishError::RoomOperationIdsUnsupported);
@@ -583,7 +698,7 @@ impl ClientCore {
         let required_role = match operation {
             ClientOperation::LeaveRoom
             | ClientOperation::GameData(..)
-            | ClientOperation::Binary(_)
+            | ClientOperation::Binary(..)
             | ClientOperation::SetReady
             | ClientOperation::StartGame
             | ClientOperation::RequestAuthority(_)
@@ -616,16 +731,30 @@ impl ClientCore {
         match operation {
             ClientOperation::GameData(_, GameDataDelivery::Latest { .. })
             | ClientOperation::GameData(_, GameDataDelivery::Volatile)
-            | ClientOperation::Binary(_)
+            | ClientOperation::Binary(..)
             | ClientOperation::Signal(..)
             | ClientOperation::RawSignal(..)
             | ClientOperation::TransportStatus(..) => self.ensure_v3()?,
             _ => {}
         }
-        if matches!(&operation, ClientOperation::Binary(_))
+        if matches!(&operation, ClientOperation::Binary(..))
             && self.effective_game_data_format() == Some(GameDataEncoding::Json)
         {
             return Err(crate::SignalFishError::BinaryFormatNotNegotiated);
+        }
+        if matches!(
+            &operation,
+            ClientOperation::Binary(
+                _,
+                GameDataDelivery::Latest { .. } | GameDataDelivery::Volatile
+            )
+        ) && !self.compact_game_data()
+        {
+            // A legacy binary frame has no class field: only a compact frame
+            // can carry latest or volatile delivery.
+            return Err(crate::SignalFishError::ProtocolUnsupported {
+                mode: "legacy-binary",
+            });
         }
         match operation {
             ClientOperation::Signal(_, requested_generation, _)
@@ -759,7 +888,7 @@ impl ClientCore {
         let room_scoped = matches!(
             operation,
             ClientOperation::GameData(..)
-                | ClientOperation::Binary(_)
+                | ClientOperation::Binary(..)
                 | ClientOperation::Signal(..)
                 | ClientOperation::RawSignal(..)
         );
@@ -816,7 +945,7 @@ impl ClientCore {
     ) -> crate::error::Result<(CoreCommand, Option<ClientOperationAdmission>)> {
         self.validate(&operation)?;
         let mut admission = Self::admission_for(&operation);
-        if self.room_operation_ids {
+        if self.room_operation_ids() {
             if let Some(admission) = &mut admission {
                 admission.pending.operation_id = Some(RoomOperationId::new_v4());
             }
@@ -840,8 +969,9 @@ impl ClientCore {
                 };
                 ClientMessage::GameData { data, class, key }
             }
-            ClientOperation::Binary(payload) => {
-                return Ok((CoreCommand::Binary(payload), admission));
+            ClientOperation::Binary(payload, delivery) => {
+                let frame = self.frame_binary_game_data(payload, delivery)?;
+                return Ok((CoreCommand::Binary(frame), admission));
             }
             ClientOperation::SetReady => ClientMessage::PlayerReady,
             ClientOperation::StartGame => ClientMessage::StartGame,
@@ -927,6 +1057,39 @@ impl ClientCore {
             message
         };
         Ok((CoreCommand::Message(message), admission))
+    }
+
+    /// The physical binary frame for one binary game-data send: the raw
+    /// payload on a legacy connection, or a compact broadcast frame whose
+    /// `enc` is the negotiated binary format. Admission counts these framed
+    /// bytes, so queue and byte budgets see what the transport sends.
+    fn frame_binary_game_data(
+        &self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> crate::error::Result<Vec<u8>> {
+        if !self.compact_game_data() {
+            return Ok(payload);
+        }
+        let Some(format) = self.effective_game_data_format() else {
+            // Validation requires a negotiated binary format first; keep
+            // the invariant fail-closed.
+            return Err(crate::SignalFishError::BinaryFormatNotNegotiated);
+        };
+        let frame = CompactClientFrame::Broadcast {
+            encoding: CompactEncoding::from(format),
+            delivery,
+            codec: None,
+            payload: &payload,
+        };
+        let mut wire = Vec::new();
+        encode_compact_client_frame(&frame, &mut wire).map_err(|error| {
+            crate::SignalFishError::Io(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                error.to_string(),
+            ))
+        })?;
+        Ok(wire)
     }
 
     fn ensure_v3(&self) -> crate::error::Result<()> {
@@ -1027,11 +1190,13 @@ impl ClientCore {
         self.snapshot.session_transport = None;
         self.snapshot.quarantined = false;
         self.protocol_info_seen = false;
-        self.room_operation_ids = false;
+        self.capabilities = CapabilitySet::EMPTY;
+        self.snapshot.compact_game_data = false;
         self.snapshot.room_role = None;
         self.authority_player = None;
         self.room_finalized = false;
         self.room_players.clear();
+        self.sender_indexes.clear();
         self.room_max_players = None;
         self.session_plan_seen = false;
         self.session_peers.clear();
@@ -1078,6 +1243,7 @@ impl ClientCore {
                 return FrameOutcome {
                     events: Vec::new(),
                     disconnect: false,
+                    compact_game_data_negotiated: false,
                     input_error: Some(format!(
                         "inbound frame of {frame_bytes} bytes exceeds the \
                          transport max frame hint of {max_bytes} bytes"
@@ -1105,11 +1271,7 @@ impl ClientCore {
         if self.is_transport_ready() {
             self.process_frame(frame)
         } else {
-            FrameOutcome {
-                events: Vec::new(),
-                disconnect: false,
-                input_error: None,
-            }
+            FrameOutcome::new()
         }
     }
 
@@ -1320,7 +1482,9 @@ impl ClientCore {
         }
 
         if !duplicate_reconnect {
+            let compact_before = self.compact_game_data();
             self.update_state(&server_msg);
+            outcome.compact_game_data_negotiated = !compact_before && self.compact_game_data();
             outcome.events.push(SignalFishEvent::from(server_msg));
         }
         outcome
@@ -1413,7 +1577,7 @@ impl ClientCore {
             return Ok(NormalizedRoomMessage::Message(message));
         };
 
-        if !self.room_operation_ids {
+        if !self.room_operation_ids() {
             return Err(
                 "lifecycle violation: RoomOperationResult arrived without negotiating room_operation_ids"
                     .into(),
@@ -1611,6 +1775,9 @@ impl ClientCore {
             );
             return outcome;
         };
+        if self.compact_game_data() {
+            return self.process_compact_binary(&bytes, effective_game_data_format);
+        }
         let mut observe_representation_violation = false;
         if let Err(diagnostic) = accountability::validate_physical_binary_allowed(
             &mut self.accountability,
@@ -1691,6 +1858,189 @@ impl ClientCore {
         self.update_state(&server_msg);
         outcome.events.push(SignalFishEvent::from(server_msg));
         outcome
+    }
+
+    /// Process one inbound binary frame on a compact connection.
+    ///
+    /// Once `compact_game_data` is negotiated, every inbound binary frame is
+    /// a compact frame. A room broadcast maps to the event that the same
+    /// payload produces on a legacy connection: an `enc=json` frame to
+    /// [`SignalFishEvent::GameData`], a frame in the negotiated binary format
+    /// to [`SignalFishEvent::GameDataBinary`]. Both carry the frame's class
+    /// and key, and both pass the same delivery accountability, stale and
+    /// quarantine rules as legacy game data.
+    fn process_compact_binary(
+        &mut self,
+        bytes: &[u8],
+        negotiated: GameDataEncoding,
+    ) -> FrameOutcome {
+        let mut outcome = FrameOutcome::new();
+        let frame = match decode_compact_server_frame(bytes) {
+            Ok(frame) => frame,
+            Err(error) => {
+                tracing::warn!(
+                    "failed to decode compact game-data frame ({} bytes): {error}",
+                    bytes.len()
+                );
+                self.push_compact_decode_failure(&mut outcome, error.to_string(), bytes);
+                return outcome;
+            }
+        };
+        let (encoding, delivery, sender_index, seq, payload) = match frame {
+            CompactServerFrame::Broadcast {
+                encoding,
+                delivery,
+                sender_index,
+                seq,
+                codec: None,
+                payload,
+            } => (encoding, delivery, sender_index, seq, payload),
+            CompactServerFrame::Broadcast { codec: Some(_), .. }
+            | CompactServerFrame::Addressed { codec: Some(_), .. } => {
+                self.reject_compact_representation(
+                    &mut outcome,
+                    "a codec section, but game_data_codecs was not negotiated",
+                );
+                return outcome;
+            }
+            CompactServerFrame::Addressed { .. } => {
+                self.reject_compact_representation(
+                    &mut outcome,
+                    "an addressed frame, but addressed_binary_game_data was not negotiated",
+                );
+                return outcome;
+            }
+        };
+        let json_payload = match encoding.game_data_encoding() {
+            Some(GameDataEncoding::Json) => true,
+            Some(format) if format == negotiated => false,
+            _ => {
+                self.reject_compact_representation(
+                    &mut outcome,
+                    &format!(
+                        "enc {encoding:?}, which is neither Json nor the negotiated {negotiated:?} encoding"
+                    ),
+                );
+                return outcome;
+            }
+        };
+        let sender = match self
+            .sender_indexes
+            .resolve(sender_index, &self.accountability)
+        {
+            Ok(sender) => sender,
+            Err(diagnostic) => {
+                self.reject_inbound(&mut outcome, diagnostic);
+                return outcome;
+            }
+        };
+        let (class, key) = match delivery {
+            GameDataDelivery::Reliable => (None, None),
+            GameDataDelivery::Latest { key } => (Some(DeliveryClass::Latest), Some(key)),
+            GameDataDelivery::Volatile => (Some(DeliveryClass::Volatile), None),
+        };
+        let server_msg = if json_payload {
+            match serde_json::from_slice::<serde_json::Value>(payload) {
+                Ok(data) => ServerMessage::GameData {
+                    from_player: sender.player_id,
+                    data,
+                    seq: Some(seq),
+                    epoch: sender.epoch,
+                    class,
+                    key,
+                },
+                Err(error) => {
+                    let error_text = crate::event::bounded_error_text(&error);
+                    tracing::warn!(
+                        "failed to parse compact JSON game-data payload ({} bytes): {error_text}",
+                        payload.len()
+                    );
+                    self.push_compact_decode_failure(&mut outcome, error_text, bytes);
+                    return outcome;
+                }
+            }
+        } else {
+            ServerMessage::GameDataBinary {
+                from_player: sender.player_id,
+                encoding: negotiated,
+                payload: payload.to_vec(),
+                seq: Some(seq),
+                epoch: sender.epoch,
+                class,
+                key,
+            }
+        };
+
+        self.stats.game_data_received = self.stats.game_data_received.saturating_add(1);
+
+        if let Err(diagnostic) = self.validate_inbound_message(&server_msg) {
+            self.reject_inbound(&mut outcome, diagnostic);
+            return outcome;
+        }
+
+        // The compact header already proved the representation (`enc`
+        // matches the payload's lane), so only the delivery rules remain.
+        let validation =
+            accountability::validate_server_message(&mut self.accountability, &server_msg);
+        // A frame that covered a departed incarnation's `final_seq` retires
+        // that index, whether or not the frame itself passed.
+        self.sender_indexes
+            .after_frame(sender_index, &self.accountability);
+        let disposition = match validation {
+            Ok(disposition) => disposition,
+            Err(diagnostic) => {
+                self.push_violation(&mut outcome.events, diagnostic);
+                match self.violation_policy {
+                    ProtocolViolationPolicy::Disconnect => {
+                        outcome.disconnect = true;
+                        return outcome;
+                    }
+                    ProtocolViolationPolicy::Observe => GameDataDisposition::Apply,
+                    ProtocolViolationPolicy::Quarantine => GameDataDisposition::Stale,
+                }
+            }
+        };
+
+        if disposition == GameDataDisposition::Stale
+            || (self.snapshot.quarantined
+                && self.violation_policy == ProtocolViolationPolicy::Quarantine)
+        {
+            return outcome;
+        }
+
+        self.update_state(&server_msg);
+        outcome.events.push(SignalFishEvent::from(server_msg));
+        outcome
+    }
+
+    /// Surface an undecodable compact frame exactly as an undecodable legacy
+    /// binary frame: a bounded `DecodeFailed` event and the undecodable
+    /// counter.
+    fn push_compact_decode_failure(
+        &mut self,
+        outcome: &mut FrameOutcome,
+        error: String,
+        bytes: &[u8],
+    ) {
+        let disconnect = self.observe_undecodable(&mut outcome.events);
+        self.stats.messages_undecodable = self.stats.messages_undecodable.saturating_add(1);
+        outcome.events.push(SignalFishEvent::DecodeFailed {
+            message_type: Some("CompactGameData".into()),
+            error: crate::event::bounded_text(&error),
+            raw_prefix: bounded_binary_preview(bytes),
+        });
+        outcome.disconnect = disconnect;
+    }
+
+    /// Refuse a well-formed compact frame whose shape this connection did
+    /// not negotiate. Its payload is never surfaced, under every policy.
+    fn reject_compact_representation(&mut self, outcome: &mut FrameOutcome, shape: &str) {
+        self.reject_inbound(
+            outcome,
+            format!(
+                "delivery accountability violation: compact frame representation carried {shape}"
+            ),
+        );
     }
 
     fn observe_undecodable(&mut self, events: &mut Vec<SignalFishEvent>) -> bool {
@@ -1811,19 +2161,17 @@ impl ClientCore {
             ));
         }
 
-        match message {
+        let shape = match message {
             ServerMessage::ProtocolInfo(payload) => {
                 validate_protocol_info_formats(payload)?;
-                if payload
-                    .capabilities
-                    .iter()
-                    .any(|capability| capability == ROOM_OPERATION_IDS_CAPABILITY)
-                    && !self.requested_room_operation_ids
-                {
-                    return Err(
-                        "lifecycle violation: ProtocolInfo enabled unrequested room_operation_ids"
-                            .into(),
-                    );
+                let echoed = CapabilitySet::from_tokens(&payload.capabilities);
+                if let Some(unrequested) = Capability::ALL.into_iter().find(|capability| {
+                    echoed.contains(*capability) && !self.requested_capabilities.contains(*capability)
+                }) {
+                    return Err(format!(
+                        "lifecycle violation: ProtocolInfo enabled unrequested {}",
+                        unrequested.token()
+                    ));
                 }
                 Ok(())
             }
@@ -2003,6 +2351,7 @@ impl ClientCore {
                 player_id,
                 epoch,
                 player,
+                ..
             } => {
                 let protocol_v3 = self
                     .snapshot
@@ -2074,6 +2423,42 @@ impl ClientCore {
             ServerMessage::RoomOperationResult { .. } => Err(
                 "lifecycle violation: RoomOperationResult was not normalized before validation"
                     .into(),
+            ),
+            _ => Ok(()),
+        };
+        shape?;
+        if self.compact_game_data() {
+            self.validate_sender_indexes(message)?;
+        }
+        Ok(())
+    }
+
+    /// On a compact connection every lifecycle message that announces an
+    /// incarnation names its sender index, and no index is reused while the
+    /// room lives. `Reconnected.missed_events` never carries indexes; the
+    /// client never applies them to the table.
+    fn validate_sender_indexes(&self, message: &ServerMessage) -> Result<(), String> {
+        match message {
+            ServerMessage::RoomJoined(payload) => {
+                SenderIndexTable::validate_snapshot("RoomJoined", &payload.current_players)
+            }
+            ServerMessage::Reconnected(payload) => {
+                SenderIndexTable::validate_snapshot("Reconnected", &payload.current_players)
+            }
+            ServerMessage::SpectatorJoined(payload) => {
+                SenderIndexTable::validate_snapshot("SpectatorJoined", &payload.current_players)
+            }
+            ServerMessage::PlayerJoined { player } => self.sender_indexes.validate_join(player),
+            ServerMessage::PlayerReconnected {
+                player_id,
+                epoch,
+                sender_index,
+                player,
+            } => self.sender_indexes.validate_reconnect(
+                *player_id,
+                *epoch,
+                *sender_index,
+                player.as_deref(),
             ),
             _ => Ok(()),
         }
@@ -2276,6 +2661,7 @@ impl ClientCore {
                     player_id,
                     epoch,
                     player,
+                    ..
                 } => {
                     *player_id != payload.player_id
                         && validate_reconnect_metadata(
@@ -2383,12 +2769,14 @@ impl ClientCore {
                         &payload.game_data_formats,
                     ));
                 self.snapshot.server_max_outbound_message_size = payload.max_outbound_message_size;
-                self.room_operation_ids = self.requested_room_operation_ids
-                    && payload.protocol_version.is_some_and(|version| version >= 3)
-                    && payload
-                        .capabilities
-                        .iter()
-                        .any(|capability| capability == ROOM_OPERATION_IDS_CAPABILITY);
+                self.capabilities = if payload.protocol_version.is_some_and(|version| version >= 3)
+                {
+                    CapabilitySet::from_tokens(&payload.capabilities)
+                        .intersection(self.requested_capabilities)
+                } else {
+                    CapabilitySet::EMPTY
+                };
+                self.snapshot.compact_game_data = self.compact_game_data();
                 self.protocol_info_seen = true;
             }
             ServerMessage::RoomJoined(payload) => {
@@ -2411,6 +2799,7 @@ impl ClientCore {
                         .collect(),
                     max_players: Some(payload.max_players),
                 });
+                self.replace_sender_indexes(&payload.current_players);
             }
             ServerMessage::RoomJoinFailed { .. } => {
                 if self
@@ -2443,6 +2832,7 @@ impl ClientCore {
                         .collect(),
                     max_players: Some(payload.max_players),
                 });
+                self.replace_sender_indexes(&payload.current_players);
             }
             ServerMessage::SpectatorJoined(payload) => {
                 self.set_room(RoomBaseline {
@@ -2464,6 +2854,7 @@ impl ClientCore {
                         .collect(),
                     max_players: None,
                 });
+                self.replace_sender_indexes(&payload.current_players);
             }
             ServerMessage::SpectatorJoinFailed { .. } => {
                 if self
@@ -2537,23 +2928,46 @@ impl ClientCore {
                 }
                 self.session_peers.remove(player_id);
                 self.room_players.remove(player_id);
+                if self.compact_game_data() {
+                    self.sender_indexes
+                        .leave(*player_id, *epoch, &self.accountability);
+                }
             }
             ServerMessage::PlayerJoined { player } => {
                 self.room_players.insert(player.id);
                 if player.is_authority {
                     self.authority_player = Some(player.id);
                 }
+                if self.compact_game_data() {
+                    self.sender_indexes.join(player, &self.accountability);
+                }
             }
             ServerMessage::PlayerReconnected {
-                player: Some(player),
-                ..
+                player_id,
+                epoch,
+                sender_index,
+                player,
             } => {
-                self.room_players.insert(player.id);
-                if player.is_authority {
-                    self.authority_player = Some(player.id);
-                } else if self.authority_player == Some(player.id) {
-                    self.authority_player = None;
+                if let Some(player) = player {
+                    self.room_players.insert(player.id);
+                    if player.is_authority {
+                        self.authority_player = Some(player.id);
+                    } else if self.authority_player == Some(player.id) {
+                        self.authority_player = None;
+                    }
                 }
+                if self.compact_game_data() {
+                    self.sender_indexes.reconnect(
+                        *player_id,
+                        *epoch,
+                        *sender_index,
+                        &self.accountability,
+                    );
+                }
+            }
+            ServerMessage::DeliveryReport(_) if self.compact_game_data() => {
+                // A gap report can cover a departed incarnation's tail.
+                self.sender_indexes.sweep(&self.accountability);
             }
             ServerMessage::AuthorityChanged {
                 authority_player, ..
@@ -2570,6 +2984,14 @@ impl ClientCore {
         }
     }
 
+    /// Replace the sender-index table with an applied room snapshot. The
+    /// snapshot was validated first, so every player carries an index.
+    fn replace_sender_indexes(&mut self, players: &[crate::protocol::PlayerInfo]) {
+        if self.compact_game_data() {
+            self.sender_indexes.replace(players);
+        }
+    }
+
     fn set_room(&mut self, baseline: RoomBaseline) {
         self.snapshot.player_id = Some(baseline.player_id);
         self.snapshot.room_id = Some(baseline.room_id);
@@ -2583,6 +3005,7 @@ impl ClientCore {
         self.authority_player = baseline.authority_player;
         self.room_finalized = baseline.finalized;
         self.room_players = baseline.players;
+        self.sender_indexes.clear();
         self.room_max_players = baseline.max_players;
         self.session_plan_seen = false;
         self.session_peers.clear();
@@ -2629,6 +3052,7 @@ impl ClientCore {
         self.authority_player = None;
         self.room_finalized = false;
         self.room_players.clear();
+        self.sender_indexes.clear();
         self.room_max_players = None;
         self.session_plan_seen = false;
         self.session_peers.clear();
@@ -2969,16 +3393,18 @@ fn validate_protocol_info_formats(
             "lifecycle violation: ProtocolInfo version range {version_tuple:?} and transports presence do not form a coherent v2/v3 negotiation"
         )),
     }?;
-    if payload
-        .capabilities
-        .iter()
-        .any(|capability| capability == ROOM_OPERATION_IDS_CAPABILITY)
-        && payload.protocol_version.is_none_or(|version| version < 3)
-    {
-        return Err(
-            "lifecycle violation: ProtocolInfo advertised room_operation_ids below protocol v3"
-                .into(),
-        );
+    if payload.protocol_version.is_none_or(|version| version < 3) {
+        // Every known capability is a protocol-v3 extension.
+        let advertised = CapabilitySet::from_tokens(&payload.capabilities);
+        if let Some(capability) = Capability::ALL
+            .into_iter()
+            .find(|capability| advertised.contains(*capability))
+        {
+            return Err(format!(
+                "lifecycle violation: ProtocolInfo advertised {} below protocol v3",
+                capability.token()
+            ));
+        }
     }
     Ok(())
 }
@@ -3541,6 +3967,7 @@ mod tests {
             connection_info: None,
             epoch: Some(1),
             seq: Some(0),
+            sender_index: None,
         }
     }
 
@@ -3723,7 +4150,7 @@ mod tests {
         let _ = process(&mut unsolicited, authenticated());
         let outcome = process(&mut unsolicited, protocol_info_with_room_operation_ids(3));
         assert_lifecycle_violation_containing(&outcome, "unrequested room_operation_ids");
-        assert!(!unsolicited.room_operation_ids);
+        assert!(!unsolicited.room_operation_ids());
 
         let mut below_v3 = ClientCore::new_with_room_operation_ids(
             Some(GameDataEncoding::Json),
@@ -3740,7 +4167,7 @@ mod tests {
             .push(ROOM_OPERATION_IDS_CAPABILITY.to_string());
         let outcome = process(&mut below_v3, ServerMessage::ProtocolInfo(payload));
         assert_lifecycle_violation_containing(&outcome, "below protocol v3");
-        assert!(!below_v3.room_operation_ids);
+        assert!(!below_v3.room_operation_ids());
 
         let mut unknown_only = ClientCore::new_with_room_operation_ids(
             Some(GameDataEncoding::Json),
@@ -3758,7 +4185,7 @@ mod tests {
             outcome.events.as_slice(),
             [SignalFishEvent::ProtocolInfo(_)]
         ));
-        assert!(!unknown_only.room_operation_ids);
+        assert!(!unknown_only.room_operation_ids());
     }
 
     #[test]
@@ -3828,7 +4255,7 @@ mod tests {
         );
 
         let _ = process(&mut core, protocol_info_with_room_operation_ids(3));
-        assert!(core.room_operation_ids);
+        assert!(core.room_operation_ids());
         let outcome = process(&mut core, room_joined());
         assert!(matches!(
             outcome.events.as_slice(),
@@ -5382,12 +5809,12 @@ mod tests {
             &mut core,
             ClientOperation::JoinRoom(JoinRoomParams::new("game", "local")),
         );
-        assert!(core.room_operation_ids);
+        assert!(core.room_operation_ids());
         assert!(core.pending_room_operation.is_some());
 
         let disconnected = core.disconnect(Some("transport closed".into()));
         assert!(matches!(disconnected, SignalFishEvent::Disconnected { .. }));
-        assert!(!core.room_operation_ids);
+        assert!(!core.room_operation_ids());
         assert!(core.pending_room_operation.is_none());
         assert!(core.pending_reconnects.is_empty());
     }
@@ -5574,6 +6001,7 @@ mod tests {
                 player_id: PlayerId::from_u128(PEER),
                 epoch: Some(2),
                 player: None,
+                sender_index: None,
             },
         );
         let stale = process(&mut core, game_data(2));
@@ -5738,7 +6166,10 @@ mod tests {
                     GameDataDelivery::Latest { key: 7 },
                 ),
             ),
-            player_only("binary data", ClientOperation::Binary(vec![1])),
+            player_only(
+                "binary data",
+                ClientOperation::Binary(vec![1], crate::client::GameDataDelivery::Reliable),
+            ),
             player_only("ready", ClientOperation::SetReady),
             player_only("start", ClientOperation::StartGame),
             player_only("request authority", ClientOperation::RequestAuthority(true)),
@@ -8135,6 +8566,7 @@ mod tests {
                 seq: Some(0),
                 ..player(PEER)
             })),
+            sender_index: None,
         };
         for policy in [
             ProtocolViolationPolicy::Quarantine,
@@ -8175,6 +8607,7 @@ mod tests {
                 seq: Some(0),
                 ..player(PEER)
             })),
+            sender_index: None,
         };
         let mut core = ClientCore::new(
             Some(GameDataEncoding::Json),
@@ -8719,6 +9152,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(2),
                     seq: Some(0),
+                    sender_index: None,
                 },
             },
         );
@@ -9218,6 +9652,1030 @@ mod tests {
                 core.pending_room_operation.is_some(),
                 "{name}: a different correlated operation must not release the fence"
             );
+        }
+    }
+
+    mod compact {
+        //! Compact game-data frames in the shared core (server issue #2049, client
+        //! issue #318): negotiation, the sender-index table, inbound mapping,
+        //! accountability and outbound framing.
+
+        use super::*;
+        use crate::protocol::compact::{
+            encode_compact_server_frame, CompactCodecSection, GameDataCodec,
+        };
+        use crate::protocol::{
+            DeliveryCountersByClass, DeliveryGap, DeliveryGapReason, DeliveryReportPayload,
+            VolatileDeliveryCounters,
+        };
+
+        /// `{"x":1}` as MessagePack: the payload of the server's goldens.
+        const MSGPACK: &[u8] = &[0x81, 0xa1, 0x78, 0x01];
+        const JSON: &[u8] = br#"{"x":1}"#;
+
+        /// Sender indexes of `room_joined()`'s players, in roster order.
+        const LOCAL_INDEX: u32 = 0;
+        const PEER_INDEX: u32 = 1;
+        const THIRD: u128 = 4;
+        const THIRD_INDEX: u32 = 2;
+
+        fn compact_capabilities() -> CapabilitySet {
+            CapabilitySet::EMPTY
+                .with(Capability::RoomOperationIds)
+                .with(Capability::CompactGameData)
+        }
+
+        fn v3_protocol_info_with(capabilities: &[&str]) -> ServerMessage {
+            let ServerMessage::ProtocolInfo(mut payload) = protocol_info(Some(3)) else {
+                unreachable!("protocol_info helper always returns ProtocolInfo")
+            };
+            payload.game_data_formats = vec![GameDataEncoding::Json, GameDataEncoding::MessagePack];
+            payload.capabilities = capabilities.iter().map(ToString::to_string).collect();
+            ServerMessage::ProtocolInfo(payload)
+        }
+
+        fn compact_protocol_info() -> ServerMessage {
+            v3_protocol_info_with(&[ROOM_OPERATION_IDS_CAPABILITY, COMPACT_GAME_DATA_CAPABILITY])
+        }
+
+        fn indexed(player: PlayerInfo, index: u32) -> PlayerInfo {
+            PlayerInfo {
+                sender_index: Some(index),
+                ..player
+            }
+        }
+
+        fn index_players(players: &mut [PlayerInfo]) {
+            for (index, player) in players.iter_mut().enumerate() {
+                player.sender_index =
+                    Some(u32::try_from(index).expect("fixture rosters are small"));
+            }
+        }
+
+        fn compact_room_joined() -> ServerMessage {
+            let ServerMessage::RoomJoined(mut payload) = room_joined() else {
+                unreachable!("room_joined helper always returns RoomJoined")
+            };
+            index_players(&mut payload.current_players);
+            ServerMessage::RoomJoined(payload)
+        }
+
+        /// A negotiated core outside any room.
+        fn compact_outside(
+            format: GameDataEncoding,
+            policy: ProtocolViolationPolicy,
+        ) -> ClientCore {
+            let mut core = ClientCore::new_with_capabilities(
+                Some(format),
+                policy,
+                true,
+                compact_capabilities(),
+            );
+            assert_eq!(process(&mut core, authenticated()).events.len(), 1);
+            let outcome = process(&mut core, compact_protocol_info());
+            assert!(outcome.compact_game_data_negotiated);
+            assert!(core.compact_game_data());
+            core
+        }
+
+        /// A negotiated core that joined `room_joined()`'s room with indexes.
+        fn compact_room(format: GameDataEncoding, policy: ProtocolViolationPolicy) -> ClientCore {
+            let mut core = compact_outside(format, policy);
+            core.record_admission(ClientCore::admission_for(&ClientOperation::JoinRoom(
+                JoinRoomParams::new("game", "local"),
+            )));
+            let outcome = process(&mut core, compact_room_joined());
+            assert!(
+                matches!(
+                    outcome.events.as_slice(),
+                    [SignalFishEvent::RoomJoined { .. }]
+                ),
+                "{:?}",
+                outcome.events
+            );
+            core
+        }
+
+        fn server_frame(
+            encoding: CompactEncoding,
+            delivery: GameDataDelivery,
+            sender_index: u32,
+            seq: u64,
+            payload: &[u8],
+        ) -> TransportFrame {
+            encode_server(&CompactServerFrame::Broadcast {
+                encoding,
+                delivery,
+                sender_index,
+                seq,
+                codec: None,
+                payload,
+            })
+        }
+
+        fn encode_server(frame: &CompactServerFrame<'_>) -> TransportFrame {
+            let mut wire = Vec::new();
+            encode_compact_server_frame(frame, &mut wire).expect("fixture frame must encode");
+            TransportFrame::Binary(wire)
+        }
+
+        fn reliable_json(sender_index: u32, seq: u64) -> TransportFrame {
+            server_frame(
+                CompactEncoding::Json,
+                GameDataDelivery::Reliable,
+                sender_index,
+                seq,
+                JSON,
+            )
+        }
+
+        fn violation_kinds(outcome: &FrameOutcome) -> Vec<ProtocolViolationKind> {
+            outcome
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    SignalFishEvent::ProtocolViolation { kind, .. } => Some(*kind),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn assert_clean(outcome: &FrameOutcome) {
+            assert!(
+                violation_kinds(outcome).is_empty() && !outcome.disconnect,
+                "unexpected violation: {:?}",
+                outcome
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        SignalFishEvent::ProtocolViolation { diagnostic, .. } =>
+                            Some(diagnostic.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        fn assert_only_violation(
+            outcome: &FrameOutcome,
+            kind: ProtocolViolationKind,
+            expected: &str,
+        ) {
+            match outcome.events.as_slice() {
+                [SignalFishEvent::ProtocolViolation {
+                    kind: actual,
+                    diagnostic,
+                }] => {
+                    assert_eq!(*actual, kind, "{diagnostic}");
+                    assert!(diagnostic.contains(expected), "{diagnostic}");
+                }
+                other => panic!("expected exactly one {kind:?} violation, got {other:?}"),
+            }
+        }
+
+        fn binary_command(
+            core: &ClientCore,
+            payload: &[u8],
+            delivery: GameDataDelivery,
+        ) -> Vec<u8> {
+            match core.prepare(ClientOperation::Binary(payload.to_vec(), delivery)) {
+                Ok(CoreCommand::Binary(wire)) => wire,
+                other => panic!("binary game data must prepare a binary command, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn compact_game_data_is_requested_only_by_an_opted_in_v3_config() {
+            let requested =
+                |config: &SignalFishConfig| match ClientCore::authenticate_message(config) {
+                    ClientMessage::Authenticate {
+                        requested_capabilities,
+                        ..
+                    } => requested_capabilities,
+                    other => panic!("authenticate_message must build Authenticate, got {other:?}"),
+                };
+            assert_eq!(requested(&SignalFishConfig::new("app")), None);
+            assert_eq!(
+                requested(&SignalFishConfig::new("app").enable_compact_game_data()),
+                None,
+                "compact frames need a v3 configuration"
+            );
+            assert_eq!(
+                requested(&SignalFishConfig::new("app").enable_v3()),
+                Some(vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()])
+            );
+            assert_eq!(
+                requested(
+                    &SignalFishConfig::new("app")
+                        .enable_v3()
+                        .enable_compact_game_data()
+                ),
+                Some(vec![
+                    ROOM_OPERATION_IDS_CAPABILITY.to_string(),
+                    COMPACT_GAME_DATA_CAPABILITY.to_string(),
+                ])
+            );
+            assert!(!SignalFishConfig::new("app").compact_game_data);
+        }
+
+        #[test]
+        fn compact_game_data_negotiates_only_on_an_echo_of_a_request() {
+            let mut core = compact_outside(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            assert!(core.snapshot().compact_game_data);
+            assert!(core.room_operation_ids());
+            core.clear_session();
+            assert!(!core.compact_game_data());
+            assert!(!core.snapshot().compact_game_data);
+
+            // Requested but not echoed: legacy frames.
+            let mut unechoed = ClientCore::new_with_capabilities(
+                Some(GameDataEncoding::MessagePack),
+                ProtocolViolationPolicy::Observe,
+                true,
+                compact_capabilities(),
+            );
+            let _ = process(&mut unechoed, authenticated());
+            let outcome = process(
+                &mut unechoed,
+                v3_protocol_info_with(&[ROOM_OPERATION_IDS_CAPABILITY]),
+            );
+            assert_clean(&outcome);
+            assert!(!outcome.compact_game_data_negotiated);
+            assert!(!unechoed.snapshot().compact_game_data);
+            assert!(unechoed.room_operation_ids());
+
+            // Echoed without a request: a violation, and never negotiated.
+            let mut unsolicited = ClientCore::new_with_room_operation_ids(
+                Some(GameDataEncoding::MessagePack),
+                ProtocolViolationPolicy::Observe,
+                true,
+                true,
+            );
+            let _ = process(&mut unsolicited, authenticated());
+            let outcome = process(&mut unsolicited, compact_protocol_info());
+            assert_lifecycle_violation_containing(&outcome, "unrequested compact_game_data");
+            assert!(!outcome.compact_game_data_negotiated);
+            assert!(!unsolicited.compact_game_data());
+
+            // The compact token alone, without room_operation_ids, still negotiates.
+            let mut compact_only = ClientCore::new_with_capabilities(
+                Some(GameDataEncoding::Json),
+                ProtocolViolationPolicy::Observe,
+                true,
+                compact_capabilities(),
+            );
+            let _ = process(&mut compact_only, authenticated());
+            let outcome = process(
+                &mut compact_only,
+                v3_protocol_info_with(&[COMPACT_GAME_DATA_CAPABILITY]),
+            );
+            assert!(outcome.compact_game_data_negotiated);
+            assert!(compact_only.compact_game_data());
+            assert!(!compact_only.room_operation_ids());
+
+            // A v2 ProtocolInfo never negotiates a capability.
+            let mut below_v3 = ClientCore::new_with_capabilities(
+                Some(GameDataEncoding::Json),
+                ProtocolViolationPolicy::Observe,
+                true,
+                compact_capabilities(),
+            );
+            let _ = process(&mut below_v3, authenticated());
+            let ServerMessage::ProtocolInfo(mut payload) = protocol_info(None) else {
+                unreachable!("protocol_info helper always returns ProtocolInfo")
+            };
+            payload
+                .capabilities
+                .push(COMPACT_GAME_DATA_CAPABILITY.to_string());
+            let outcome = process(&mut below_v3, ServerMessage::ProtocolInfo(payload));
+            assert_lifecycle_violation_containing(&outcome, "below protocol v3");
+            assert!(!below_v3.compact_game_data());
+        }
+
+        #[test]
+        fn compact_lifecycle_messages_must_carry_unique_sender_indexes() {
+            let mut core = compact_outside(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            core.record_admission(ClientCore::admission_for(&ClientOperation::JoinRoom(
+                JoinRoomParams::new("game", "local"),
+            )));
+            let outcome = process(&mut core, room_joined());
+            assert_lifecycle_violation_containing(&outcome, "omitted its sender_index");
+            assert_eq!(
+                core.room_role(),
+                None,
+                "the refused snapshot is not applied"
+            );
+
+            let ServerMessage::RoomJoined(mut shared) = compact_room_joined() else {
+                unreachable!("compact_room_joined always returns RoomJoined")
+            };
+            for player in &mut shared.current_players {
+                player.sender_index = Some(3);
+            }
+            let mut core = compact_outside(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            core.record_admission(ClientCore::admission_for(&ClientOperation::JoinRoom(
+                JoinRoomParams::new("game", "local"),
+            )));
+            let outcome = process(&mut core, ServerMessage::RoomJoined(shared));
+            assert_lifecycle_violation_containing(&outcome, "more than one player");
+
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            let outcome = process(&mut core, ServerMessage::PlayerJoined { player: player(5) });
+            assert_lifecycle_violation_containing(&outcome, "PlayerJoined player");
+            let outcome = process(
+                &mut core,
+                ServerMessage::PlayerJoined {
+                    player: indexed(player(5), PEER_INDEX),
+                },
+            );
+            assert_lifecycle_violation_containing(&outcome, "already names another incarnation");
+            let outcome = process(
+                &mut core,
+                ServerMessage::PlayerReconnected {
+                    player_id: PlayerId::from_u128(PEER),
+                    epoch: Some(2),
+                    sender_index: None,
+                    player: None,
+                },
+            );
+            assert_lifecycle_violation_containing(&outcome, "omitted its sender_index");
+            let outcome = process(
+                &mut core,
+                ServerMessage::PlayerReconnected {
+                    player_id: PlayerId::from_u128(PEER),
+                    epoch: Some(2),
+                    sender_index: Some(7),
+                    player: Some(Box::new(PlayerInfo {
+                        epoch: Some(2),
+                        ..indexed(player(PEER), 8)
+                    })),
+                },
+            );
+            assert_lifecycle_violation_containing(&outcome, "its player snapshot carries Some(8)");
+
+            // A joined player with a fresh index is accepted and resolvable.
+            let joined = indexed(player(5), 3);
+            assert_clean(&process(
+                &mut core,
+                ServerMessage::PlayerJoined { player: joined },
+            ));
+            let outcome = core.process_frame(reliable_json(3, 1));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameData { from_player, .. }] if *from_player == PlayerId::from_u128(5)
+            ));
+
+            // A connection without the capability tolerates the field.
+            let mut legacy = v3_room(ProtocolViolationPolicy::Observe);
+            assert_clean(&process(
+                &mut legacy,
+                ServerMessage::PlayerJoined {
+                    player: indexed(player(5), 3),
+                },
+            ));
+        }
+
+        #[test]
+        fn compact_broadcasts_surface_game_data_with_their_class_and_key() {
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Quarantine,
+            );
+            let peer = PlayerId::from_u128(PEER);
+
+            let outcome = core.process_frame(reliable_json(PEER_INDEX, 1));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameData {
+                    from_player,
+                    data,
+                    seq: Some(1),
+                    epoch: Some(1),
+                    class: None,
+                    key: None,
+                }] if *from_player == peer && *data == serde_json::json!({"x": 1})
+            ));
+
+            let outcome = core.process_frame(server_frame(
+                CompactEncoding::MessagePack,
+                GameDataDelivery::Latest { key: 7 },
+                PEER_INDEX,
+                2,
+                MSGPACK,
+            ));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameDataBinary {
+                    from_player,
+                    encoding: GameDataEncoding::MessagePack,
+                    payload,
+                    seq: Some(2),
+                    epoch: Some(1),
+                    class: Some(DeliveryClass::Latest),
+                    key: Some(7),
+                }] if *from_player == peer && payload == MSGPACK
+            ));
+
+            let outcome = core.process_frame(server_frame(
+                CompactEncoding::MessagePack,
+                GameDataDelivery::Volatile,
+                PEER_INDEX,
+                3,
+                MSGPACK,
+            ));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameDataBinary {
+                    seq: Some(3),
+                    class: Some(DeliveryClass::Volatile),
+                    key: None,
+                    ..
+                }]
+            ));
+
+            let outcome = core.process_frame(server_frame(
+                CompactEncoding::MessagePack,
+                GameDataDelivery::Reliable,
+                PEER_INDEX,
+                4,
+                MSGPACK,
+            ));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameDataBinary {
+                    seq: Some(4),
+                    class: None,
+                    key: None,
+                    ..
+                }]
+            ));
+
+            // A latest JSON frame keeps its class and key on the JSON event.
+            let outcome = core.process_frame(server_frame(
+                CompactEncoding::Json,
+                GameDataDelivery::Latest { key: 127 },
+                THIRD_INDEX,
+                1,
+                b"[1,2]",
+            ));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameData {
+                    from_player,
+                    class: Some(DeliveryClass::Latest),
+                    key: Some(127),
+                    ..
+                }] if *from_player == PlayerId::from_u128(THIRD)
+            ));
+
+            assert_eq!(core.stats().game_data_received, 5);
+            assert!(!core.snapshot().quarantined);
+
+            // A JSON-format compact connection gets every payload as enc=json.
+            let mut json =
+                compact_room(GameDataEncoding::Json, ProtocolViolationPolicy::Quarantine);
+            let outcome = json.process_frame(reliable_json(PEER_INDEX, 1));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameData { .. }]
+            ));
+        }
+
+        #[test]
+        fn compact_representation_violations_never_surface_a_payload() {
+            let codec_frame = encode_server(&CompactServerFrame::Broadcast {
+                encoding: CompactEncoding::MessagePack,
+                delivery: GameDataDelivery::Reliable,
+                sender_index: PEER_INDEX,
+                seq: 1,
+                codec: Some(CompactCodecSection::new(GameDataCodec::Zstd)),
+                payload: &[0x04, 0x28, 0xb5, 0x2f, 0xfd],
+            });
+            let addressed = encode_server(&CompactServerFrame::Addressed {
+                encoding: CompactEncoding::MessagePack,
+                sender_index: PEER_INDEX,
+                receipt: 9,
+                codec: None,
+                payload: MSGPACK,
+            });
+            let cases = [
+                (codec_frame, "game_data_codecs"),
+                (addressed, "addressed_binary_game_data"),
+                (
+                    server_frame(
+                        CompactEncoding::Rkyv,
+                        GameDataDelivery::Reliable,
+                        PEER_INDEX,
+                        1,
+                        &[0xde, 0xad],
+                    ),
+                    "enc Rkyv",
+                ),
+                (
+                    server_frame(
+                        CompactEncoding::Protobuf,
+                        GameDataDelivery::Reliable,
+                        PEER_INDEX,
+                        1,
+                        &[0x08, 0x01],
+                    ),
+                    "enc Protobuf",
+                ),
+            ];
+            for policy in [
+                ProtocolViolationPolicy::Quarantine,
+                ProtocolViolationPolicy::Disconnect,
+                ProtocolViolationPolicy::Observe,
+            ] {
+                for (frame, expected) in &cases {
+                    let mut core = compact_room(GameDataEncoding::MessagePack, policy);
+                    let outcome = core.process_frame(frame.clone());
+                    assert_only_violation(
+                        &outcome,
+                        ProtocolViolationKind::UnexpectedMetadata,
+                        expected,
+                    );
+                    assert_eq!(
+                        outcome.disconnect,
+                        policy == ProtocolViolationPolicy::Disconnect
+                    );
+                    // The refused frame advanced no sender state: seq 1 still fits.
+                    if policy != ProtocolViolationPolicy::Disconnect {
+                        let next = core.process_frame(reliable_json(PEER_INDEX, 1));
+                        assert!(violation_kinds(&next).is_empty());
+                    }
+                }
+            }
+
+            // A JSON-format connection refuses a binary enc.
+            let mut json = compact_room(GameDataEncoding::Json, ProtocolViolationPolicy::Observe);
+            let outcome = json.process_frame(server_frame(
+                CompactEncoding::MessagePack,
+                GameDataDelivery::Reliable,
+                PEER_INDEX,
+                1,
+                MSGPACK,
+            ));
+            assert_only_violation(
+                &outcome,
+                ProtocolViolationKind::UnexpectedMetadata,
+                "enc MessagePack",
+            );
+        }
+
+        #[test]
+        fn compact_frames_with_an_unknown_sender_index_are_lifecycle_violations() {
+            for policy in [
+                ProtocolViolationPolicy::Quarantine,
+                ProtocolViolationPolicy::Observe,
+            ] {
+                let mut core = compact_room(GameDataEncoding::MessagePack, policy);
+                let outcome = core.process_frame(reliable_json(9, 1));
+                assert_only_violation(
+                    &outcome,
+                    ProtocolViolationKind::Lifecycle,
+                    "unknown sender_index 9",
+                );
+            }
+
+            // Binary data before any room is refused before the table is consulted.
+            let mut outside = compact_outside(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            let outcome = outside.process_frame(reliable_json(LOCAL_INDEX, 1));
+            assert_only_violation(
+                &outcome,
+                ProtocolViolationKind::Lifecycle,
+                "membership=None",
+            );
+        }
+
+        #[test]
+        fn undecodable_compact_frames_surface_decode_failed() {
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Quarantine,
+            );
+            for (wire, expected) in [
+                (vec![0x05], "has no sender_index"),
+                (vec![0x20, 0x01, 0x01], "reserved"),
+                (vec![0x03, 0x01, 0x01], "class 11"),
+                (vec![0x00, 0x01, 0x01, b'{'], "EOF"),
+            ] {
+                let outcome = core.process_frame(TransportFrame::Binary(wire));
+                match outcome.events.as_slice() {
+                    [SignalFishEvent::DecodeFailed {
+                        message_type,
+                        error,
+                        ..
+                    }] => {
+                        assert_eq!(message_type.as_deref(), Some("CompactGameData"));
+                        assert!(error.contains(expected), "{error}");
+                    }
+                    other => panic!("expected DecodeFailed, got {other:?}"),
+                }
+            }
+            assert_eq!(core.stats().messages_undecodable, 4);
+            assert_eq!(core.stats().game_data_received, 0);
+            assert!(!core.snapshot().quarantined);
+        }
+
+        #[test]
+        fn compact_frames_keep_exact_delivery_accountability() {
+            // An unexplained seq gap is a violation and the frame is suppressed.
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Quarantine,
+            );
+            assert_clean(&core.process_frame(reliable_json(PEER_INDEX, 1)));
+            let outcome = core.process_frame(reliable_json(PEER_INDEX, 3));
+            assert_only_violation(
+                &outcome,
+                ProtocolViolationKind::DeliveryGap,
+                "unexplained gap",
+            );
+            assert!(core.snapshot().quarantined);
+
+            // A duplicate seq is a stamp violation.
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            assert_clean(&core.process_frame(reliable_json(PEER_INDEX, 1)));
+            let outcome = core.process_frame(reliable_json(PEER_INDEX, 1));
+            assert_eq!(violation_kinds(&outcome), [ProtocolViolationKind::Stamp]);
+
+            // A reported volatile drop explains the gap exactly.
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Quarantine,
+            );
+            let volatile = |seq| {
+                server_frame(
+                    CompactEncoding::MessagePack,
+                    GameDataDelivery::Volatile,
+                    PEER_INDEX,
+                    seq,
+                    MSGPACK,
+                )
+            };
+            assert_clean(&core.process_frame(volatile(1)));
+            assert_clean(&process(
+                &mut core,
+                ServerMessage::DeliveryReport(Box::new(DeliveryReportPayload {
+                    per_class: DeliveryCountersByClass {
+                        volatile: VolatileDeliveryCounters {
+                            delivered: 2,
+                            dropped: 1,
+                            ..VolatileDeliveryCounters::default()
+                        },
+                        ..DeliveryCountersByClass::default()
+                    },
+                    gaps: vec![DeliveryGap {
+                        from_player: PlayerId::from_u128(PEER),
+                        epoch: 1,
+                        from_seq: 2,
+                        to_seq: 2,
+                        reason: DeliveryGapReason::VolatileDropped,
+                    }],
+                })),
+            ));
+            let outcome = core.process_frame(volatile(3));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameDataBinary { seq: Some(3), .. }]
+            ));
+
+            // A class/key the delivery rules refuse cannot be built from a frame:
+            // the header has no "keyless latest", so the codec refuses it first.
+            assert!(decode_compact_server_frame(&[0x05, 0x01, 0x01]).is_err());
+        }
+
+        #[test]
+        fn a_departed_sender_index_lives_until_frames_or_gaps_cover_final_seq() {
+            let peer = PlayerId::from_u128(PEER);
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Quarantine,
+            );
+            assert_clean(&core.process_frame(reliable_json(PEER_INDEX, 1)));
+            let outcome = process(
+                &mut core,
+                ServerMessage::PlayerLeft {
+                    player_id: peer,
+                    epoch: Some(1),
+                    final_seq: Some(2),
+                },
+            );
+            assert_clean(&outcome);
+            // The in-flight tail still resolves: accounted, not surfaced (the
+            // sender has left the room).
+            let outcome = core.process_frame(reliable_json(PEER_INDEX, 2));
+            assert_clean(&outcome);
+            assert!(outcome.events.is_empty());
+            // The frame that covered final_seq retired the index.
+            let outcome = core.process_frame(reliable_json(PEER_INDEX, 3));
+            assert_only_violation(
+                &outcome,
+                ProtocolViolationKind::Lifecycle,
+                "unknown sender_index 1",
+            );
+
+            // A gap report can cover the tail instead.
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            assert_clean(&core.process_frame(reliable_json(PEER_INDEX, 1)));
+            assert_clean(&process(
+                &mut core,
+                ServerMessage::PlayerLeft {
+                    player_id: peer,
+                    epoch: Some(1),
+                    final_seq: Some(3),
+                },
+            ));
+            assert_clean(&process(
+                &mut core,
+                ServerMessage::DeliveryReport(Box::new(DeliveryReportPayload {
+                    per_class: DeliveryCountersByClass {
+                        volatile: VolatileDeliveryCounters {
+                            dropped: 2,
+                            ..VolatileDeliveryCounters::default()
+                        },
+                        ..DeliveryCountersByClass::default()
+                    },
+                    gaps: vec![DeliveryGap {
+                        from_player: peer,
+                        epoch: 1,
+                        from_seq: 2,
+                        to_seq: 3,
+                        reason: DeliveryGapReason::VolatileDropped,
+                    }],
+                })),
+            ));
+            let outcome = core.process_frame(reliable_json(PEER_INDEX, 4));
+            assert_only_violation(
+                &outcome,
+                ProtocolViolationKind::Lifecycle,
+                "unknown sender_index 1",
+            );
+
+            // With nothing in flight, PlayerLeft retires the index at once.
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            assert_clean(&process(
+                &mut core,
+                ServerMessage::PlayerLeft {
+                    player_id: peer,
+                    epoch: Some(1),
+                    final_seq: Some(0),
+                },
+            ));
+            assert_eq!(core.sender_indexes.len(), 2);
+        }
+
+        #[test]
+        fn a_reconnected_sender_keeps_its_old_index_until_the_first_new_index_frame() {
+            let peer = PlayerId::from_u128(PEER);
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Quarantine,
+            );
+            let outcome = process(
+                &mut core,
+                ServerMessage::PlayerReconnected {
+                    player_id: peer,
+                    epoch: Some(2),
+                    sender_index: Some(5),
+                    player: Some(Box::new(PlayerInfo {
+                        epoch: Some(2),
+                        ..indexed(player(PEER), 5)
+                    })),
+                },
+            );
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::PlayerReconnected { .. }]
+            ));
+
+            // Data from the old incarnation keeps its old index (stale, so it is
+            // accounted but not surfaced).
+            let outcome = core.process_frame(reliable_json(PEER_INDEX, 1));
+            assert_clean(&outcome);
+            assert!(outcome.events.is_empty());
+
+            // The first frame with the new index retires the old one.
+            let outcome = core.process_frame(reliable_json(5, 1));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameData {
+                    from_player,
+                    epoch: Some(2),
+                    seq: Some(1),
+                    ..
+                }] if *from_player == peer
+            ));
+            let outcome = core.process_frame(reliable_json(PEER_INDEX, 2));
+            assert_only_violation(
+                &outcome,
+                ProtocolViolationKind::Lifecycle,
+                "unknown sender_index 1",
+            );
+        }
+
+        #[test]
+        fn the_sender_index_table_follows_room_snapshots() {
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            assert_eq!(core.sender_indexes.len(), 3);
+            core.clear_room();
+            assert_eq!(core.sender_indexes.len(), 0);
+
+            // `Reconnected` replaces the table; its replay never carries indexes.
+            let mut core = compact_outside(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            core.record_reconnect_admitted(
+                PlayerId::from_u128(LOCAL),
+                RoomId::from_u128(10),
+                "token".into(),
+            );
+            let ServerMessage::Reconnected(mut payload) = reconnected(vec![]) else {
+                unreachable!("reconnected helper always returns Reconnected")
+            };
+            index_players(&mut payload.current_players);
+            for player in &mut payload.current_players {
+                if let Some(index) = player.sender_index.as_mut() {
+                    *index += 10;
+                }
+            }
+            let outcome = process(&mut core, ServerMessage::Reconnected(payload));
+            assert_clean(&outcome);
+            assert_eq!(core.sender_indexes.len(), 3);
+            let outcome = core.process_frame(reliable_json(11, 1));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameData { from_player, .. }] if *from_player == PlayerId::from_u128(PEER)
+            ));
+            let outcome = core.process_frame(reliable_json(PEER_INDEX, 2));
+            assert_only_violation(
+                &outcome,
+                ProtocolViolationKind::Lifecycle,
+                "unknown sender_index 1",
+            );
+
+            // A spectator snapshot carries indexes too.
+            let mut spectator = compact_outside(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            spectator.record_admission(ClientCore::admission_for(
+                &ClientOperation::JoinAsSpectator(
+                    "game".into(),
+                    "ROOM".into(),
+                    "viewer".into(),
+                    None,
+                ),
+            ));
+            let ServerMessage::SpectatorJoined(mut payload) = spectator_joined() else {
+                unreachable!("spectator_joined helper always returns SpectatorJoined")
+            };
+            index_players(&mut payload.current_players);
+            assert_clean(&process(
+                &mut spectator,
+                ServerMessage::SpectatorJoined(payload),
+            ));
+            let outcome = spectator.process_frame(reliable_json(PEER_INDEX, 1));
+            assert_clean(&outcome);
+            assert!(matches!(
+                outcome.events.as_slice(),
+                [SignalFishEvent::GameData { .. }]
+            ));
+        }
+
+        #[test]
+        fn compact_binary_sends_frame_the_negotiated_encoding_and_class() {
+            let core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Quarantine,
+            );
+            // Server golden: client, broadcast latest MessagePack, key 7.
+            assert_eq!(
+                binary_command(&core, MSGPACK, GameDataDelivery::Latest { key: 7 }),
+                [0x05, 0x07, 0x81, 0xa1, 0x78, 0x01]
+            );
+            assert_eq!(
+                binary_command(&core, MSGPACK, GameDataDelivery::Reliable),
+                [0x04, 0x81, 0xa1, 0x78, 0x01]
+            );
+            assert_eq!(
+                binary_command(&core, MSGPACK, GameDataDelivery::Volatile),
+                [0x06, 0x81, 0xa1, 0x78, 0x01]
+            );
+            assert_eq!(
+                binary_command(&core, &[], GameDataDelivery::Latest { key: 300 }),
+                [0x05, 0xac, 0x02]
+            );
+
+            // JSON sends stay text frames on a compact connection.
+            assert!(matches!(
+                core.prepare(ClientOperation::GameData(
+                    serde_json::json!({"x": 1}),
+                    GameDataDelivery::Latest { key: 7 },
+                )),
+                Ok(CoreCommand::Message(ClientMessage::GameData { .. }))
+            ));
+
+            // A JSON-format compact connection still refuses binary sends.
+            let json = compact_room(GameDataEncoding::Json, ProtocolViolationPolicy::Quarantine);
+            assert!(matches!(
+                json.prepare(ClientOperation::Binary(
+                    MSGPACK.to_vec(),
+                    GameDataDelivery::Reliable
+                )),
+                Err(crate::SignalFishError::BinaryFormatNotNegotiated)
+            ));
+        }
+
+        #[test]
+        fn legacy_binary_sends_accept_only_reliable_delivery() {
+            let mut legacy = ClientCore::new_with_capabilities(
+                Some(GameDataEncoding::MessagePack),
+                ProtocolViolationPolicy::Quarantine,
+                true,
+                compact_capabilities(),
+            );
+            let _ = process(&mut legacy, authenticated());
+            let outcome = process(
+                &mut legacy,
+                v3_protocol_info_with(&[ROOM_OPERATION_IDS_CAPABILITY]),
+            );
+            assert!(!outcome.compact_game_data_negotiated);
+            legacy.record_admission(ClientCore::admission_for(&ClientOperation::JoinRoom(
+                JoinRoomParams::new("game", "local"),
+            )));
+            assert_clean(&process(&mut legacy, room_joined()));
+
+            assert_eq!(
+                binary_command(&legacy, MSGPACK, GameDataDelivery::Reliable),
+                MSGPACK,
+                "a legacy binary send stays the raw payload"
+            );
+            for delivery in [
+                GameDataDelivery::Latest { key: 7 },
+                GameDataDelivery::Volatile,
+            ] {
+                assert!(matches!(
+                    legacy.prepare(ClientOperation::Binary(MSGPACK.to_vec(), delivery)),
+                    Err(crate::SignalFishError::ProtocolUnsupported {
+                        mode: "legacy-binary"
+                    })
+                ));
+            }
+
+            // Before negotiation every binary send is refused as before.
+            let fresh = ClientCore::new_with_capabilities(
+                Some(GameDataEncoding::MessagePack),
+                ProtocolViolationPolicy::Quarantine,
+                true,
+                compact_capabilities(),
+            );
+            assert!(fresh
+                .prepare(ClientOperation::Binary(
+                    MSGPACK.to_vec(),
+                    GameDataDelivery::Latest { key: 7 }
+                ))
+                .is_err());
         }
     }
 }

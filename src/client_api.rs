@@ -37,6 +37,16 @@ pub trait SignalFishClientApi {
     ) -> Result<()>;
     /// Send opaque binary game data.
     fn send_binary_game_data(&mut self, payload: Vec<u8>) -> Result<()>;
+    /// Send opaque binary game data with a selected delivery class.
+    ///
+    /// `Latest` and `Volatile` need a connection that negotiated compact
+    /// game data; see
+    /// [`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data).
+    fn send_binary_game_data_with_delivery(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()>;
     /// Mark the local player ready.
     ///
     /// The wire `PlayerReady` message toggles readiness: call exactly once

@@ -151,6 +151,8 @@ pub mod error;
 pub mod error_codes;
 pub mod event;
 pub mod protocol;
+#[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
+mod sender_index;
 pub mod signal;
 #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
 mod terminal_drain;
@@ -187,7 +189,8 @@ pub use protocol::{
     RateLimitInfo, RelayTransport, ReliableDeliveryCounters, ReplayStatus, RoomId, RoomOperationId,
     RoomOperationRequest, RoomOperationResult, SenderWatermark, ServerMessage, SessionGeneration,
     SessionPeer, SessionPlanPayload, SpectatorInfo, SpectatorStateChangeReason, Topology,
-    TransportKind, V3BinaryGameDataFrame, VolatileDeliveryCounters, ROOM_OPERATION_IDS_CAPABILITY,
+    TransportKind, V3BinaryGameDataFrame, VolatileDeliveryCounters, COMPACT_GAME_DATA_CAPABILITY,
+    ROOM_OPERATION_IDS_CAPABILITY,
 };
 pub use signal::PeerSignal;
 #[cfg(feature = "transport-websocket")]

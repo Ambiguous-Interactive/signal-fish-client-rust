@@ -267,6 +267,20 @@ pub trait Transport {
     fn max_frame_hint(&self) -> Option<usize> {
         None
     }
+
+    /// Learn that this connection negotiated compact game-data frames.
+    ///
+    /// Both drivers call this once with `true`, right after the server's
+    /// `ProtocolInfo` echoes the `compact_game_data` capability and before
+    /// they hand the transport any compact frame. From then on every binary
+    /// frame the client sends is a compact frame. Most backends need nothing
+    /// here: the frames stay opaque bytes, so the default does nothing. A
+    /// backend that changes binary frames on the wire must follow it; the
+    /// built-in token-bound WebSocket transport appends the 16-byte compact
+    /// tag to each binary frame instead of wrapping it in a proof map.
+    fn set_compact_game_data(&mut self, enabled: bool) {
+        let _ = enabled;
+    }
 }
 
 /// Forwarding impl so owned trait objects can flow through the same driver
@@ -315,6 +329,10 @@ impl Transport for Box<dyn Transport + Send> {
 
     fn max_frame_hint(&self) -> Option<usize> {
         (**self).max_frame_hint()
+    }
+
+    fn set_compact_game_data(&mut self, enabled: bool) {
+        (**self).set_compact_game_data(enabled);
     }
 }
 

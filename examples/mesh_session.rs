@@ -161,6 +161,7 @@ impl ScriptedServer {
             connection_info: None,
             epoch: Some(1),
             seq: Some(0),
+            sender_index: None,
         };
         self.queue(ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
             room_id: uuid::Uuid::from_u128(0x100),

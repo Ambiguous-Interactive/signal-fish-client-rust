@@ -247,6 +247,7 @@ pub fn room_joined_json_with(room_code: &str, game_name: &str, player_id: uuid::
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
         }],
         is_authority: false,
         lobby_state: LobbyState::Waiting,
@@ -284,6 +285,7 @@ pub fn reconnected_json() -> String {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
         }],
         is_authority: true,
         lobby_state: LobbyState::Waiting,
@@ -350,6 +352,7 @@ pub fn player_joined_json(name: &str, player_id: uuid::Uuid) -> String {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
         },
     })
     .expect("player_joined_json serialization")
@@ -457,6 +460,7 @@ pub fn finalized_reconnected_json() -> String {
                 connection_info: None,
                 epoch: Some(1),
                 seq: Some(0),
+                sender_index: None,
             },
             PlayerInfo {
                 id: peer_id,
@@ -467,6 +471,7 @@ pub fn finalized_reconnected_json() -> String {
                 connection_info: None,
                 epoch: Some(1),
                 seq: Some(0),
+                sender_index: None,
             },
         ],
         is_authority: true,

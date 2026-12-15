@@ -309,9 +309,18 @@ Carry arbitrary payloads between players. JSON payloads arrive as
 | Variant | Fields | Description |
 |---------|--------|-------------|
 | `GameData` | `from_player`, `data`, `seq`, `epoch`, `class`, `key` | JSON game data plus optional v3 delivery stamp and classification. |
-| `GameDataBinary` | `from_player`, `encoding`, `payload`, `seq`, `epoch` | Binary data from a strict physical envelope; v2 has no stamps, while v3 requires both. |
+| `GameDataBinary` | `from_player`, `encoding`, `payload`, `seq`, `epoch`, `class`, `key` | Binary data from a strict physical envelope; v2 has no stamps, while v3 requires both. `class` and `key` mirror `GameData`: a legacy binary frame is always reliable and reports `None`/`None`. |
 
 `GameDataEncoding` is one of `Json`, `MessagePack`, or `Rkyv`.
+
+On a connection that negotiated compact game data
+([`SignalFishConfig::enable_compact_game_data`](client.md#compact-game-data)),
+both events come from compact binary frames. An `enc=json` frame arrives as
+`GameData` and a frame in the negotiated binary format as `GameDataBinary`.
+Each carries the frame's relay `seq`, the sender's `epoch`, and its class:
+`None`/`None` for reliable, `Some(Latest)`/`Some(key)` for latest, and
+`Some(Volatile)`/`None` for volatile. A compact frame that fails to decode
+surfaces as `DecodeFailed` with `message_type` `"CompactGameData"`.
 
 `Debug` formatting for `SignalFishEvent` intentionally prints only the variant
 name. Events can contain reconnect credentials and arbitrary application data;

@@ -37,6 +37,7 @@ pub trait Transport {
     fn close_info(&self) -> Option<TransportCloseInfo> { None }
     fn diagnostics(&self) -> TransportDiagnostics { TransportDiagnostics::default() }
     fn max_frame_hint(&self) -> Option<usize> { None }
+    fn set_compact_game_data(&mut self, enabled: bool) {}
 }
 ```
 
@@ -47,6 +48,7 @@ pub trait Transport {
 | `poll_close` | Progress idempotent graceful shutdown across calls. |
 | `abort` | Immediately abandon backend work and end driver polling after a deadline, close error, or owner drop. |
 | `max_frame_hint` | Declare the backend's inbound frame bound; the drivers refuse larger frames terminally before decoding. |
+| `set_compact_game_data` | Learn that the connection negotiated compact game-data frames; the default does nothing. |
 
 The required `abort` method enforces deadline abandonment. It releases or
 safely detaches backend resources, discards accepted sends, and makes later

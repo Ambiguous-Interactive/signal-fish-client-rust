@@ -543,6 +543,7 @@ fn server_message_room_joined_round_trip() {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
         }],
         is_authority: false,
         lobby_state: LobbyState::Lobby,
@@ -599,6 +600,7 @@ fn server_message_player_joined_round_trip() {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
         },
     };
     let deser = round_trip(&msg);
@@ -672,6 +674,8 @@ fn server_message_game_data_binary_round_trip() {
         payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
         seq: None,
         epoch: None,
+        class: None,
+        key: None,
     };
     let deser = round_trip(&msg);
     if let ServerMessage::GameDataBinary {
@@ -680,6 +684,7 @@ fn server_message_game_data_binary_round_trip() {
         payload,
         seq,
         epoch,
+        ..
     } = deser
     {
         assert_eq!(from_player, test_uuid(8));
@@ -842,12 +847,14 @@ fn server_message_player_reconnected_round_trip() {
         player_id: test_uuid(60),
         epoch: None,
         player: None,
+        sender_index: None,
     };
     let deser = round_trip(&msg);
     if let ServerMessage::PlayerReconnected {
         player_id,
         epoch,
         player,
+        ..
     } = deser
     {
         assert_eq!(player_id, test_uuid(60));
@@ -869,17 +876,20 @@ fn server_message_player_reconnected_metadata_round_trip() {
         connection_info: None,
         epoch: Some(2),
         seq: Some(0),
+        sender_index: None,
     };
     let msg = ServerMessage::PlayerReconnected {
         player_id: test_uuid(60),
         epoch: Some(2),
         player: Some(Box::new(player)),
+        sender_index: None,
     };
     let deser = round_trip(&msg);
     if let ServerMessage::PlayerReconnected {
         player_id,
         epoch,
         player,
+        ..
     } = deser
     {
         assert_eq!(player_id, test_uuid(60));
@@ -2453,6 +2463,8 @@ fn game_data_binary_payload_serde_bytes_round_trip() {
         payload: original_payload.clone(),
         seq: None,
         epoch: None,
+        class: None,
+        key: None,
     };
     let json = serde_json::to_string(&msg).expect("serialize");
     let deser: ServerMessage = serde_json::from_str(&json).expect("deserialize");
@@ -2481,6 +2493,8 @@ fn game_data_binary_empty_payload() {
         payload: vec![],
         seq: None,
         epoch: None,
+        class: None,
+        key: None,
     };
     let deser = round_trip(&msg);
     if let ServerMessage::GameDataBinary {
@@ -2634,6 +2648,7 @@ fn player_info_round_trip() {
         }),
         epoch: None,
         seq: None,
+        sender_index: None,
     };
     let deser = round_trip(&info);
     assert_eq!(deser.name, "TestPlayer");
@@ -2653,6 +2668,7 @@ fn player_info_no_connection_info_skipped() {
         connection_info: None,
         epoch: None,
         seq: None,
+        sender_index: None,
     };
     let json = serde_json::to_string(&info).expect("serialize");
     // The "connection_info" field should be absent (skip_serializing_if).
@@ -3079,6 +3095,7 @@ fn debug_redacts_credentials_signaling_and_application_payloads_transitively() {
         connection_info: Some(relay.clone()),
         epoch: None,
         seq: None,
+        sender_index: None,
     };
     let peer = PeerConnectionInfo {
         player_id: test_uuid(2),

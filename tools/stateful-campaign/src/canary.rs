@@ -117,6 +117,7 @@ fn ev_player_joined() -> SignalFishEvent {
             connection_info: None,
             epoch: Some(1),
             seq: Some(0),
+            sender_index: None,
         },
     }
 }

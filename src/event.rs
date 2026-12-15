@@ -337,6 +337,14 @@ pub enum SignalFishEvent {
         seq: Option<u64>,
         /// Mandatory non-zero sender incarnation for a v3 binary envelope.
         epoch: Option<u32>,
+        /// Delivery class of a compact binary frame, mirroring
+        /// [`GameData::class`](Self::GameData): `None` for reliable delivery
+        /// and on every legacy (non-compact) binary frame, which is always
+        /// reliable.
+        class: Option<DeliveryClass>,
+        /// Coalescing key of a compact `latest` binary frame; `None`
+        /// otherwise.
+        key: Option<u32>,
     },
 
     // ── Authority ───────────────────────────────────────────────────
@@ -992,12 +1000,16 @@ impl From<ServerMessage> for SignalFishEvent {
                 payload,
                 seq,
                 epoch,
+                class,
+                key,
             } => Self::GameDataBinary {
                 from_player,
                 encoding,
                 payload,
                 seq,
                 epoch,
+                class,
+                key,
             },
             ServerMessage::AuthorityChanged {
                 authority_player,
@@ -1061,6 +1073,7 @@ impl From<ServerMessage> for SignalFishEvent {
                 player_id,
                 epoch,
                 player,
+                ..
             } => Self::PlayerReconnected {
                 player_id,
                 epoch,
@@ -1429,6 +1442,8 @@ mod tests {
             payload: vec![0xDE, 0xAD],
             seq: None,
             epoch: None,
+            class: None,
+            key: None,
         };
         let event = SignalFishEvent::from(msg);
         if let SignalFishEvent::GameDataBinary {
@@ -1437,6 +1452,8 @@ mod tests {
             payload,
             seq,
             epoch,
+            class,
+            key,
         } = event
         {
             assert_eq!(from_player, uuid::Uuid::nil());
@@ -1444,6 +1461,8 @@ mod tests {
             assert_eq!(payload, vec![0xDE, 0xAD]);
             assert!(seq.is_none());
             assert!(epoch.is_none());
+            assert!(class.is_none());
+            assert!(key.is_none());
         } else {
             panic!("expected GameDataBinary variant");
         }

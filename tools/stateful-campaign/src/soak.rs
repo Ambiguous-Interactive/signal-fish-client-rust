@@ -65,6 +65,7 @@ pub fn soak_probe() -> usize {
                 connection_info: None,
                 epoch: Some(1),
                 seq: Some(0),
+                sender_index: None,
             },
         },
         Default::default(),
@@ -82,6 +83,7 @@ pub fn soak_probe() -> usize {
                     player_id: peer,
                     epoch: Some(epoch),
                     player: None,
+                    sender_index: None,
                 },
                 Default::default(),
             ));

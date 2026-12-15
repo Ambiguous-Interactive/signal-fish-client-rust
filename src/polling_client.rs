@@ -282,11 +282,11 @@ impl<T: Transport> SignalFishPollingClient<T> {
             command_capacity: crate::client::clamped_channel_capacity(
                 config.command_channel_capacity,
             ),
-            core: ClientCore::new_with_room_operation_ids(
+            core: ClientCore::new_with_capabilities(
                 config.game_data_format,
                 config.protocol_violation_policy,
                 mesh_capable,
-                config.requests_room_operation_ids(),
+                config.requested_capabilities(),
             ),
             options,
             polling_stats: PollingStats {
@@ -460,6 +460,11 @@ impl<T: Transport> SignalFishPollingClient<T> {
                 }
             }
             let outcome = self.core.process_frame(frame);
+            if outcome.compact_game_data_negotiated {
+                // Before any compact frame reaches the transport: the core
+                // frames binary sends compactly from now.
+                self.transport.set_compact_game_data(true);
+            }
             if let Some(reason) = outcome.input_error {
                 error!("transport receive error: {reason}");
                 self.handle_disconnect_at(&mut events, Some(reason), &mut cx, now);
@@ -567,6 +572,12 @@ impl<T: Transport> SignalFishPollingClient<T> {
 
     /// Queue opaque binary game data for the negotiated protocol-v3 relay.
     ///
+    /// The payload must already be in the negotiated binary format. On a
+    /// connection that negotiated compact game data (see
+    /// [`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data))
+    /// the client sends it as a compact `reliable` frame; otherwise as a
+    /// plain binary frame.
+    ///
     /// # Errors
     ///
     /// Returns the membership errors documented by
@@ -574,7 +585,31 @@ impl<T: Transport> SignalFishPollingClient<T> {
     /// [`SignalFishError::ProtocolUnsupported`] before v3 negotiation, or
     /// [`SignalFishError::BinaryFormatNotNegotiated`] in JSON mode.
     pub fn send_binary_game_data(&mut self, payload: Vec<u8>) -> Result<()> {
-        self.queue_operation(ClientOperation::Binary(payload))
+        self.send_binary_game_data_with_delivery(payload, GameDataDelivery::Reliable)
+    }
+
+    /// Queue opaque binary game data with an explicit delivery class.
+    ///
+    /// [`GameDataDelivery::Reliable`] works wherever
+    /// [`send_binary_game_data`](Self::send_binary_game_data) does.
+    /// [`GameDataDelivery::Latest`] and [`GameDataDelivery::Volatile`] need a
+    /// connection that negotiated compact game data (see
+    /// [`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data)
+    /// and [`ClientSnapshot::compact_game_data`](crate::ClientSnapshot::compact_game_data)):
+    /// only a compact frame carries a class for a binary payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of
+    /// [`send_binary_game_data`](Self::send_binary_game_data), and
+    /// [`SignalFishError::ProtocolUnsupported`] (mode `legacy-binary`) for a
+    /// `Latest` or `Volatile` send on a connection without compact game data.
+    pub fn send_binary_game_data_with_delivery(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        self.queue_operation(ClientOperation::Binary(payload, delivery))
     }
 
     /// Signal readiness to start the game.
@@ -1573,6 +1608,14 @@ impl<T: Transport> crate::client_api::SignalFishClientApi for SignalFishPollingC
         SignalFishPollingClient::send_binary_game_data(self, payload)
     }
 
+    fn send_binary_game_data_with_delivery(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        SignalFishPollingClient::send_binary_game_data_with_delivery(self, payload, delivery)
+    }
+
     fn set_ready(&mut self) -> Result<()> {
         SignalFishPollingClient::set_ready(self)
     }
@@ -1946,6 +1989,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 },
                 crate::protocol::PlayerInfo {
                     id: player_id,
@@ -1956,6 +2000,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 },
             ],
             is_authority: true,
@@ -2003,6 +2048,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
             }],
             is_authority: true,
             lobby_state: crate::protocol::LobbyState::Lobby,
@@ -2035,6 +2081,7 @@ mod tests {
             connection_info: None,
             epoch: Some(1),
             seq: Some(0),
+            sender_index: None,
         };
         let room = ServerMessage::RoomJoined(Box::new(crate::protocol::RoomJoinedPayload {
             room_id: uuid::Uuid::from_u128(200),
@@ -2164,6 +2211,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
         }
     }
 
@@ -2383,6 +2431,8 @@ mod tests {
             payload: vec![1, 2, 3],
             seq: None,
             epoch: None,
+            class: None,
+            key: None,
         };
         let transport = MockTransport::new().with_frames(vec![TransportFrame::Text(
             serde_json::to_string(&message).expect("serialize fixture"),
@@ -2875,6 +2925,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 },
                 crate::protocol::PlayerInfo {
                     id: peer,
@@ -2885,6 +2936,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 },
             ],
             is_authority: true,
@@ -4723,6 +4775,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
             },
         })
         .expect("PlayerJoined ServerMessage must serialize to JSON");
@@ -4828,6 +4881,7 @@ mod tests {
             payload,
             seq,
             epoch,
+            ..
         } = gdb.expect("GameDataBinary event must exist (verified by preceding assert)")
         {
             assert_eq!(*from_player, from);
@@ -5137,6 +5191,7 @@ mod tests {
             player_id,
             epoch: None,
             player: None,
+            sender_index: None,
         })
         .expect("PlayerReconnected ServerMessage must serialize to JSON");
 
