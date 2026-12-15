@@ -74,6 +74,26 @@ fn exercise_session(challenge_text: &str, payload: &[u8], fingerprint: Option<&s
         // retry reuses it; after a successful commit the retry exercises the
         // next sequence instead.
         let _ = session.prepare(&frame);
+
+        // A compact game-data connection appends a 16-byte tag to a binary
+        // frame and leaves the frame bytes in front of it untouched; a text
+        // frame keeps the ordinary proof on the same sequence.
+        if let Ok(compact) = session.prepare_compact(&frame) {
+            match (&frame, &compact) {
+                (TransportFrame::Binary(payload), TransportFrame::Binary(tagged)) => {
+                    assert_eq!(tagged.len(), payload.len() + 16, "compact tag length");
+                    assert_eq!(&tagged[..payload.len()], payload.as_slice());
+                }
+                (TransportFrame::Text(_), _) => {
+                    assert_eq!(
+                        session.prepare(&frame).ok(),
+                        Some(compact),
+                        "compact mode changed a text proof"
+                    );
+                }
+                _ => panic!("compact prepare changed the frame kind"),
+            }
+        }
     }
 }
 

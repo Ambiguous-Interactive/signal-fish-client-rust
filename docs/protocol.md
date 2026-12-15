@@ -283,6 +283,7 @@ pub struct PlayerInfo {
     pub connection_info: Option<ConnectionInfo>,
     pub epoch: Option<u32>,
     pub seq: Option<u64>,
+    pub sender_index: Option<u32>,
 }
 ```
 
@@ -296,6 +297,7 @@ pub struct PlayerInfo {
 | `connection_info` | `Option<ConnectionInfo>` | Legacy self-declared P2P metadata. Protocol-v2 room snapshots may include it; protocol-v3 room snapshots omit it (the authoritative copy reaches peers via `GameStarting`'s `PeerConnectionInfo`). |
 | `epoch` | `Option<u32>` | Protocol v3 only: the player's current incarnation epoch. |
 | `seq` | `Option<u64>` | Protocol v3 only: the player's exact relay baseline; delivery obligations start at `seq + 1`. |
+| `sender_index` | `Option<u32>` | Compact game data only: the room index that [compact frames](#compact-game-data-negotiated-v3) use to name this incarnation. Absent on every connection that did not negotiate `compact_game_data`. |
 
 ---
 
@@ -677,12 +679,14 @@ safely ignores any of these it doesn't recognize.
 
 | Message | New field(s) | Purpose |
 |---------|--------------|---------|
-| `ClientMessage::Authenticate` | `protocol_version`, `supported_transports`, `supported_topologies`, `requested_capabilities` | Advertise the highest version, data-path transports, topologies, and additive tokens the client can fulfill. V3-capable configurations request `room_operation_ids`; default and explicit-v2 configurations omit it. |
+| `ClientMessage::Authenticate` | `protocol_version`, `supported_transports`, `supported_topologies`, `requested_capabilities` | Advertise the highest version, data-path transports, topologies, and additive tokens the client can fulfill. V3-capable configurations request `room_operation_ids`, then `compact_game_data` when `SignalFishConfig::enable_compact_game_data()` opted in; default and explicit-v2 configurations omit the field. |
 | `ClientMessage::JoinRoom` / `JoinAsSpectator` (and their negotiated forms) | `password` | Join password for password-protected rooms (upstream access-control tier). Required for a sealed room; a password presented to an open room is refused (`PASSWORD_REQUIRED`). Omitted when unset, so existing joins keep byte-identical wire behavior; set it with `JoinRoomParams::with_password` for players and `join_as_spectator_with_password` for spectators. |
 | `ServerMessage::NewSpectatorJoined` / `SpectatorDisconnected` | `spectator_count` | Total spectators after the change on servers with the v3 spectator fan-out slimming tier (where `current_spectators` is an empty delta); absent on the full-roster face. |
 | `ServerMessage::ProtocolInfo` | `protocol_version`, `min_protocol_version`, `max_protocol_version`, `capabilities` | The negotiated version and exact enabled capability tokens. A requested capability is inactive until echoed. |
 | `RoomJoinedPayload` / `ReconnectedPayload` | `ice_servers: Vec<IceServer>` | ICE pre-gather: STUN/TURN servers delivered during the lobby wait so WebRTC candidate gathering can start early. Empty (and absent from the wire) for v2. |
 | `ReconnectedPayload` | `replay`, `sender_watermarks`, `reconnection_token` | Required v3 authoritative replay/accountability baseline and rotated reconnect credential. All are absent/empty under v2. |
+| `PlayerInfo` / `ServerMessage::PlayerReconnected` | `sender_index` | **(compact game data)** The incarnation's compact sender index, on every snapshot player, `PlayerJoined.player`, and `PlayerReconnected` beside `epoch`. Absent unless `compact_game_data` was negotiated. |
+| `ServerMessage::GameDataBinary` | `class`, `key` | **(compact game data)** The delivery class and `latest` key of a compact binary frame, as on text `GameData`. A legacy binary frame has neither and is reliable. |
 
 ### Correlated room operations (negotiated v3)
 
@@ -702,6 +706,67 @@ IDs are correlation fences, not idempotency keys: the server
 echoes them but does not deduplicate operations. A fresh physical connection
 negotiates a new scope. Autonomous spectator removal, disconnection, and room
 closure remain top-level `SpectatorLeft` messages.
+
+### Compact game data (negotiated v3)
+
+Compact frames (server issue #2049) carry game data in fewer bytes: one header
+byte and a few varints replace the MessagePack envelope or the JSON relay
+object. They are opt-in. A protocol-v3 configuration that calls
+`SignalFishConfig::enable_compact_game_data()` requests the
+`compact_game_data` token; the default configuration does not, and its wire
+is unchanged. The capability applies only after `ProtocolInfo.capabilities`
+echoes it, which `ClientSnapshot::compact_game_data` reports. An echo of the
+token without the request is a protocol violation.
+
+Once negotiated, every binary WebSocket frame in both directions is a compact
+frame. Control messages stay JSON text, and JSON game-data sends stay text
+`GameData`.
+
+```text
+  7   6   5   4   3   2   1   0
++---+-----------+-------+-------+
+| X |   kind    |  enc  | class |
++---+-----------+-------+-------+
+X     = 1: a codec section follows (needs game_data_codecs; refused)
+kind  = 000 room broadcast | 001 addressed (refused) | 010-111 reserved
+enc   = 00 json | 01 message_pack | 10 rkyv | 11 protobuf
+class = 00 reliable | 01 latest (a key follows) | 10 volatile | 11 refused
+```
+
+| Direction | Fields after the header byte (unsigned LEB128, shortest form) |
+|-----------|----------------------------------------------------------------|
+| Server to client | `sender_index`, `seq`, `key` (`latest` only), payload |
+| Client to server | `key` (`latest` only), payload |
+
+**Inbound.** The client resolves `sender_index` to the sending player and
+epoch through a per-room table. Room snapshots (`RoomJoined`, `Reconnected`,
+`SpectatorJoined`) replace the table, and `PlayerJoined` and
+`PlayerReconnected` add to it; each must carry the index, or the message is a
+lifecycle violation. A `PlayerLeft` index stays valid until frames or
+`DeliveryReport` gaps cover its `final_seq`; after a reconnect, the old index
+stays valid until the first frame with the new one. An unknown or retired
+index is a lifecycle violation. An `enc=json` broadcast surfaces as
+`SignalFishEvent::GameData`, and one in the negotiated binary format as
+`SignalFishEvent::GameDataBinary`; both carry `seq`, the sender's epoch, and
+the frame's class (`None` for reliable) and `latest` key. They pass the same
+delivery accountability as legacy game data. A codec section, an addressed
+frame, or any other `enc` is a representation violation, and the payload is
+never surfaced.
+
+**Outbound.** `send_binary_game_data` sends a compact `reliable` frame whose
+`enc` is the negotiated binary format.
+`send_binary_game_data_with_delivery` can also send `latest` and `volatile`
+binary data, which only a compact frame can carry. Queue and byte budgets
+count the framed bytes.
+
+**Token binding.** On a token-bound native WebSocket, a compact frame carries
+a 16-byte tag instead of the MessagePack proof map: the first 16 bytes of
+`HMAC-SHA-256(K, "signalfish.tokenbinding.v2\0compact\0" || u64be(sequence)
+|| frame bytes || fingerprint_hex in fingerprint mode)`, on the connection's
+shared token-binding sequence. Text frames keep their JSON proof.
+
+The server documents the wire contract and its goldens in its own
+`docs/protocol.md` ("Compact game data").
 
 ---
 

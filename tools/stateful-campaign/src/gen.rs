@@ -103,6 +103,7 @@ fn player_info(
         connection_info: None,
         epoch,
         seq,
+        sender_index: None,
     }
 }
 
@@ -758,6 +759,8 @@ fn gamedata_binary(
             payload,
             seq,
             epoch,
+            class: None,
+            key: None,
         },
         FrameMeta {
             stamp: mode,
@@ -1209,6 +1212,7 @@ fn arch_roster_storm(
                 player_id: sender,
                 epoch: Some(epoch),
                 player: None,
+                sender_index: None,
             },
             FrameMeta::default(),
         );
@@ -1240,6 +1244,7 @@ fn arch_roster_storm(
                 player_id: ctx.unknown,
                 epoch: Some(epoch),
                 player: None,
+                sender_index: None,
             },
             FrameMeta::default(),
         );

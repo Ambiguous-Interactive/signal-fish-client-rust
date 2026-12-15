@@ -243,17 +243,27 @@ pub enum SignalFishError {
     /// [`SignalFishConfig::enable_v3`](crate::SignalFishConfig::enable_v3), or
     /// opt into mesh signaling with
     /// [`SignalFishConfig::enable_mesh`](crate::SignalFishConfig::enable_mesh).
+    ///
+    /// A `latest` or `volatile` binary send also needs compact game data
+    /// ([`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data)),
+    /// because only a compact frame carries a class for a binary payload; a
+    /// v3 connection without it reports mode `"legacy-binary"`.
     #[error(
         "operation requires a negotiated protocol v3 session (current mode: {mode}); \
-         opt into v3 with SignalFishConfig::enable_v3() or SignalFishConfig::enable_mesh()"
+         opt into v3 with SignalFishConfig::enable_v3() or SignalFishConfig::enable_mesh(), \
+         and into classified binary data with SignalFishConfig::enable_compact_game_data()"
     )]
     ProtocolUnsupported {
-        /// Why v3 is unavailable:
+        /// Why the operation is unavailable:
         /// - `"relay-only"` — a `ProtocolInfo` was received but negotiated below
         ///   v3 (the v2 relay floor); waiting will not help. Enable the required
         ///   v3 capabilities and reconnect.
         /// - `"pre-negotiation"` — no `ProtocolInfo` has been received yet;
         ///   negotiation is still in flight, so retry once it completes.
+        /// - `"legacy-binary"` — a `latest` or `volatile` binary send on a v3
+        ///   connection that did not negotiate compact game data; waiting
+        ///   will not help. Enable compact game data and reconnect, or send
+        ///   the payload as `reliable`.
         mode: &'static str,
     },
 

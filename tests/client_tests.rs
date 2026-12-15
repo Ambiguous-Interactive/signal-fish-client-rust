@@ -142,6 +142,7 @@ fn v3_room_baseline_json(peer: uuid::Uuid) -> String {
                     connected_at: "2026-01-01T00:00:00Z".into(),
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 },
                 signal_fish_client::protocol::PlayerInfo {
                     id: peer,
@@ -152,6 +153,7 @@ fn v3_room_baseline_json(peer: uuid::Uuid) -> String {
                     connected_at: "2026-01-01T00:00:01Z".into(),
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 },
             ],
             is_authority: true,
@@ -176,6 +178,7 @@ fn v2_room_baseline_json(peer: uuid::Uuid) -> String {
         connected_at: "2026-01-01T00:00:00Z".into(),
         epoch: None,
         seq: None,
+        sender_index: None,
     };
     let message =
         ServerMessage::RoomJoined(Box::new(signal_fish_client::protocol::RoomJoinedPayload {
@@ -458,6 +461,7 @@ fn room_joined_json_for(room_id: uuid::Uuid, room_code: &str, player_id: uuid::U
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
         }],
         is_authority: false,
         lobby_state: LobbyState::Waiting,
@@ -1171,6 +1175,7 @@ async fn game_data_binary_event_received() {
         payload: p,
         seq,
         epoch,
+        ..
     } = ev
     {
         assert_eq!(from_player, player);
@@ -1995,6 +2000,7 @@ async fn player_reconnected_event() {
         player_id: uuid::Uuid::from_u128(700),
         epoch: None,
         player: None,
+        sender_index: None,
     })
     .expect("serialize");
 
@@ -2045,7 +2051,9 @@ async fn player_reconnected_event_carries_current_metadata() {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
         })),
+        sender_index: None,
     })
     .expect("serialize");
 
@@ -2634,6 +2642,7 @@ async fn player_joined_with_connection_info_direct() {
             }),
             epoch: None,
             seq: None,
+            sender_index: None,
         },
     })
     .expect("serialize");

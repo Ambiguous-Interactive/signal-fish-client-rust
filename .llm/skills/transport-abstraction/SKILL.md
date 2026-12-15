@@ -40,8 +40,17 @@ pub trait Transport {
     fn is_ready(&self) -> bool { true }
     fn close_info(&self) -> Option<TransportCloseInfo> { None }
     fn max_frame_hint(&self) -> Option<usize> { None }
+    fn set_compact_game_data(&mut self, enabled: bool) {}
 }
 ```
+
+`set_compact_game_data` tells the backend that the connection negotiated
+compact game-data frames (server issue #2049). Both drivers call it once with
+`true`, right after the `ProtocolInfo` that echoes `compact_game_data` and
+before any compact frame reaches `poll_send`. Frames stay opaque bytes, so
+most backends keep the no-op default; the built-in token-bound WebSocket
+transport switches each binary frame from the MessagePack proof map to the
+16-byte compact tag. A forwarding wrapper must forward it.
 
 `max_frame_hint` declares the backend's enforced inbound per-frame bound.
 Both drivers enforce a declared hint themselves: a larger frame is a terminal

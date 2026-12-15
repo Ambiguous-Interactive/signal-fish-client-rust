@@ -38,17 +38,26 @@ use crate::client::GameDataDelivery;
 
 use super::GameDataEncoding;
 
+// Items marked `allow(dead_code)` below are the shapes this client does not
+// send or accept yet: codec sections (server issue #2057) and addressed
+// frames. The codec tests and the fuzz facade exercise them; the slices of
+// #318 that negotiate `game_data_codecs` and `addressed_binary_game_data`
+// will use them.
+
 /// Largest server → client envelope: header, `sender_index` (u32), `seq`
 /// (u64) and `key` (u32), each varint at its longest.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const COMPACT_SERVER_ENVELOPE_MAX_LEN: usize =
     1 + U32_VARINT_MAX_LEN + U64_VARINT_MAX_LEN + U32_VARINT_MAX_LEN;
 
 /// Largest client → server envelope: header plus one u32 varint (`key` or
 /// `target_index`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const COMPACT_CLIENT_ENVELOPE_MAX_LEN: usize = 1 + U32_VARINT_MAX_LEN;
 
 /// Largest codec section: the codec byte and a reset `basis` (u32) at its
 /// longest. A codec frame adds this to its envelope.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const COMPACT_CODEC_SECTION_MAX_LEN: usize = 1 + U32_VARINT_MAX_LEN;
 
 const U32_VARINT_MAX_LEN: usize = 5;
@@ -200,6 +209,7 @@ pub struct CompactCodecSection {
     pub batch: bool,
 }
 
+#[cfg_attr(not(any(test, feature = "internal-fuzz-facade")), allow(dead_code))]
 impl CompactCodecSection {
     /// A frame of a stateless codec, or a follow-on frame of a stream.
     #[must_use]
@@ -363,6 +373,7 @@ pub enum CompactServerFrame<'a> {
     },
 }
 
+#[cfg_attr(not(any(test, feature = "internal-fuzz-facade")), allow(dead_code))]
 impl<'a> CompactServerFrame<'a> {
     /// The payload encoding named by the header.
     #[must_use]
@@ -452,6 +463,7 @@ pub enum CompactClientFrame<'a> {
         payload: &'a [u8],
     },
     /// `[hdr kind=001 class=00][target_index][codec][payload]`
+    #[cfg_attr(not(any(test, feature = "internal-fuzz-facade")), allow(dead_code))]
     Addressed {
         encoding: CompactEncoding,
         target_index: u32,
@@ -534,6 +546,7 @@ pub enum CompactField {
     Seq,
     Key,
     Receipt,
+    #[cfg_attr(not(any(test, feature = "internal-fuzz-facade")), allow(dead_code))]
     TargetIndex,
     /// The codec byte of the codec section.
     Codec,

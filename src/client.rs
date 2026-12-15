@@ -177,6 +177,8 @@ pub(crate) fn decode_binary_server_message(
                 payload: frame.payload,
                 seq: Some(frame.seq),
                 epoch: Some(frame.epoch),
+                class: None,
+                key: None,
             }
         })
     } else {
@@ -187,6 +189,8 @@ pub(crate) fn decode_binary_server_message(
                 payload: frame.payload,
                 seq: None,
                 epoch: None,
+                class: None,
+                key: None,
             }
         })
     }
@@ -327,6 +331,20 @@ pub struct SignalFishConfig {
     /// on the [`SignalFishEvent::AuthenticationError`] event — issue a fresh
     /// token and start a new client.
     pub connect_token: Option<String>,
+    /// Opt into compact game-data frames (server issue #2049).
+    ///
+    /// `false` (the default) keeps every frame unchanged. When `true` and the
+    /// configuration requests protocol v3, `Authenticate` also requests the
+    /// [`compact_game_data`](crate::protocol::COMPACT_GAME_DATA_CAPABILITY)
+    /// capability. A server that echoes it in `ProtocolInfo` then sends all
+    /// relayed game data to this client as compact binary frames, and this
+    /// client sends its binary game data as compact frames, which can carry a
+    /// delivery class
+    /// ([`send_binary_game_data_with_delivery`](SignalFishClient::send_binary_game_data_with_delivery)).
+    /// Events and APIs are otherwise unchanged; read
+    /// [`ClientSnapshot::compact_game_data`] for the negotiated state. Set it
+    /// with [`enable_compact_game_data`](Self::enable_compact_game_data).
+    pub compact_game_data: bool,
 }
 
 impl std::fmt::Debug for SignalFishConfig {
@@ -357,6 +375,7 @@ impl std::fmt::Debug for SignalFishConfig {
                 "connect_token",
                 &self.connect_token.as_ref().map(String::len),
             )
+            .field("compact_game_data", &self.compact_game_data)
             .finish()
     }
 }
@@ -377,6 +396,7 @@ impl PartialEq for SignalFishConfig {
             && Self::reconnect_tuning(self.reconnect_policy.as_ref())
                 == Self::reconnect_tuning(other.reconnect_policy.as_ref())
             && self.connect_token == other.connect_token
+            && self.compact_game_data == other.compact_game_data
     }
 }
 
@@ -408,6 +428,23 @@ impl SignalFishConfig {
         }
     }
 
+    /// The capability tokens `Authenticate` requests: `room_operation_ids`
+    /// for every v3-requesting configuration, and `compact_game_data` when
+    /// the caller also opted into compact frames.
+    #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
+    pub(crate) fn requested_capabilities(&self) -> crate::client_core::CapabilitySet {
+        use crate::client_core::{Capability, CapabilitySet};
+
+        let mut requested = CapabilitySet::EMPTY;
+        if self.requests_room_operation_ids() {
+            requested = requested.with(Capability::RoomOperationIds);
+            if self.compact_game_data {
+                requested = requested.with(Capability::CompactGameData);
+            }
+        }
+        requested
+    }
+
     /// Create a new configuration with the given App ID and default values.
     pub fn new(app_id: impl Into<String>) -> Self {
         Self {
@@ -424,6 +461,7 @@ impl SignalFishConfig {
             protocol_violation_policy: ProtocolViolationPolicy::Quarantine,
             reconnect_policy: None,
             connect_token: None,
+            compact_game_data: false,
         }
     }
 
@@ -507,6 +545,30 @@ impl SignalFishConfig {
     #[must_use]
     pub fn with_connect_token(mut self, token: impl Into<String>) -> Self {
         self.connect_token = Some(token.into());
+        self
+    }
+
+    /// Opt into compact game-data frames (server issue #2049).
+    ///
+    /// Compact frames carry game data in fewer bytes: one header byte and a
+    /// few varints instead of a MessagePack map or a JSON envelope. They take
+    /// effect only on a protocol-v3 configuration (see
+    /// [`enable_v3`](Self::enable_v3)) and only when the server offers the
+    /// capability; otherwise the connection keeps its ordinary frames and
+    /// nothing changes on the wire. The default configuration does not
+    /// request it.
+    ///
+    /// On a compact connection, received JSON and binary game data still
+    /// arrive as [`GameData`](crate::SignalFishEvent::GameData) and
+    /// [`GameDataBinary`](crate::SignalFishEvent::GameDataBinary) events, and
+    /// binary sends can choose a delivery class with
+    /// [`send_binary_game_data_with_delivery`](SignalFishClient::send_binary_game_data_with_delivery).
+    /// A custom [`Transport`] receives
+    /// [`set_compact_game_data`](Transport::set_compact_game_data) once the
+    /// capability is negotiated.
+    #[must_use]
+    pub fn enable_compact_game_data(mut self) -> Self {
+        self.compact_game_data = true;
         self
     }
 
@@ -1307,6 +1369,15 @@ pub struct ClientSnapshot {
     pub reconnection_token: Option<String>,
     /// Whether accountability policy currently suppresses room game data.
     pub quarantined: bool,
+    /// Whether this connection negotiated compact game-data frames.
+    ///
+    /// `true` once the server's
+    /// [`ProtocolInfo`](SignalFishEvent::ProtocolInfo) echoes the
+    /// `compact_game_data` capability that
+    /// [`SignalFishConfig::enable_compact_game_data`] requests; `false`
+    /// before negotiation, when the server does not offer it, and after the
+    /// connection ends.
+    pub compact_game_data: bool,
 }
 
 impl std::fmt::Debug for ClientSnapshot {
@@ -1346,6 +1417,7 @@ impl std::fmt::Debug for ClientSnapshot {
                 &self.reconnection_token.as_ref().map(|_| "<redacted>"),
             )
             .field("quarantined", &self.quarantined)
+            .field("compact_game_data", &self.compact_game_data)
             .finish()
     }
 }
@@ -1428,11 +1500,11 @@ impl SignalFishClient {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let mesh_capable = config.advertises_mesh_capability();
-        let mut core = ClientCore::new_with_room_operation_ids(
+        let mut core = ClientCore::new_with_capabilities(
             config.game_data_format,
             config.protocol_violation_policy,
             mesh_capable,
-            config.requests_room_operation_ids(),
+            config.requested_capabilities(),
         );
         core.set_max_inbound_frame(transport.max_frame_hint());
         if config.reconnect_policy.is_some() {
@@ -1691,6 +1763,11 @@ impl SignalFishClient {
 
     /// Send opaque binary game data over the negotiated protocol-v3 relay.
     ///
+    /// The payload must already be in the negotiated binary format. On a
+    /// connection that negotiated compact game data (see
+    /// [`SignalFishConfig::enable_compact_game_data`]) the client sends it
+    /// as a compact `reliable` frame; otherwise as a plain binary frame.
+    ///
     /// # Errors
     ///
     /// Returns the membership errors documented by
@@ -1698,7 +1775,31 @@ impl SignalFishClient {
     /// [`SignalFishError::ProtocolUnsupported`] before v3 negotiation, or
     /// [`SignalFishError::BinaryFormatNotNegotiated`] in JSON mode.
     pub fn send_binary_game_data(&mut self, payload: Vec<u8>) -> Result<()> {
-        self.send_operation(ClientOperation::Binary(payload))
+        self.send_binary_game_data_with_delivery(payload, GameDataDelivery::Reliable)
+    }
+
+    /// Send opaque binary game data with an explicit delivery class.
+    ///
+    /// [`GameDataDelivery::Reliable`] works wherever
+    /// [`send_binary_game_data`](Self::send_binary_game_data) does.
+    /// [`GameDataDelivery::Latest`] and [`GameDataDelivery::Volatile`] need a
+    /// connection that negotiated compact game data (see
+    /// [`SignalFishConfig::enable_compact_game_data`] and
+    /// [`ClientSnapshot::compact_game_data`]): only a compact frame carries a
+    /// class for a binary payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of
+    /// [`send_binary_game_data`](Self::send_binary_game_data), and
+    /// [`SignalFishError::ProtocolUnsupported`] (mode `legacy-binary`) for a
+    /// `Latest` or `Volatile` send on a connection without compact game data.
+    pub fn send_binary_game_data_with_delivery(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        self.send_operation(ClientOperation::Binary(payload, delivery))
     }
 
     /// Waiting binary send that paces on command-queue capacity.
@@ -1709,7 +1810,25 @@ impl SignalFishClient {
     /// [`send_binary_game_data`](Self::send_binary_game_data), or
     /// [`SignalFishError::NotConnected`] if the transport closes while waiting.
     pub async fn send_binary_game_data_reliable(&self, payload: Vec<u8>) -> Result<()> {
-        self.send_operation_reliable(ClientOperation::Binary(payload))
+        self.send_binary_game_data_with_delivery_reliable(payload, GameDataDelivery::Reliable)
+            .await
+    }
+
+    /// Waiting counterpart to
+    /// [`send_binary_game_data_with_delivery`](Self::send_binary_game_data_with_delivery).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same state, protocol, and format errors as
+    /// [`send_binary_game_data_with_delivery`](Self::send_binary_game_data_with_delivery),
+    /// or [`SignalFishError::NotConnected`] if the transport closes while
+    /// waiting.
+    pub async fn send_binary_game_data_with_delivery_reliable(
+        &self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        self.send_operation_reliable(ClientOperation::Binary(payload, delivery))
             .await
     }
 
@@ -2370,6 +2489,14 @@ impl crate::client_api::SignalFishClientApi for SignalFishClient {
         SignalFishClient::send_binary_game_data(self, payload)
     }
 
+    fn send_binary_game_data_with_delivery(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        SignalFishClient::send_binary_game_data_with_delivery(self, payload, delivery)
+    }
+
     fn set_ready(&mut self) -> Result<()> {
         SignalFishClient::set_ready(self)
     }
@@ -2579,6 +2706,10 @@ impl<T: Transport> Transport for AbortOnDropTransport<T> {
 
     fn max_frame_hint(&self) -> Option<usize> {
         self.inner.max_frame_hint()
+    }
+
+    fn set_compact_game_data(&mut self, enabled: bool) {
+        self.inner.set_compact_game_data(enabled);
     }
 }
 
@@ -3413,6 +3544,11 @@ async fn connection_round(
                     }
                     TransportIo::Received(Some(Ok(frame))) => {
                         let outcome = lock_core(state).process_frame(frame);
+                        if outcome.compact_game_data_negotiated {
+                            // Before any compact frame reaches the transport:
+                            // the core frames binary sends compactly from now.
+                            transport.set_compact_game_data(true);
+                        }
                         // A frame exceeding the transport's declared inbound
                         // bound is a terminal receive error regardless of the
                         // violation policy: the backend's own contract makes
@@ -4492,6 +4628,7 @@ mod tests {
             connection_info: None,
             epoch: None,
             seq: None,
+            sender_index: None,
         };
         let payload = RoomJoinedPayload {
             room_id: uuid::Uuid::nil(),
@@ -6498,6 +6635,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 },
             }
         }
@@ -6524,6 +6662,7 @@ mod tests {
                         connection_info: None,
                         epoch: Some(1),
                         seq: Some(0),
+                        sender_index: None,
                     })
                     .collect(),
                 is_authority: true,
@@ -6621,6 +6760,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 }],
                 current_spectators: vec![],
                 lobby_state: LobbyState::Waiting,
@@ -6711,6 +6851,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 }],
                 is_authority: false,
                 lobby_state: LobbyState::Waiting,
@@ -6876,6 +7017,7 @@ mod tests {
             connection_info: None,
             epoch: Some(1),
             seq: Some(0),
+            sender_index: None,
         };
         serde_json::to_string(&ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
             room_id: uuid::Uuid::from_u128(41),
@@ -6958,6 +7100,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 },
                 crate::protocol::PlayerInfo {
                     id: uuid::Uuid::from_u128(402),
@@ -6968,6 +7111,7 @@ mod tests {
                     connection_info: None,
                     epoch: Some(1),
                     seq: Some(0),
+                    sender_index: None,
                 },
             ],
             is_authority: false,
@@ -7887,6 +8031,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
             }],
             is_authority: true,
             lobby_state: LobbyState::Waiting,
@@ -9130,6 +9275,7 @@ mod tests {
             connection_info: None,
             epoch: Some(1),
             seq: Some(0),
+            sender_index: None,
         };
         let payload = RoomJoinedPayload {
             room_id: uuid::Uuid::nil(),
@@ -9168,6 +9314,7 @@ mod tests {
                 connection_info: None,
                 epoch: Some(1),
                 seq: Some(0),
+                sender_index: None,
             }],
             is_authority: true,
             lobby_state: LobbyState::Waiting,
@@ -9737,6 +9884,7 @@ mod tests {
                 connection_info: None,
                 epoch: None,
                 seq: None,
+                sender_index: None,
             },
         })
         .unwrap();

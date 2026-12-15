@@ -47,6 +47,7 @@ let config = SignalFishConfig::new("mb_app_abc123");
 | `shutdown_timeout` | `Duration` | `1 second` | Deadline for async shutdown and polling-client close (including optional queued-work flush). A zero timeout aborts immediately. |
 | `protocol_violation_policy` | `ProtocolViolationPolicy` | `Quarantine` | Response to invalid v3 delivery-accountability state: quarantine room data, disconnect, or observe. |
 | `reconnect_policy` | `Option<ReconnectPolicy>` | `None` | Opt the async client into automatic reconnection with backoff (`None` keeps recovery fully manual). See [Automatic reconnection](#automatic-reconnection-opt-in). |
+| `compact_game_data` | `bool` | `false` | Request compact game-data frames on a protocol-v3 configuration. Has no effect without v3 or when the server does not offer the capability. See [Compact game data](#compact-game-data). |
 
 ### Builder Methods
 
@@ -65,6 +66,7 @@ All builder methods are `#[must_use]` — you must chain or assign the return va
 | `.with_protocol_violation_policy(policy)` | `ProtocolViolationPolicy` | Select `Quarantine` (default), `Disconnect`, or `Observe`. |
 | `.with_reconnect_policy(policy)` | `ReconnectPolicy` | Automate fresh transports, backoff, re-authentication, and player-room reconnects after retryable disconnects. Async client only. |
 | `.with_connect_token(token)` | `impl Into<String>` | Present a control-plane-minted tenant token on `Authenticate`. Secret: redacted from `Debug`/tracing; rotate by issuing a fresh token and starting a new client. |
+| `.enable_compact_game_data()` | — | Request compact game-data frames (with `enable_v3()`). See [Compact game data](#compact-game-data). |
 
 ### Full Example
 
@@ -474,6 +476,57 @@ Inbound envelopes are decoded strictly; malformed maps, duplicate or missing
 fields, invalid UUID representation, zero stamps, and trailing bytes surface as
 bounded `DecodeFailed` events.
 
+`send_binary_game_data_with_delivery(payload, delivery)` (and the async
+`send_binary_game_data_with_delivery_reliable`) selects the delivery class of a
+binary payload. `GameDataDelivery::Reliable` behaves exactly like
+`send_binary_game_data`. `Latest` and `Volatile` need a connection that
+negotiated [compact game data](#compact-game-data), because only a compact
+frame carries a class for a binary payload; elsewhere they return
+`ProtocolUnsupported` with mode `"legacy-binary"` and nothing is queued.
+
+#### Compact game data
+
+Compact frames (server issue #2049) carry game data in fewer bytes. Opt in on a
+protocol-v3 configuration:
+
+```rust,ignore
+use signal_fish_client::{GameDataDelivery, GameDataEncoding, SignalFishConfig};
+
+let mut config = SignalFishConfig::new("mb_app_abc123")
+    .enable_v3()
+    .enable_compact_game_data();
+config.game_data_format = Some(GameDataEncoding::MessagePack);
+
+// Later, in a room:
+client.send_binary_game_data_with_delivery(
+    rmp_serde::to_vec(&position)?,
+    GameDataDelivery::Latest { key: 7 },
+)?;
+```
+
+`Authenticate` then requests the `compact_game_data` capability. It takes
+effect only when the server's `ProtocolInfo` echoes it;
+`ClientSnapshot::compact_game_data` reports the result. Without the echo, or
+without v3, the connection keeps its ordinary frames, and the default
+configuration changes nothing on the wire.
+
+Once negotiated:
+
+- Every binary send is a compact frame whose encoding is the negotiated binary
+  format. `send_binary_game_data` sends it as `reliable`;
+  `send_binary_game_data_with_delivery` can also send `latest` and `volatile`.
+  JSON sends stay text `GameData`.
+- Received game data still arrives as `GameData` (JSON payloads) and
+  `GameDataBinary` (payloads in the negotiated binary format) events, with the
+  frame's `class` and `key`. Delivery accountability, quarantine and stale
+  suppression apply as before.
+- The client resolves each frame's sender from the `sender_index` that room
+  snapshots, `PlayerJoined` and `PlayerReconnected` carry. A missing or
+  unknown index is a `ProtocolViolation`.
+- A token-bound native WebSocket appends a 16-byte tag to each binary frame
+  instead of the MessagePack proof map. A custom transport learns of the
+  negotiation through `Transport::set_compact_game_data`.
+
 ---
 
 ### Send Queue and Traffic Stats
@@ -734,7 +787,8 @@ reconnection token, requested and effective game-data formats, negotiated
 protocol version, current session generation, and whether delivery is
 quarantined. It also carries the latest selected `session_topology` and
 `session_transport`, plus the negotiated server outbound-message cap
-(`server_max_outbound_message_size`). Prefer it whenever multiple fields must
+(`server_max_outbound_message_size`) and whether the connection negotiated
+[compact game data](#compact-game-data) (`compact_game_data`). Prefer it whenever multiple fields must
 describe the same instant.
 
 Synchronous snapshot and negotiation accessors briefly lock the shared core;
@@ -1006,6 +1060,7 @@ configured capacity.
 | `send_game_data(data: serde_json::Value)` | Send protocol-reliable JSON game data. |
 | `send_game_data_with_delivery(data, delivery)` | Select a protocol-v3 JSON delivery class. |
 | `send_binary_game_data(payload: Vec<u8>)` | Send a protocol-v3 binary game-data frame. |
+| `send_binary_game_data_with_delivery(payload, delivery)` | Send binary game data with a delivery class; `Latest` and `Volatile` need compact game data. |
 | `request_authority(become_authority: bool)` | Request or release room authority. |
 | `provide_connection_info(info: ConnectionInfo)` | Provide P2P connection information. |
 | `reconnect(player_id, room_id, auth_token)` | Reconnect to a previous session. |

@@ -81,6 +81,13 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const JSON_DOMAIN: &[u8] = b"signalfish.tokenbinding.v2\0json\0";
 #[cfg(feature = "token-binding")]
 const BINARY_DOMAIN: &[u8] = b"signalfish.tokenbinding.v2\0binary\0";
+/// Domain of the 16-byte tag a compact game-data frame carries (server
+/// issue #2049) in place of the MessagePack proof map.
+#[cfg(feature = "token-binding")]
+const COMPACT_DOMAIN: &[u8] = b"signalfish.tokenbinding.v2\0compact\0";
+/// Length of the truncated HMAC-SHA-256 compact tag.
+#[cfg(feature = "token-binding")]
+pub(crate) const COMPACT_TAG_LEN: usize = 16;
 #[cfg(feature = "token-binding")]
 const HKDF_INFO: &[u8] = b"signalfish.tokenbinding.v2/session-key";
 
@@ -183,9 +190,37 @@ impl TokenBindingSession {
         &self.challenge
     }
 
+    /// A session over a raw key `K`, for the server's compact-tag goldens,
+    /// which pin the tag over a fixed `K` instead of a handshake.
+    #[cfg(test)]
+    fn with_secret(
+        secret: [u8; 32],
+        next_sequence: u64,
+        client_fingerprint: Option<String>,
+    ) -> Self {
+        Self {
+            secret: zeroize::Zeroizing::new(secret),
+            next_sequence,
+            challenge: TokenBindingChallenge {
+                version: VERSION,
+                scheme: TokenBindingScheme::ServerNonceHkdfSha256,
+                nonce: String::new(),
+                first_sequence: 1,
+            },
+            client_fingerprint: client_fingerprint.map(zeroize::Zeroizing::new),
+        }
+    }
+
+    /// Protect one frame with the current sequence, without committing it.
+    ///
+    /// `compact_game_data` selects the binary proof: on a connection that
+    /// negotiated compact game data, every binary frame is a compact frame
+    /// and gets the 16-byte compact tag appended; otherwise it is wrapped in
+    /// the MessagePack proof map. Text frames always get the JSON proof.
     pub(crate) fn prepare(
         &self,
         frame: &TransportFrame,
+        compact_game_data: bool,
     ) -> Result<TransportFrame, SignalFishError> {
         if self.next_sequence > MAX_SAFE_INTEGER {
             return Err(SignalFishError::TokenBinding(
@@ -194,6 +229,9 @@ impl TokenBindingSession {
         }
         match frame {
             TransportFrame::Text(text) => self.prepare_text(text),
+            TransportFrame::Binary(payload) if compact_game_data => {
+                self.prepare_compact_binary(payload)
+            }
             TransportFrame::Binary(payload) => self.prepare_binary(payload),
         }
     }
@@ -208,8 +246,9 @@ impl TokenBindingSession {
         Ok(())
     }
 
-    fn proof(&self, domain: &[u8], payload: &[u8]) -> Result<TokenBindingProof, SignalFishError> {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
+    /// HMAC-SHA-256 over `domain || u64be(sequence) || payload`, with the
+    /// fingerprint hex last in fingerprint mode.
+    fn mac(&self, domain: &[u8], payload: &[u8]) -> Result<[u8; 32], SignalFishError> {
         use hmac::Mac as _;
 
         type HmacSha256 = hmac::Hmac<sha2::Sha256>;
@@ -221,11 +260,17 @@ impl TokenBindingSession {
         if let Some(fingerprint) = self.client_fingerprint.as_deref() {
             mac.update(fingerprint.as_bytes());
         }
+        Ok(mac.finalize().into_bytes().into())
+    }
+
+    fn proof(&self, domain: &[u8], payload: &[u8]) -> Result<TokenBindingProof, SignalFishError> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
         Ok(TokenBindingProof {
             version: VERSION,
             scheme: TokenBindingScheme::ServerNonceHkdfSha256,
             sequence: self.next_sequence,
-            signature: STANDARD.encode(mac.finalize().into_bytes()),
+            signature: STANDARD.encode(self.mac(domain, payload)?),
             fingerprint: self
                 .client_fingerprint
                 .as_deref()
@@ -256,6 +301,25 @@ impl TokenBindingSession {
         serde_json::to_string(&value)
             .map(TransportFrame::Text)
             .map_err(|_| SignalFishError::TokenBinding(TokenBindingFailure::MessageEncoding))
+    }
+
+    /// Append the compact tag: the first 16 bytes of the HMAC over the
+    /// compact domain, the sequence, and the whole compact frame. The
+    /// sequence is not sent; the server reads it from its own counter.
+    fn prepare_compact_binary(&self, frame: &[u8]) -> Result<TransportFrame, SignalFishError> {
+        let mac = self.mac(COMPACT_DOMAIN, frame)?;
+        let tag = mac
+            .get(..COMPACT_TAG_LEN)
+            .ok_or(SignalFishError::TokenBinding(
+                TokenBindingFailure::MessageEncoding,
+            ))?;
+        let mut tagged = Vec::new();
+        tagged
+            .try_reserve_exact(frame.len().saturating_add(COMPACT_TAG_LEN))
+            .map_err(|_| SignalFishError::TokenBinding(TokenBindingFailure::MessageEncoding))?;
+        tagged.extend_from_slice(frame);
+        tagged.extend_from_slice(tag);
+        Ok(TransportFrame::Binary(tagged))
     }
 
     fn prepare_binary(&self, payload: &[u8]) -> Result<TransportFrame, SignalFishError> {
@@ -693,7 +757,7 @@ mod tests {
 
         let input = TransportFrame::Text(vectors.json_input.clone());
         let TransportFrame::Text(signed) = session
-            .prepare(&input)
+            .prepare(&input, false)
             .expect("golden JSON must be token-binding compatible")
         else {
             panic!("text input must produce text output");
@@ -711,7 +775,7 @@ mod tests {
 
         let payload = decode_hex(&vectors.binary_payload_hex);
         let TransportFrame::Binary(signed) = session
-            .prepare(&TransportFrame::Binary(payload))
+            .prepare(&TransportFrame::Binary(payload), false)
             .expect("golden binary must be token-binding compatible")
         else {
             panic!("binary input must produce binary output");
@@ -740,7 +804,7 @@ mod tests {
             r#"["Ping"]"#,
         ] {
             assert!(matches!(
-                session.prepare(&TransportFrame::Text(raw.to_string())),
+                session.prepare(&TransportFrame::Text(raw.to_string()), false),
                 Err(SignalFishError::TokenBinding(
                     TokenBindingFailure::UnsupportedJson
                 ))
@@ -765,11 +829,11 @@ mod tests {
         let plain = r#"{"type":"Ping","n":5}"#;
         let signed_marker = TokenBindingSession::from_challenge(HANDSHAKE_KEY, challenge(), None)
             .expect("test challenge must derive a session")
-            .prepare(&TransportFrame::Text(marker.to_string()))
+            .prepare(&TransportFrame::Text(marker.to_string()), false)
             .expect("marker-encoded safe integer must prepare");
         let signed_plain = TokenBindingSession::from_challenge(HANDSHAKE_KEY, challenge(), None)
             .expect("test challenge must derive a session")
-            .prepare(&TransportFrame::Text(plain.to_string()))
+            .prepare(&TransportFrame::Text(plain.to_string()), false)
             .expect("plain safe integer must prepare");
         assert_eq!(signed_marker, signed_plain);
 
@@ -778,13 +842,14 @@ mod tests {
         let object = r#"{"type":"Ping","w":{"$serde_json::private::Number":5}}"#;
         let signed_object = TokenBindingSession::from_challenge(HANDSHAKE_KEY, challenge(), None)
             .expect("test challenge must derive a session")
-            .prepare(&TransportFrame::Text(object.to_string()))
+            .prepare(&TransportFrame::Text(object.to_string()), false)
             .expect("non-string marker value must stay an ordinary object");
         let reclassified = TokenBindingSession::from_challenge(HANDSHAKE_KEY, challenge(), None)
             .expect("test challenge must derive a session")
-            .prepare(&TransportFrame::Text(
-                r#"{"type":"Ping","w":5}"#.to_string(),
-            ))
+            .prepare(
+                &TransportFrame::Text(r#"{"type":"Ping","w":5}"#.to_string()),
+                false,
+            )
             .expect("plain nested number must prepare");
         assert_ne!(
             signed_object, reclassified,
@@ -807,7 +872,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    session.prepare(&TransportFrame::Text(raw.to_string())),
+                    session.prepare(&TransportFrame::Text(raw.to_string()), false),
                     Err(SignalFishError::TokenBinding(
                         TokenBindingFailure::UnsupportedJson
                     ))
@@ -880,7 +945,7 @@ mod tests {
         );
 
         let TransportFrame::Text(signed_json) = session
-            .prepare(&TransportFrame::Text(vectors.json_input.clone()))
+            .prepare(&TransportFrame::Text(vectors.json_input.clone()), false)
             .expect("fingerprint-bound JSON golden must be signable")
         else {
             panic!("text input must produce text output");
@@ -909,7 +974,7 @@ mod tests {
             vectors.fingerprint_binary_mac_input_hex
         );
         let TransportFrame::Binary(signed_binary) = session
-            .prepare(&TransportFrame::Binary(binary_payload))
+            .prepare(&TransportFrame::Binary(binary_payload), false)
             .expect("fingerprint-bound binary golden must be signable")
         else {
             panic!("binary input must produce binary output");
@@ -924,6 +989,88 @@ mod tests {
             signed_binary.token_binding.signature,
             vectors.fingerprint_binary_signature_base64
         );
+    }
+
+    /// Server issue #2049 compact-tag goldens (`tests/v3_compact_wire_golden.rs`
+    /// at signal-fish-server e4ef466e, also in its `docs/protocol.md`):
+    /// K = 00 01 .. 1f, sequence 258, with and without the fingerprint.
+    #[test]
+    fn compact_tags_match_the_server_goldens() {
+        const FINGERPRINT: &str =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let key: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let cases = [
+            (
+                "050781a17801",
+                "1339c339d54633df2b33556f922719cf",
+                "bd2ec0d008c1a7846ca60b2246928e55",
+            ),
+            (
+                "8430ac0228b52ffd0001",
+                "7afb8df2f62313d0f04e23ac8b15ce66",
+                "b640f861b75a489cb5b1a1e5532c5ae9",
+            ),
+        ];
+        assert_eq!(COMPACT_DOMAIN, b"signalfish.tokenbinding.v2\0compact\0");
+        for (frame_hex, tag_hex, fingerprint_tag_hex) in cases {
+            let frame = decode_hex(frame_hex);
+            for (fingerprint, expected_tag) in [
+                (None, tag_hex),
+                (Some(FINGERPRINT.to_string()), fingerprint_tag_hex),
+            ] {
+                let session = TokenBindingSession::with_secret(key, 258, fingerprint);
+                let TransportFrame::Binary(tagged) = session
+                    .prepare(&TransportFrame::Binary(frame.clone()), true)
+                    .expect("a compact frame must be taggable")
+                else {
+                    panic!("binary input must produce binary output");
+                };
+                assert_eq!(tagged.len(), frame.len() + COMPACT_TAG_LEN);
+                assert_eq!(&tagged[..frame.len()], frame.as_slice());
+                assert_eq!(encode_hex(&tagged[frame.len()..]), expected_tag);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_tags_share_the_sequence_and_leave_text_proofs_unchanged() {
+        let key = [7_u8; 32];
+        let mut session = TokenBindingSession::with_secret(key, 1, None);
+        let ping = TransportFrame::Text(r#"{"type":"Ping"}"#.to_string());
+        assert_eq!(
+            session.prepare(&ping, true).expect("text must sign"),
+            session.prepare(&ping, false).expect("text must sign"),
+            "text frames keep the JSON proof on a compact connection"
+        );
+        session
+            .commit()
+            .expect("the text proof consumes sequence 1");
+
+        let frame = TransportFrame::Binary(vec![0x04, 0x81, 0xa1, 0x78, 0x01]);
+        let first = session.prepare(&frame, true).expect("compact frame");
+        assert_eq!(
+            first,
+            session.prepare(&frame, true).expect("compact frame"),
+            "preparing without a commit reuses the sequence"
+        );
+        let expected = TokenBindingSession::with_secret(key, 2, None)
+            .prepare(&frame, true)
+            .expect("compact frame");
+        assert_eq!(first, expected, "the compact tag uses the shared sequence");
+        session
+            .commit()
+            .expect("the compact tag consumes sequence 2");
+        assert_ne!(
+            session.prepare(&frame, true).expect("compact frame"),
+            first,
+            "the next frame signs the next sequence"
+        );
+        // The legacy proof map is never used for a compact frame.
+        let TransportFrame::Binary(legacy) = session.prepare(&frame, false).expect("legacy frame")
+        else {
+            panic!("binary input must produce binary output");
+        };
+        assert!(rmp_serde::from_slice::<SignedBinaryEnvelope>(&legacy).is_ok());
     }
 
     #[test]
@@ -969,7 +1116,10 @@ mod tests {
         )
         .expect("test challenge must derive a session");
         let signed = session
-            .prepare(&TransportFrame::Text(r#"{"type":"Ping"}"#.to_string()))
+            .prepare(
+                &TransportFrame::Text(r#"{"type":"Ping"}"#.to_string()),
+                false,
+            )
             .expect("Ping must be signable");
         let TransportFrame::Text(signed) = signed else {
             panic!("Ping must stay a text frame");
@@ -1014,13 +1164,19 @@ mod tests {
             .expect("test challenge must derive a session");
         session.next_sequence = MAX_SAFE_INTEGER;
         assert!(session
-            .prepare(&TransportFrame::Text(r#"{"type":"Ping"}"#.to_string()))
+            .prepare(
+                &TransportFrame::Text(r#"{"type":"Ping"}"#.to_string()),
+                false
+            )
             .is_ok());
         session
             .commit()
             .expect("the final safe sequence may be accepted");
         assert!(matches!(
-            session.prepare(&TransportFrame::Text(r#"{"type":"Ping"}"#.to_string())),
+            session.prepare(
+                &TransportFrame::Text(r#"{"type":"Ping"}"#.to_string()),
+                false
+            ),
             Err(SignalFishError::TokenBinding(
                 TokenBindingFailure::SequenceExhausted
             ))
@@ -1077,7 +1233,16 @@ pub mod __internal_fuzz_facade {
 
         /// Protect one frame with the current sequence without committing it.
         pub fn prepare(&self, frame: &TransportFrame) -> Result<TransportFrame, SignalFishError> {
-            self.0.prepare(frame)
+            self.0.prepare(frame, false)
+        }
+
+        /// Protect one frame as a compact game-data connection would: a
+        /// binary frame gets the 16-byte compact tag appended.
+        pub fn prepare_compact(
+            &self,
+            frame: &TransportFrame,
+        ) -> Result<TransportFrame, SignalFishError> {
+            self.0.prepare(frame, true)
         }
 
         /// Advance the sequence exactly as a successful send would.

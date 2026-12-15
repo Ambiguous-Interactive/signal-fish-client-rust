@@ -665,6 +665,7 @@ impl EventAccumulator {
                 payload,
                 seq,
                 epoch,
+                ..
             } => {
                 self.fingerprint(from_player.as_bytes());
                 self.fingerprint(&[encoding_byte(*encoding)]);
@@ -1541,6 +1542,7 @@ fn players_fixture(players: usize) -> Vec<PlayerInfo> {
                 connection_info: None,
                 epoch: Some(1),
                 seq: Some(0),
+                sender_index: None,
             }
         })
         .collect()

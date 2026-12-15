@@ -32,6 +32,7 @@ pub trait Transport {
     fn is_ready(&self) -> bool { true }
     fn close_info(&self) -> Option<TransportCloseInfo> { None }
     fn max_frame_hint(&self) -> Option<usize> { None }
+    fn set_compact_game_data(&mut self, enabled: bool) {}
 }
 ```
 
@@ -85,6 +86,18 @@ treat the declaration as a contract and reject violations terminally
 themselves, so callers stay protected either way. (The Godot adapter's
 caller-owned peers declare no hint — the SDK cannot know a peer it did not
 configure.)
+
+## Compact game data
+
+When a connection negotiates [compact game data](client.md#compact-game-data),
+both drivers call `set_compact_game_data(true)` once, right after the
+`ProtocolInfo` that echoes the capability and before the first compact frame
+reaches `poll_send`. From then on every outbound binary frame is a compact
+frame. A backend that treats frames as opaque bytes, which is almost every
+backend, keeps the default no-op. The built-in WebSocket transport uses the
+call on a token-bound connection: each binary frame then gets the 16-byte
+compact tag instead of the MessagePack proof map. A wrapper transport that
+forwards to an inner transport should forward this call too.
 
 ## Datagram and raw-stream scope
 

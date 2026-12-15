@@ -377,6 +377,17 @@ impl DeliveryAccountability {
         self.try_retire_departed(player_id, epoch)
     }
 
+    /// Whether a `PlayerLeft` terminal for this incarnation still waits for
+    /// its frames and gaps to cover `final_seq`.
+    pub(crate) fn holds_departed(&self, player_id: PlayerId, epoch: u32) -> bool {
+        self.departed_senders.contains_key(&(player_id, epoch))
+    }
+
+    /// Whether any incarnation of this sender is still tracked.
+    pub(crate) fn tracks_sender(&self, player_id: PlayerId) -> bool {
+        self.senders.contains_key(&player_id)
+    }
+
     /// Number of unresolved departed incarnations retained for one player.
     fn departed_count(&self, player_id: PlayerId) -> usize {
         self.departed_senders
@@ -1168,14 +1179,15 @@ pub(crate) fn validate_server_message(
             from_player,
             seq,
             epoch,
+            class,
+            key,
             ..
         } => {
-            let class = if seq.is_some() || epoch.is_some() {
-                Some(DeliveryClass::Reliable)
-            } else {
-                None
-            };
-            return state.record_game_data(*from_player, *seq, *epoch, class, None);
+            // A legacy binary frame has no class field and is always
+            // reliable. A compact frame carries its own class and key.
+            let class = class
+                .or_else(|| (seq.is_some() || epoch.is_some()).then_some(DeliveryClass::Reliable));
+            return state.record_game_data(*from_player, *seq, *epoch, class, *key);
         }
         ServerMessage::DeliveryReport(report) => state.record_report(report)?,
         ServerMessage::RelayStats {
@@ -1272,6 +1284,7 @@ mod tests {
             connection_info: None,
             epoch: Some(epoch),
             seq: Some(0),
+            sender_index: None,
         }
     }
 

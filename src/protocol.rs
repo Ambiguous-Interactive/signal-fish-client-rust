@@ -18,9 +18,12 @@ pub use binary::{
     V3BinaryGameDataFrame,
 };
 
-// Crate-internal until the next slice of #318 wires the compact codec into
-// `ClientCore`; until then only its tests and the fuzz facade reach it.
-#[allow(dead_code)]
+// Without a driver (`tokio-runtime` or `polling-client`) no client core
+// frames game data, so the codec is only exercised by its own tests.
+#[cfg_attr(
+    not(any(feature = "tokio-runtime", feature = "polling-client")),
+    allow(dead_code)
+)]
 pub(crate) mod compact;
 
 /// Internal entry points for the repository's `fuzz_compact_frame`
@@ -66,6 +69,14 @@ pub type SessionGeneration = Uuid;
 
 /// Negotiated capability for UUID-correlated room-operation envelopes.
 pub const ROOM_OPERATION_IDS_CAPABILITY: &str = "room_operation_ids";
+
+/// Negotiated capability for compact game-data frames (server issue #2049).
+///
+/// A protocol-v3 client that opts in with
+/// [`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data)
+/// requests this token. Once `ProtocolInfo.capabilities` echoes it, every
+/// binary frame in both directions is a compact frame.
+pub const COMPACT_GAME_DATA_CAPABILITY: &str = "compact_game_data";
 
 /// Serde boundary for the protocol's one canonical human-readable UUID form.
 ///
@@ -430,6 +441,14 @@ pub struct PlayerInfo {
     /// Relay tail represented by this snapshot (protocol v3 only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    /// Compact sender index of this incarnation (server issue #2049).
+    ///
+    /// The server sends it only on a connection that negotiated
+    /// [`COMPACT_GAME_DATA_CAPABILITY`], beside `epoch`. A compact game-data
+    /// frame names its sender by this index; the client resolves it to the
+    /// player. `None`, and absent from the wire, on every other connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_index: Option<u32>,
 }
 
 /// Information about a spectator watching a room.
@@ -1424,6 +1443,15 @@ pub enum ServerMessage {
         seq: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u32>,
+        /// Delivery class of a compact binary frame (protocol v3 compact
+        /// game data only). Legacy binary frames carry no class and are
+        /// reliable; a compact `reliable` frame also reports `None`, as the
+        /// text relay does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<DeliveryClass>,
+        /// Coalescing key of a compact `latest` binary frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<u32>,
     },
     /// Authority status changed.
     AuthorityChanged {
@@ -1461,6 +1489,11 @@ pub enum ServerMessage {
         player_id: PlayerId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u32>,
+        /// Compact sender index of the new incarnation (server issue
+        /// #2049). Sent beside `epoch`, and only on a connection that
+        /// negotiated [`COMPACT_GAME_DATA_CAPABILITY`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_index: Option<u32>,
         /// Current metadata for the returning player (protocol v2 and v3).
         ///
         /// Successful restores include this snapshot so observers can replace

@@ -18,6 +18,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RoomOperationIdsUnsupported`; add arms to exhaustive matches. The fresh plan
   arrives as the usual replacement `SessionPlan`, and refusals surface as
   `RoomOperationFailed`. (#313)
+- Opt-in compact game-data frames (server #2049).
+  `SignalFishConfig::enable_compact_game_data()` requests the
+  `compact_game_data` capability (exported as `COMPACT_GAME_DATA_CAPABILITY`)
+  on a protocol-v3 configuration. Once the server's `ProtocolInfo` echoes it,
+  binary sends and all received game data use compact frames. Received frames
+  still surface as `GameData` and `GameDataBinary` with the same
+  accountability. The default configuration sends the same bytes as
+  before. (#318)
+- `send_binary_game_data_with_delivery(payload, delivery)` on both drivers and
+  the `SignalFishClientApi` trait, plus the async
+  `send_binary_game_data_with_delivery_reliable`. `Latest` and `Volatile` need
+  negotiated compact game data and otherwise return `ProtocolUnsupported`
+  with the new mode `"legacy-binary"`. (#318)
+- `ClientSnapshot::compact_game_data` reports whether the connection
+  negotiated compact game data. (#318)
+- `Transport::set_compact_game_data(enabled)`, a defaulted hook that both
+  drivers call once compact game data is negotiated. The built-in WebSocket
+  transport uses it to bind compact frames with the 16-byte compact tag on
+  token-bound connections. (#318)
 
 ### Changed
 
@@ -26,6 +45,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   metadata. Exhaustive literals must add the field. The SDK updates the player
   roster before the event, and duplicate protocol-v3 notifications do not emit
   a second event. (#294)
+- **Breaking:** `SignalFishConfig` adds the public `compact_game_data: bool`
+  field. Struct literals must add `compact_game_data: false`, or build the
+  config with `SignalFishConfig::new`. (#318)
+- **Breaking:** `ClientSnapshot` adds the public `compact_game_data: bool`
+  field. Exhaustive struct literals must add it, or use
+  `..Default::default()`. (#318)
+- **Breaking:** `PlayerInfo` adds `sender_index: Option<u32>`, the compact
+  sender index the server assigns. Struct literals must add
+  `sender_index: None`. (#318)
+- **Breaking:** `ServerMessage::PlayerReconnected` adds
+  `sender_index: Option<u32>`. Struct literals must add `sender_index: None`,
+  and exhaustive patterns must add the field or `..`. (#318)
+- **Breaking:** `SignalFishEvent::GameDataBinary` and
+  `ServerMessage::GameDataBinary` add `class: Option<DeliveryClass>` and
+  `key: Option<u32>`, mirroring `GameData`. Exhaustive patterns must add the
+  fields or `..`; literals must add `class: None, key: None`. (#318)
+- **Breaking:** the `SignalFishClientApi` trait adds the required
+  `send_binary_game_data_with_delivery` method. Implementations outside the
+  SDK must add it. (#318)
 
 ### Fixed
 

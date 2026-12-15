@@ -119,6 +119,7 @@ fn reconnected_with(missed: Vec<ServerMessage>, replay: ReplayStatus) -> String 
                 connection_info: None,
                 epoch: Some(1),
                 seq: Some(0),
+                sender_index: None,
             })
             .collect(),
         is_authority: true,

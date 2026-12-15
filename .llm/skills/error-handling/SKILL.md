@@ -93,7 +93,8 @@ pub enum SignalFishError {
     },
 
     /// A protocol-v3-only operation attempted before v3 was negotiated.
-    /// mode is "relay-only" (negotiated below v3) or "pre-negotiation".
+    /// mode is "relay-only" (negotiated below v3), "pre-negotiation", or
+    /// "legacy-binary" (latest/volatile binary without compact game data).
     #[error("operation requires a negotiated protocol v3 session ...")]
     ProtocolUnsupported { mode: &'static str },
 

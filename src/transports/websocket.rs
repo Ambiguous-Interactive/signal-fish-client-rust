@@ -731,6 +731,9 @@ struct WebSocketState<S> {
     control_flush_pending: bool,
     peer_close_pending: bool,
     token_binding: WebSocketTokenBinding,
+    /// Set once the connection negotiated compact game data: a token-bound
+    /// binary frame then gets the compact tag instead of the proof map.
+    compact_game_data: bool,
 }
 
 enum WebSocketTokenBinding {
@@ -768,10 +771,16 @@ impl WebSocketTokenBinding {
         matches!(self.status(), TokenBindingStatus::Active)
     }
 
-    fn prepare(&self, frame: &TransportFrame) -> Result<TransportFrame, SignalFishError> {
+    fn prepare(
+        &self,
+        frame: &TransportFrame,
+        compact_game_data: bool,
+    ) -> Result<TransportFrame, SignalFishError> {
+        #[cfg(not(feature = "token-binding"))]
+        let _ = compact_game_data;
         match self {
             #[cfg(feature = "token-binding")]
-            Self::Active(Some(session)) => session.prepare(frame),
+            Self::Active(Some(session)) => session.prepare(frame, compact_game_data),
             #[cfg(feature = "token-binding")]
             Self::Active(None) => Err(SignalFishError::TransportClosed),
             Self::Disabled => Ok(frame.clone()),
@@ -841,6 +850,7 @@ impl<S> WebSocketState<S> {
             control_flush_pending: false,
             peer_close_pending: false,
             token_binding,
+            compact_game_data: false,
         }
     }
 
@@ -1414,7 +1424,10 @@ where
                 return Poll::Ready(Ok(()));
             };
             let accepted_frame = if token_binding_active {
-                match self.token_binding.prepare(original_frame) {
+                match self
+                    .token_binding
+                    .prepare(original_frame, self.compact_game_data)
+                {
                     Ok(prepared) => prepared,
                     Err(error) => return Poll::Ready(Err(error)),
                 }
@@ -1798,6 +1811,16 @@ impl Transport for WebSocketTransport {
 
     fn max_frame_hint(&self) -> Option<usize> {
         self.max_inbound_frame
+    }
+
+    /// A token-bound connection then appends the 16-byte compact tag to each
+    /// binary frame instead of wrapping it in the MessagePack proof map.
+    /// The drivers call this after `ProtocolInfo`, so the handshake has
+    /// completed and the connected state exists.
+    fn set_compact_game_data(&mut self, enabled: bool) {
+        if let Some(state) = self.connected_state_mut() {
+            state.compact_game_data = enabled;
+        }
     }
 }
 
@@ -3417,6 +3440,7 @@ mod tests {
                 control_flush_pending: false,
                 peer_close_pending: false,
                 token_binding: WebSocketTokenBinding::Disabled,
+                compact_game_data: false,
             })),
         };
 
@@ -3797,6 +3821,134 @@ mod tests {
         }
     }
 
+    /// Compact game data (server issue #2049): once the driver reports the
+    /// negotiated capability, a token-bound binary frame carries the 16-byte
+    /// compact tag over the shared sequence instead of the MessagePack proof
+    /// map, and text frames keep their JSON proof.
+    #[cfg(feature = "token-binding")]
+    #[tokio::test]
+    async fn compact_game_data_appends_the_compact_tag_on_the_shared_sequence() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::http::header::{
+            SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
+        };
+
+        const COMPACT_FRAME: [u8; 6] = [0x05, 0x07, 0x81, 0xa1, 0x78, 0x01];
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("compact-tag listener must bind");
+        let addr = listener
+            .local_addr()
+            .expect("compact-tag listener must have an address");
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("server must accept client");
+            let (key_tx, key_rx) = std::sync::mpsc::channel();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                move |request: &Request, mut response: Response| {
+                    let key = request
+                        .headers()
+                        .get(SEC_WEBSOCKET_KEY)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    key_tx.send(key).expect("handshake key must reach the test");
+                    response.headers_mut().insert(
+                        SEC_WEBSOCKET_PROTOCOL,
+                        tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                            crate::token_binding::TOKEN_BINDING_SUBPROTOCOL,
+                        ),
+                    );
+                    Ok(response)
+                },
+            )
+            .await
+            .expect("required handshake must succeed");
+            let handshake_key = key_rx
+                .recv()
+                .expect("handshake key must be captured")
+                .expect("the client must send a handshake key");
+            // The server side derives the same session to check the tags.
+            let challenge = crate::token_binding::parse_challenge(challenge_json())
+                .expect("fixture challenge must parse");
+            let mut verifier = crate::token_binding::TokenBindingSession::from_challenge(
+                &handshake_key,
+                challenge,
+                None,
+            )
+            .expect("the verifier must derive the client's session");
+            ws.send(Message::Text(challenge_json().into()))
+                .await
+                .expect("server must send challenge");
+
+            let first = ws
+                .next()
+                .await
+                .expect("client must send its text frame")
+                .expect("text frame must be valid")
+                .into_text()
+                .expect("Ping must remain text");
+            let first: serde_json::Value =
+                serde_json::from_str(&first).expect("signed Ping must parse");
+            assert_eq!(first["token_binding"]["sequence"], 1);
+            verifier.commit().expect("sequence 1 was consumed");
+
+            let Message::Binary(tagged) = ws
+                .next()
+                .await
+                .expect("client must send its compact frame")
+                .expect("compact frame must be valid")
+            else {
+                panic!("a compact frame must stay binary");
+            };
+            let Ok(TransportFrame::Binary(expected)) =
+                verifier.prepare(&TransportFrame::Binary(COMPACT_FRAME.to_vec()), true)
+            else {
+                panic!("the verifier must tag the compact frame");
+            };
+            assert_eq!(tagged.as_ref(), expected.as_slice());
+            assert_eq!(tagged.len(), COMPACT_FRAME.len() + 16);
+            assert_eq!(&tagged[..COMPACT_FRAME.len()], COMPACT_FRAME.as_slice());
+            verifier.commit().expect("sequence 2 was consumed");
+
+            let third = ws
+                .next()
+                .await
+                .expect("client must send its second text frame")
+                .expect("text frame must be valid")
+                .into_text()
+                .expect("Ping must remain text");
+            let third: serde_json::Value =
+                serde_json::from_str(&third).expect("signed Ping must parse");
+            assert_eq!(
+                third["token_binding"]["sequence"], 3,
+                "text and compact frames share one sequence"
+            );
+        });
+
+        let mut transport = WebSocketTransport::connect_with_options(
+            &format!("ws://{addr}"),
+            required_token_binding_options(),
+        )
+        .await
+        .expect("required token binding must connect");
+        assert_eq!(transport.token_binding_status(), TokenBindingStatus::Active);
+        for frame in [
+            TransportFrame::Text(r#"{"type":"Ping"}"#.to_string()),
+            TransportFrame::Binary(COMPACT_FRAME.to_vec()),
+            TransportFrame::Text(r#"{"type":"Ping"}"#.to_string()),
+        ] {
+            if matches!(frame, TransportFrame::Binary(_)) {
+                Transport::set_compact_game_data(&mut transport, true);
+            }
+            let mut frame = Some(frame);
+            std::future::poll_fn(|cx| transport.poll_send(cx, &mut frame))
+                .await
+                .expect("signed frame must send");
+            assert!(frame.is_none());
+        }
+        finish_mock_server(server_task).await;
+    }
+
     #[cfg(feature = "token-binding")]
     #[tokio::test]
     async fn token_binding_failures_preserve_original_frame_and_sequence() {
@@ -3850,7 +4002,7 @@ mod tests {
 
         let TransportFrame::Text(retry) = state
             .token_binding
-            .prepare(&original)
+            .prepare(&original, false)
             .expect("retry preparation must succeed")
         else {
             panic!("text input must produce a text proof");
