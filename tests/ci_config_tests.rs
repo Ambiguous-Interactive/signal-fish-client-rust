@@ -4633,8 +4633,8 @@ mod safety_analysis_policy {
             .map(|name| format!("fuzz_{name}"))
             .collect();
         assert!(
-            declared_targets.len() >= 4,
-            "fuzz/Cargo.toml must declare at least the four protocol fuzz targets, found {declared_targets:?}"
+            declared_targets.len() >= 5,
+            "fuzz/Cargo.toml must declare at least the five protocol fuzz targets, found {declared_targets:?}"
         );
 
         for target in [
@@ -4642,6 +4642,7 @@ mod safety_analysis_policy {
             "fuzz_client_message",
             "fuzz_binary_game_data",
             "fuzz_token_binding",
+            "fuzz_compact_frame",
         ] {
             assert!(
                 declared_targets.iter().any(|declared| declared == target),
@@ -4761,6 +4762,17 @@ mod safety_analysis_policy {
             token_target.contains("commit did not advance the token-binding sequence"),
             "fuzz_token_binding must pin commit sequence advancement"
         );
+        let compact_target = read_project_file("fuzz/fuzz_targets/fuzz_compact_frame.rs");
+        for oracle in [
+            "compact server frame decode/encode identity broken",
+            "compact client frame decode/encode identity broken",
+            "compact client counterpart decode/encode identity broken",
+        ] {
+            assert!(
+                compact_target.contains(oracle),
+                "fuzz_compact_frame must pin the one-wire-form fixpoint: {oracle}"
+            );
+        }
 
         for phase in [15, 16, 17] {
             assert!(

@@ -172,7 +172,9 @@ jobs:
   # JSON targets exercise both UTF-8 and raw-byte deserialization. The binary
   # target exercises the strict physical MessagePack envelope decoder. The
   # token-binding target drives challenge validation, canonicalization, and
-  # proof preparation through the internal-fuzz-facade feature.
+  # proof preparation through the internal-fuzz-facade feature. The compact
+  # target pins the compact game-data frame codec's one-wire-form fixpoint
+  # through the same feature.
   # ──────────────────────────────────────────────────────────────
   fuzz:
     name: Fuzz smoke tests
@@ -214,7 +216,7 @@ jobs:
           fuzz_corpus=$(mktemp -d)
           trap 'rm -rf "$fuzz_corpus"' EXIT
           status=0
-          for target in fuzz_server_message fuzz_client_message fuzz_binary_game_data fuzz_token_binding; do
+          for target in fuzz_server_message fuzz_client_message fuzz_binary_game_data fuzz_token_binding fuzz_compact_frame; do
             corpus="$fuzz_corpus/$target"
             mkdir -p "$corpus"
             seed_args=()

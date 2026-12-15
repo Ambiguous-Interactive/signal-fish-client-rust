@@ -53,8 +53,9 @@ tokio-runtime = ["tokio/rt", "tokio/time", "tokio/sync", "tokio/macros"]
 # Pure-std, zero extra dependencies.
 mesh = []
 # Internal-only: exposes the doc(hidden) `token_binding::__internal_fuzz_facade`
-# module consumed by the repository's cargo-fuzz target. Not covered by semver;
-# production code must never enable it.
+# and `protocol::__internal_compact_fuzz_facade` modules consumed by the
+# repository's cargo-fuzz targets. Not covered by semver; production code must
+# never enable it.
 internal-fuzz-facade = ["token-binding"]
 
 [dependencies]
