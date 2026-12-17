@@ -273,6 +273,12 @@ pub(crate) struct GameDataCodecs {
     stream_needs_reset: bool,
     /// The highest `by` of the resync requests since the last reset.
     resync_basis: Option<u32>,
+    /// The `resync_basis` that the last reset frame served, until a stream
+    /// continuation shows that the transport took that reset. A reset that
+    /// is discarded before transfer (re-framed, or failed to frame) hands it
+    /// back through [`force_stream_reset`](Self::force_stream_reset), so
+    /// the next reset still covers every request.
+    framed_resync_basis: Option<u32>,
     senders: BTreeMap<u32, SenderStream>,
     /// Sender indexes whose `GameDataCodecResync` waits for the driver.
     outbox: VecDeque<u32>,
@@ -350,6 +356,7 @@ impl GameDataCodecs {
         self.outbox.clear();
         self.stream_needs_reset = true;
         self.resync_basis = None;
+        self.framed_resync_basis = None;
         self.touch();
     }
 
@@ -360,6 +367,7 @@ impl GameDataCodecs {
         self.outbox.clear();
         self.stream_needs_reset = true;
         self.resync_basis = None;
+        self.framed_resync_basis = None;
         self.touch();
     }
 
@@ -455,9 +463,13 @@ impl GameDataCodecs {
     }
 
     /// Make the next stream frame a reset, after a stream body that will
-    /// never reach the wire.
+    /// never reach the wire. When that body was a reset, the resync
+    /// requests that it served are pending again.
     pub(crate) fn force_stream_reset(&mut self) {
         self.stream_needs_reset = true;
+        if let Some(served) = self.framed_resync_basis.take() {
+            self.resync_basis = Some(self.resync_basis.map_or(served, |by| by.max(served)));
+        }
         self.touch();
     }
 
@@ -528,7 +540,12 @@ impl GameDataCodecs {
             Ok(body) => {
                 if reset {
                     self.stream_needs_reset = false;
-                    self.resync_basis = None;
+                    self.framed_resync_basis = self.resync_basis.take();
+                } else {
+                    // A driver frames the next send only once the transport
+                    // took the frame before it (a flushing close frames the
+                    // rest after its last re-framing), so the reset is out.
+                    self.framed_resync_basis = None;
                 }
                 let section = match basis {
                     Some(basis) => CompactCodecSection::reset(GameDataCodec::ZstdStream, basis),

@@ -12384,6 +12384,82 @@ mod tests {
             }
 
             #[test]
+            fn a_staged_continuation_resets_after_any_room_change() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let payload = repetitive(300);
+                let mut decoder = StreamDecoder::new().unwrap();
+                let wire = send(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(decoder.decode(&wire[3..], true, 4096).unwrap(), payload);
+                let (wire, mut staged) = stage(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(&wire[..2], [0x84, 0x20]);
+                // A member leaves before the transport takes the frame: the
+                // codec choice stays, but the encoder already advanced past
+                // the unsent body, so the frame on the wire is a reset.
+                let _ = process(
+                    &mut core,
+                    ServerMessage::PlayerLeft {
+                        player_id: PlayerId::from_u128(PEER),
+                        epoch: Some(1),
+                        final_seq: Some(0),
+                    },
+                );
+                let wire = core
+                    .refresh_staged_codec_send(&mut staged)
+                    .expect("the room changed")
+                    .unwrap();
+                assert_eq!(&wire[..3], [0x84, 0x30, 0x02]);
+                assert_eq!(decoder.decode(&wire[3..], true, 4096).unwrap(), payload);
+                let wire = send(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(decoder.decode(&wire[2..], false, 4096).unwrap(), payload);
+            }
+
+            #[test]
+            fn a_reframed_reset_keeps_the_resync_basis_it_served() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let payload = repetitive(300);
+                // A request from an index above every index this client
+                // knows (2).
+                let _ = process(
+                    &mut core,
+                    ServerMessage::GameDataCodecResyncRequested { by: 9 },
+                );
+                let (wire, mut staged) = stage(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(&wire[..3], [0x84, 0x30, 0x09]);
+                // The reset is re-framed before transfer: it still serves
+                // the request.
+                let _ = process(
+                    &mut core,
+                    ServerMessage::PlayerLeft {
+                        player_id: PlayerId::from_u128(PEER),
+                        epoch: Some(1),
+                        final_seq: Some(0),
+                    },
+                );
+                let wire = core
+                    .refresh_staged_codec_send(&mut staged)
+                    .expect("the room changed")
+                    .unwrap();
+                assert_eq!(&wire[..3], [0x84, 0x30, 0x09]);
+                // The transport took it, and a continuation followed: the
+                // request is served, and a later reset uses the room again.
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Reliable)[..2],
+                    [0x84, 0x20]
+                );
+                let _ = process(
+                    &mut core,
+                    ServerMessage::Error {
+                        message: "refused".into(),
+                        error_code: Some(crate::ErrorCode::InvalidInput),
+                    },
+                );
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Reliable)[..3],
+                    [0x84, 0x30, 0x02]
+                );
+            }
+
+            #[test]
             fn a_failed_codec_framing_is_an_error_for_the_driver() {
                 let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
                 core.fail_next_codec_frame = true;

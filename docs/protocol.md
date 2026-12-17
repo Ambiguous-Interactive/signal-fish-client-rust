@@ -855,8 +855,9 @@ server `Error` (the server ends the sender's stream at each refused codec
 frame); and when the selection returns to `zstd_stream`, for example after
 the last player or spectator without the stream leaves. Its basis is the
 highest room index the client knows, its own included, and at least the
-`by` of each pending resync request. The client never sends an empty
-frame to reset.
+`by` of each pending resync request. A request stays pending until the
+transport takes a reset that serves it: a re-framed reset keeps its basis.
+The client never sends an empty frame to reset.
 
 **Inbound.** The client keeps one `zstd_stream` decoder for each sender
 incarnation (room index): a reset frame resets it, a new incarnation starts
