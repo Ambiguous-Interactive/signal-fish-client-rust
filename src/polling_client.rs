@@ -245,9 +245,10 @@ pub struct SignalFishPollingClient<T: Transport> {
     /// The transport accepted the current frame and is still completing it.
     /// While true, poll with `None` and do not dequeue a replacement frame.
     send_in_flight: bool,
-    /// The client-owned depth of the frame in flight: one command, or each
-    /// message of a batch. Kept until the transport completes the frame, or
-    /// until the close deadline abandons it.
+    /// The commands of the frame in flight: one command, or each message of
+    /// a batch. The transport owns that frame, so the queue depth and age
+    /// leave it out; the count is kept for a close deadline that abandons
+    /// the frame, and cleared when the transport completes it.
     in_flight_depth: u64,
     /// The game-data messages in the pending frame (a batch carries
     /// several), counted once the transport takes it; zero for control
@@ -5898,6 +5899,13 @@ mod tests {
         let _ = client.poll_at(base);
         assert!(client.send_in_flight, "the transport holds the batch");
         assert_eq!(client.stats().game_data_sent, 3);
+        // The transport owns the batch: as for one command in flight, the
+        // client-owned queue depth and age leave it out.
+        assert_eq!(client.polling_stats().current_queue_depth, 0);
+        assert_eq!(
+            client.queue_age_stats().current_oldest_queue_age,
+            Duration::ZERO
+        );
         let abandoned = client.polling_stats().abandoned_commands;
 
         client.close_at(base);
