@@ -117,8 +117,8 @@ Negotiation is a single round trip layered onto the existing handshake:
 1. The client **advertises** what it can fulfill in `Authenticate`
    (`protocol_version`, `supported_transports`, `supported_topologies`, and
    additive `requested_capabilities`: `room_operation_ids` on every
-   v3-requesting configuration, then `compact_game_data` when
-   `enable_compact_game_data()` opted in, then `game_data_codecs` with
+   v3-requesting configuration, then `compact_game_data` unless
+   `disable_compact_game_data()` turned it off, then `game_data_codecs` with
    `Authenticate.game_data_codecs` unless codecs are off).
 2. The server caps the advertised version at its configured maximum and echoes
    the negotiated `protocol_version` (plus min/max) back in `ProtocolInfo`. If
@@ -198,7 +198,7 @@ The `mode` field tells you why:
 |--------|---------|
 | `"pre-negotiation"` | No `ProtocolInfo` has arrived yet — negotiation is still in flight; retry once it completes. |
 | `"relay-only"` | A `ProtocolInfo` arrived but negotiated v2 (the relay floor) — waiting will not help; enable v3 and reconnect. |
-| `"legacy-binary"` | A `Latest` or `Volatile` binary send on a v3 connection that did not negotiate [compact game data](client.md#compact-game-data) — waiting will not help; enable compact game data and reconnect, or send the payload as `Reliable`. |
+| `"legacy-binary"` | A `Latest` or `Volatile` binary send on a v3 connection that did not negotiate [compact game data](client.md#compact-game-data) — waiting will not help; connect to a server that offers compact game data (and do not turn the request off), or send the payload as `Reliable`. |
 
 ```rust,ignore
 match client.send_offer(peer, sdp) {

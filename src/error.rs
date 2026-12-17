@@ -244,14 +244,17 @@ pub enum SignalFishError {
     /// opt into mesh signaling with
     /// [`SignalFishConfig::enable_mesh`](crate::SignalFishConfig::enable_mesh).
     ///
-    /// A `latest` or `volatile` binary send also needs compact game data
-    /// ([`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data)),
+    /// A `latest` or `volatile` binary send also needs negotiated compact
+    /// game data (see
+    /// [`SignalFishConfig::compact_game_data`](crate::SignalFishConfig::compact_game_data)),
     /// because only a compact frame carries a class for a binary payload; a
-    /// v3 connection without it reports mode `"legacy-binary"`.
+    /// v3 connection without it reports mode `"legacy-binary"`. A v3
+    /// configuration requests compact game data by default, but the server
+    /// must offer it.
     #[error(
         "operation requires a negotiated protocol v3 session (current mode: {mode}); \
          opt into v3 with SignalFishConfig::enable_v3() or SignalFishConfig::enable_mesh(), \
-         and into classified binary data with SignalFishConfig::enable_compact_game_data()"
+         and classified binary data needs a server that offers compact game data"
     )]
     ProtocolUnsupported {
         /// Why the operation is unavailable:

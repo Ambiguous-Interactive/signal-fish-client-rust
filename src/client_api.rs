@@ -41,7 +41,7 @@ pub trait SignalFishClientApi {
     ///
     /// `Latest` and `Volatile` need a connection that negotiated compact
     /// game data; see
-    /// [`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data).
+    /// [`SignalFishConfig::compact_game_data`](crate::SignalFishConfig::compact_game_data).
     fn send_binary_game_data_with_delivery(
         &mut self,
         payload: Vec<u8>,

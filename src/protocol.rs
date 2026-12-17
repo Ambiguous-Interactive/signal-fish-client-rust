@@ -72,10 +72,10 @@ pub const ROOM_OPERATION_IDS_CAPABILITY: &str = "room_operation_ids";
 
 /// Negotiated capability for compact game-data frames (server issue #2049).
 ///
-/// A protocol-v3 client that opts in with
-/// [`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data)
-/// requests this token. Once `ProtocolInfo.capabilities` echoes it, every
-/// binary frame in both directions is a compact frame.
+/// A protocol-v3 client requests this token by default (see
+/// [`SignalFishConfig::compact_game_data`](crate::SignalFishConfig::compact_game_data)).
+/// Once `ProtocolInfo.capabilities` echoes it, every binary frame in both
+/// directions is a compact frame.
 pub const COMPACT_GAME_DATA_CAPABILITY: &str = "compact_game_data";
 
 /// Negotiated capability for automatic game-data codecs (server issues
