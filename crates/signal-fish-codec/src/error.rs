@@ -70,6 +70,13 @@ pub enum CodecError {
     #[error("batch message is truncated")]
     TruncatedMessage,
 
+    /// A batch body holds more messages than the caller's limit.
+    #[error("batch has more than {limit} messages")]
+    TooManyMessages {
+        /// The caller's `max_messages`.
+        limit: usize,
+    },
+
     /// An encoder setting outside its range: see [`MIN_LEVEL`](crate::MIN_LEVEL),
     /// [`MAX_LEVEL`](crate::MAX_LEVEL), [`MIN_WINDOW_LOG`](crate::MIN_WINDOW_LOG)
     /// and [`MAX_WINDOW_LOG`](crate::MAX_WINDOW_LOG).
@@ -105,6 +112,7 @@ impl CodecError {
             Self::WindowTooLarge => "window_too_large",
             Self::EmptyBatch => "empty_batch",
             Self::TruncatedMessage => "truncated_message",
+            Self::TooManyMessages { .. } => "too_many_messages",
             Self::InvalidSetting => "invalid_setting",
             Self::Allocation => "allocation",
             Self::Zstd(_) => "zstd",
@@ -137,6 +145,7 @@ mod tests {
             CodecError::WindowTooLarge,
             CodecError::EmptyBatch,
             CodecError::TruncatedMessage,
+            CodecError::TooManyMessages { limit: 1 },
             CodecError::InvalidSetting,
             CodecError::Allocation,
             CodecError::Zstd("Corrupted block detected"),

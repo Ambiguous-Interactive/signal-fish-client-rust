@@ -124,8 +124,15 @@ signal-fish-client = { git = "https://github.com/Ambiguous-Interactive/signal-fi
 signal-fish-client-godot = { git = "https://github.com/Ambiguous-Interactive/signal-fish-client-rust" }
 ```
 
+The Godot adapter enables the core's `game-data-codecs` feature by default, so
+a Godot web export compresses compact game data automatically: the
+`zstd-sys` build script compiles the bundled C zstd with the emsdk's `emcc`.
+Building it needs nothing beyond the emsdk that the web export already uses.
+To drop it, depend on the adapter with `default-features = false`.
+
 Only for a custom Emscripten host that explicitly links its WebSocket library,
-enable the advanced raw-FFI transport:
+enable the advanced raw-FFI transport (add `game-data-codecs` for automatic
+codecs):
 
 ```toml
 [dependencies]
@@ -151,9 +158,17 @@ produce distinct `Gd` types and must be aligned in the lockfile before use.
 export GODOT4_BIN=/path/to/Godot_v4.5-stable_linux.x86_64
 export BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten="--target=wasm32-unknown-emscripten --sysroot=${EMSDK}/upstream/emscripten/cache/sysroot -D__EMSCRIPTEN__"
 export RUSTFLAGS="-Z unstable-options -C panic=immediate-abort -C link-arg=-sSIDE_MODULE=2 -C llvm-args=-enable-emscripten-cxx-exceptions=0 -Z default-visibility=hidden -Z link-native-libraries=no"
+export CFLAGS_wasm32_unknown_emscripten=-fPIC
 cargo +nightly-2026-03-01 build -Zbuild-std=std \
     --target wasm32-unknown-emscripten --release
 ```
+
+`CFLAGS_wasm32_unknown_emscripten=-fPIC` is needed while the adapter's
+default `game-data-codecs` feature is on: it compiles zstd's C sources, and
+the `cc` crate builds wasm objects without `-fPIC`, which a `SIDE_MODULE`
+link refuses (`relocation R_WASM_MEMORY_ADDR_SLEB cannot be used against
+symbol`). A build with `default-features = false` and without
+`game-data-codecs` needs no C compiler flags.
 
 Substitute `transport-websocket-emscripten` only for the custom-host path.
 
@@ -720,8 +735,8 @@ for the full workflow. Key steps:
 
 | Job | Target | Toolchain | Features |
 |-----|--------|-----------|----------|
-| `wasm` | `wasm32-unknown-unknown` | stable | `--no-default-features` |
-| `emscripten` | `wasm32-unknown-emscripten` | nightly + emsdk 3.1.74 | `--no-default-features`, then `--features transport-websocket-emscripten` |
+| `wasm` | `wasm32-unknown-unknown` | stable | `--no-default-features`, then `polling-client,mesh` and `polling-client,game-data-codecs` |
+| `emscripten` | `wasm32-unknown-emscripten` | nightly + emsdk 3.1.74 | `--no-default-features`, then `--features transport-websocket-emscripten`, then `transport-websocket-emscripten,game-data-codecs` |
 
 ---
 
@@ -736,6 +751,7 @@ for the full workflow. Key steps:
 | `mesh` | No | Protocol v3 mesh tracker plus the `WebRtcDriver` seam; `MeshController` needs `tokio-runtime`, which has no supported WASM profile, so on wasm only the tracker/seam (manual choreography via the polling client) is available; bundles no WebRTC stack | Yes | Yes |
 | `polling-client` | No | `SignalFishPollingClient` — sync, polling-based client for any `Transport` | Yes | Yes |
 | `tokio-runtime` | Yes (via `transport-websocket`) | Enables `tokio/rt`, `tokio/time`, `tokio/sync`, and `tokio/macros` for background task spawning | No | No |
+| `game-data-codecs` | Yes | Automatic `zstd` and `zstd_stream` game-data codecs on compact connections, through `signal-fish-codec`. Its `zstd-sys` compiles the bundled C zstd with the target's C compiler (`clang` for `wasm32-unknown-unknown`, `emcc` for Emscripten). The Godot adapter enables it by default | Yes | Yes |
 
 ### Which flags for which target
 

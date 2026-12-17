@@ -66,6 +66,8 @@ pub fn soak_probe() -> usize {
                 epoch: Some(1),
                 seq: Some(0),
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
         },
         Default::default(),

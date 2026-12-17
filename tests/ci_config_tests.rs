@@ -625,6 +625,28 @@ mod performance_contract_policy {
 mod godot_issue_61_policy {
     use super::*;
 
+    /// The default `game-data-codecs` feature compiles zstd's C sources, and
+    /// the `cc` crate builds wasm objects without `-fPIC`: a `SIDE_MODULE`
+    /// link refuses them (`R_WASM_MEMORY_ADDR_SLEB cannot be used against
+    /// symbol`). The web GDExtension build and its documented recipe must
+    /// pass `-fPIC` for the emscripten target.
+    #[test]
+    fn godot_web_side_module_build_compiles_c_sources_position_independent() {
+        let workflow = read_project_file(".github/workflows/godot-web.yml");
+        let step = workflow
+            .split("- name: Build Godot GDExtension for web")
+            .nth(1)
+            .expect("godot-web.yml must build the GDExtension for web");
+        let step = step.split("\n      - name:").next().unwrap_or(step);
+        assert!(step.contains("-sSIDE_MODULE=2"), "{step}");
+        assert!(
+            step.contains("CFLAGS_wasm32_unknown_emscripten: -fPIC"),
+            "the side-module build must compile C sources with -fPIC: {step}"
+        );
+        let docs = read_project_file("docs/wasm.md");
+        assert!(docs.contains("export CFLAGS_wasm32_unknown_emscripten=-fPIC"));
+    }
+
     #[test]
     fn fixture_and_workflow_pin_the_fortress_system_scenario() {
         let workflow = read_project_file(".github/workflows/godot-web.yml");
@@ -1209,7 +1231,8 @@ mod workflow_existence {
 
     /// The scheduled Portability lanes (issue #235) must keep pinning the
     /// exact round-51 evidence shape: both desktop targets, the workspace
-    /// default and max NON-crypto feature cells, a `--locked` check
+    /// default (minus `game-data-codecs`) and max NON-crypto feature cells,
+    /// a `--locked` check
     /// invocation on its staggered weekly slot, and no `tls` (its `ring`
     /// needs the target C toolchain and stays upstream-covered). Drift in
     /// any of these silently turns the lane into something the audited
@@ -1230,8 +1253,15 @@ mod workflow_existence {
             "portability.yml must run the max non-crypto feature cell"
         );
         assert!(
-            workflow.contains("flags: --workspace\n"),
-            "portability.yml must run the workspace-default feature cell"
+            workflow.contains(
+                "flags: --workspace --no-default-features --features transport-websocket\n"
+            ),
+            "portability.yml must run the workspace-default feature cell (minus \
+             game-data-codecs, whose zstd-sys needs the target C toolchain)"
+        );
+        assert!(
+            !workflow.contains("game-data-codecs,") && !workflow.contains(",game-data-codecs"),
+            "portability.yml must not enable game-data-codecs (zstd-sys needs the target C toolchain)"
         );
         assert!(
             !workflow.contains("--features tls") && !workflow.contains(",tls"),
@@ -2643,9 +2673,18 @@ mod ci_workflow_policy {
         );
         assert!(
             msrv_job.contains(
-                "cargo +1.96.1 package --locked --package signal-fish-client --no-verify"
+                "cargo +1.96.1 package --locked --package signal-fish-codec --package signal-fish-client --no-verify"
             ) && msrv_job.contains("--strip-components=1"),
             "MSRV must test Cargo's publishable package, not a hand-edited source manifest"
+        );
+        // The core depends on the lockstep codec crate, which crates.io may
+        // not have yet. The only edit to the packaged tree points that one
+        // dependency at the packaged codec crate.
+        assert!(
+            msrv_job.contains("target/package/signal-fish-codec-${core_version}.crate")
+                && msrv_job.contains("[patch.crates-io]\\nsignal-fish-codec = { path = ")
+                && msrv_job.contains("assert count == 1"),
+            "the isolated core must resolve signal-fish-codec to the packaged codec crate"
         );
         assert!(
             !msrv_job.contains("generate-lockfile"),

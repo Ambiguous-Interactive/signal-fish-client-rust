@@ -145,6 +145,7 @@ pub fn event_name(ev: &SignalFishEvent) -> &'static str {
         SignalFishEvent::RelayStats { .. } => "RelayStats",
         SignalFishEvent::GoingAway { .. } => "GoingAway",
         SignalFishEvent::DeliveryReport(_) => "DeliveryReport",
+        SignalFishEvent::GameDataCodecResyncRequested { .. } => "GameDataCodecResyncRequested",
         SignalFishEvent::Pong => "Pong",
         SignalFishEvent::Reconnected { .. } => "Reconnected",
         SignalFishEvent::ReconnectionFailed { .. } => "ReconnectionFailed",
@@ -865,6 +866,9 @@ impl Oracle {
                 }
                 exactly("GoingAway")
             }
+            // The campaigns never negotiate game-data codecs, so a resync
+            // request is a violation in every phase.
+            M::GameDataCodecResyncRequested { .. } => violation_only(),
             M::DeliveryReport(report) => {
                 if !self.v3 {
                     return violation_only();
@@ -1344,6 +1348,11 @@ impl Oracle {
                 // Counter-only reports are connection-scoped: legal in any
                 // post-negotiation phase, matching `RelayStats`.
                 phase(self.authenticated && self.v3)?;
+            }
+            SignalFishEvent::GameDataCodecResyncRequested { .. } => {
+                return Err(
+                    "GameDataCodecResyncRequested without negotiated game_data_codecs".into(),
+                );
             }
             SignalFishEvent::SignalReceived { .. } => {
                 phase(
@@ -1842,6 +1851,8 @@ fn build_echo_message(
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 }],
                 is_authority: false,
                 lobby_state: LobbyState::Waiting,
@@ -1894,6 +1905,9 @@ fn build_echo_message(
                     id: PlayerId::from_u128(0x3000),
                     name: "echo-spec".into(),
                     connected_at: "2026-09-02T00:00:00Z".into(),
+                    game_data_codecs: None,
+                    game_data_format: None,
+                    sender_index: None,
                 }],
                 lobby_state: LobbyState::Waiting,
                 reason: None,

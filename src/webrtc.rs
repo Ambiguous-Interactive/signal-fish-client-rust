@@ -1631,6 +1631,8 @@ mod tests {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }];
         current_players.extend(peers.iter().map(|peer| crate::protocol::PlayerInfo {
             id: *peer,
@@ -1642,6 +1644,8 @@ mod tests {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }));
         let payload = crate::protocol::RoomJoinedPayload {
             room_id: uuid(100),
@@ -1732,6 +1736,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 })
                 .collect(),
             is_authority: false,

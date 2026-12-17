@@ -468,7 +468,8 @@ fn check_messages(name: &str, payload: &[u8], messages: &Value) {
         .iter()
         .map(|message| message.as_str().unwrap().to_owned())
         .collect();
-    let decoded: Vec<String> = decode_batch(payload)
+    // The vectors pin the batch format, not a count limit.
+    let decoded: Vec<String> = decode_batch(payload, usize::MAX)
         .unwrap_or_else(|error| panic!("{name}: batch: {error}"))
         .into_iter()
         .map(hex)
@@ -518,7 +519,7 @@ fn verify(goldens: &Value) -> usize {
     for vector in goldens["batch"].as_array().unwrap() {
         let name = text(vector, "name");
         let body = unhex(text(vector, "body"));
-        match (decode_batch(&body), vector.get("error")) {
+        match (decode_batch(&body, usize::MAX), vector.get("error")) {
             (Ok(_), None) => check_messages(name, &body, &vector["messages"]),
             (Err(error), Some(kind)) => assert_eq!(Some(error.kind()), kind.as_str(), "{name}"),
             (result, _) => panic!("{name}: got {result:?}, expected {vector}"),

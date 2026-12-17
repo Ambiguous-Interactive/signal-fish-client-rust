@@ -51,30 +51,40 @@ where
     Ok(body)
 }
 
-/// The messages of a decoded batch body, in order, borrowed from `body`.
+/// The messages of a decoded batch body, in order, borrowed from `body`, at
+/// most `max_messages` of them.
 ///
 /// Every byte belongs to exactly one message: a body ends after its last
-/// message.
+/// message. A message may be empty, so a body of `n` bytes can hold `n`
+/// messages: `max_messages` bounds the work and the list before they grow
+/// with an untrusted body.
 ///
 /// # Errors
 ///
 /// - [`CodecError::EmptyBatch`] for an empty body;
+/// - [`CodecError::TooManyMessages`] for a body with more than
+///   `max_messages` messages, found without reading past the first
+///   `max_messages`;
 /// - [`CodecError::TruncatedVarint`], [`CodecError::NonMinimalVarint`] or
 ///   [`CodecError::LengthOverflow`] for a bad length varint;
 /// - [`CodecError::TruncatedMessage`] for a message that runs past the end
 ///   of the body;
 /// - [`CodecError::Allocation`] when the message list cannot grow.
 ///
-/// The function sets no limit of its own: bound the body, for example with
-/// the cap of the decoder that produced it. Each byte can be one empty
-/// message.
-pub fn decode_batch(body: &[u8]) -> Result<Vec<&[u8]>, CodecError> {
+/// Errors are reported in body order: a bad message within the first
+/// `max_messages` is reported as itself.
+pub fn decode_batch(body: &[u8], max_messages: usize) -> Result<Vec<&[u8]>, CodecError> {
     if body.is_empty() {
         return Err(CodecError::EmptyBatch);
     }
     let mut messages = Vec::new();
     let mut rest = body;
     while !rest.is_empty() {
+        if messages.len() >= max_messages {
+            return Err(CodecError::TooManyMessages {
+                limit: max_messages,
+            });
+        }
         let (length, after) = varint::read(rest)?;
         let length = usize::try_from(length).map_err(|_| CodecError::TruncatedMessage)?;
         let message = after.get(..length).ok_or(CodecError::TruncatedMessage)?;
@@ -105,10 +115,10 @@ mod tests {
         assert_eq!(&body[..4], b"\x03one");
         assert_eq!(body[4], 0x00);
         assert_eq!(&body[5..7], &[0xc8, 0x01]);
-        assert_eq!(decode_batch(&body).unwrap(), messages);
+        assert_eq!(decode_batch(&body, 8).unwrap(), messages);
         let single = encode_batch([b"solo"]).unwrap();
         assert_eq!(single, b"\x04solo");
-        assert_eq!(decode_batch(&single).unwrap(), [&b"solo"[..]]);
+        assert_eq!(decode_batch(&single, 1).unwrap(), [&b"solo"[..]]);
     }
 
     #[test]
@@ -125,25 +135,57 @@ mod tests {
             encode_batch(core::iter::empty::<&[u8]>()),
             Err(CodecError::EmptyBatch)
         );
-        assert_eq!(decode_batch(&[]), Err(CodecError::EmptyBatch));
+        assert_eq!(decode_batch(&[], 8), Err(CodecError::EmptyBatch));
         // A zero-length message is still a message.
-        assert_eq!(decode_batch(&[0x00]).unwrap(), [&b""[..]]);
+        assert_eq!(decode_batch(&[0x00], 1).unwrap(), [&b""[..]]);
+    }
+
+    #[test]
+    fn the_message_count_is_bounded_before_the_list_grows() {
+        let body = encode_batch([&b"a"[..], b"", b"c"]).unwrap();
+        assert_eq!(decode_batch(&body, 3).unwrap(), [&b"a"[..], b"", b"c"]);
+        assert_eq!(
+            decode_batch(&body, 2),
+            Err(CodecError::TooManyMessages { limit: 2 })
+        );
+        assert_eq!(
+            decode_batch(&body, 0),
+            Err(CodecError::TooManyMessages { limit: 0 })
+        );
+        // A megabyte of empty messages stops at the cap, whatever follows.
+        let mut empties = vec![0x00; 1 << 20];
+        empties.push(0x80);
+        assert_eq!(
+            decode_batch(&empties, 4096),
+            Err(CodecError::TooManyMessages { limit: 4096 })
+        );
+        // A bad message within the cap is reported as itself.
+        assert_eq!(
+            decode_batch(b"\x01a\x05b", 2),
+            Err(CodecError::TruncatedMessage)
+        );
     }
 
     #[test]
     fn malformed_batches_are_refused() {
-        assert_eq!(decode_batch(b"\x05abc"), Err(CodecError::TruncatedMessage));
         assert_eq!(
-            decode_batch(b"\x01a\x02b"),
+            decode_batch(b"\x05abc", 8),
             Err(CodecError::TruncatedMessage)
         );
-        assert_eq!(decode_batch(b"\x01a\x80"), Err(CodecError::TruncatedVarint));
         assert_eq!(
-            decode_batch(b"\x81\x00a"),
+            decode_batch(b"\x01a\x02b", 8),
+            Err(CodecError::TruncatedMessage)
+        );
+        assert_eq!(
+            decode_batch(b"\x01a\x80", 8),
+            Err(CodecError::TruncatedVarint)
+        );
+        assert_eq!(
+            decode_batch(b"\x81\x00a", 8),
             Err(CodecError::NonMinimalVarint)
         );
         assert_eq!(
-            decode_batch(&[0x80, 0x80, 0x80, 0x80, 0x10]),
+            decode_batch(&[0x80, 0x80, 0x80, 0x80, 0x10], 8),
             Err(CodecError::LengthOverflow)
         );
     }

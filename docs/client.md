@@ -48,6 +48,7 @@ let config = SignalFishConfig::new("mb_app_abc123");
 | `protocol_violation_policy` | `ProtocolViolationPolicy` | `Quarantine` | Response to invalid v3 delivery-accountability state: quarantine room data, disconnect, or observe. |
 | `reconnect_policy` | `Option<ReconnectPolicy>` | `None` | Opt the async client into automatic reconnection with backoff (`None` keeps recovery fully manual). See [Automatic reconnection](#automatic-reconnection-opt-in). |
 | `compact_game_data` | `bool` | `false` | Request compact game-data frames on a protocol-v3 configuration. Has no effect without v3 or when the server does not offer the capability. See [Compact game data](#compact-game-data). |
+| `game_data_codecs` | `bool` | `true` | Request automatic game-data codecs along with compact game data. Has no effect without `compact_game_data`, without the `game-data-codecs` cargo feature, or when the server does not offer the capability. See [Game-data codecs](#game-data-codecs). |
 
 ### Builder Methods
 
@@ -67,6 +68,7 @@ All builder methods are `#[must_use]` — you must chain or assign the return va
 | `.with_reconnect_policy(policy)` | `ReconnectPolicy` | Automate fresh transports, backoff, re-authentication, and player-room reconnects after retryable disconnects. Async client only. |
 | `.with_connect_token(token)` | `impl Into<String>` | Present a control-plane-minted tenant token on `Authenticate`. Secret: redacted from `Debug`/tracing; rotate by issuing a fresh token and starting a new client. |
 | `.enable_compact_game_data()` | — | Request compact game-data frames (with `enable_v3()`). See [Compact game data](#compact-game-data). |
+| `.disable_game_data_codecs()` | — | Keep compact frames uncompressed: do not request `game_data_codecs`. See [Game-data codecs](#game-data-codecs). |
 
 ### Full Example
 
@@ -527,6 +529,49 @@ Once negotiated:
   instead of the MessagePack proof map. A custom transport learns of the
   negotiation through `Transport::set_compact_game_data`.
 
+#### Game-data codecs
+
+With compact game data, the client also compresses binary game data
+automatically (server issues #2051 and #2057). The `game-data-codecs` cargo
+feature (on by default, and enabled by the Godot adapter) builds in
+`zstd` and `zstd_stream`; `Authenticate` then requests the `game_data_codecs`
+capability next to `compact_game_data`. Codecs take effect only when the
+server's `ProtocolInfo` echoes it, and only with the codec ids it accepts,
+which `ClientSnapshot::game_data_codecs` reports. Nothing changes in the
+application code:
+
+- Binary sends pick a codec on their own. A reliable broadcast uses the
+  `zstd_stream` codec, which compresses each payload against the previous
+  ones, when every other player and spectator can decode it in this
+  client's format. `latest` and `volatile` sends use stateless `zstd`. A
+  player or spectator without codecs (the server would withhold codec frames
+  from it), a room without other members, or a small payload (below 16 bytes
+  for the stream, 64 for `zstd`) sends the payload uncompressed; the stream
+  resumes with a reset once the last such member leaves. A payload above
+  the server's outbound frame cap (`server_max_outbound_message_size`) also
+  goes uncompressed. JSON sends stay text `GameData`.
+- Received codec frames arrive as the usual `GameData` and `GameDataBinary`
+  events. A batch frame delivers one event for each message.
+- A compressed body that does not decode surfaces as `DecodeFailed`. If it
+  broke a sender's compression stream, the client asks that sender for a reset
+  (`GameDataCodecResync`, repeated every second) and drops its stream frames
+  until the reset arrives. A peer's request arrives as the informational
+  `GameDataCodecResyncRequested` event; the client resets its stream itself.
+
+Turn codecs off for one configuration with `disable_game_data_codecs()`, or
+drop the bundled C zstd from the build with `default-features = false` (then
+list the features you need, such as `transport-websocket`):
+
+```rust,ignore
+let config = SignalFishConfig::new("mb_app_abc123")
+    .enable_v3()
+    .enable_compact_game_data()
+    .disable_game_data_codecs();
+```
+
+See [Protocol: Game-data codecs](protocol.md#game-data-codecs-negotiated-v3)
+for the selection, reset, and recovery rules.
+
 ---
 
 ### Send Queue and Traffic Stats
@@ -556,7 +601,10 @@ Physical binary frames rejected by lifecycle or negotiated-representation
 policy before logical decoding are outside the counter. Once decoded,
 `game_data_received` includes stale and quarantined messages;
 those explain differences between receipt and application events rather than a
-sent-versus-received deficit. Malformed frames are excluded from it. Cross-peer
+sent-versus-received deficit. Malformed frames are excluded from it. A
+[game-data codec](#game-data-codecs) batch counts each of its messages, and a
+stream frame dropped while the client waits for its sender's reset counts in
+neither counter. Cross-peer
 counter equality is not guaranteed: transport acceptance is not server receipt,
 broadcast fanout can increase aggregate receives, and server delivery classes,
 rejection, terminal unread work, or an accepted-then-failed send can reduce it.
@@ -787,9 +835,10 @@ reconnection token, requested and effective game-data formats, negotiated
 protocol version, current session generation, and whether delivery is
 quarantined. It also carries the latest selected `session_topology` and
 `session_transport`, plus the negotiated server outbound-message cap
-(`server_max_outbound_message_size`) and whether the connection negotiated
-[compact game data](#compact-game-data) (`compact_game_data`). Prefer it whenever multiple fields must
-describe the same instant.
+(`server_max_outbound_message_size`), whether the connection negotiated
+[compact game data](#compact-game-data) (`compact_game_data`), and the
+accepted [game-data codec](#game-data-codecs) ids (`game_data_codecs`). Prefer
+it whenever multiple fields must describe the same instant.
 
 Synchronous snapshot and negotiation accessors briefly lock the shared core;
 the async room-ID accessors acquire the same internal mutex.

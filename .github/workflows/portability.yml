@@ -14,9 +14,12 @@
 # The opt-in `tls` feature's `ring` needs the target C toolchain, so lanes
 # run the max NON-crypto feature set and leave `tls` to upstream ring
 # coverage (ring 0.17 officially supports all three targets). For the same
-# reason the lanes exclude `signal-fish-codec`: its `zstd-sys` build script
-# compiles the bundled C zstd for the target (an ubuntu host has no MSVC or
-# Apple C toolchain), so those targets rely on upstream zstd-rs coverage.
+# reason the lanes exclude `signal-fish-codec` and build without the
+# `game-data-codecs` feature (default on in the client and the Godot crate):
+# its `zstd-sys` build script compiles the bundled C zstd for the target (an
+# ubuntu host has no MSVC or Apple C toolchain), so those targets rely on
+# upstream zstd-rs coverage. The "workspace default" cell is therefore the
+# default feature set minus `game-data-codecs`.
 #
 # The concurrency group includes the event name so scheduled and manual runs
 # on the same ref do not cancel each other.
@@ -67,7 +70,7 @@ jobs:
           - aarch64-apple-darwin
         cell:
           - name: workspace default
-            flags: --workspace
+            flags: --workspace --no-default-features --features transport-websocket
           - name: max non-crypto
             flags: --workspace --no-default-features --features transport-websocket,polling-client,mesh,token-binding,tokio-runtime
     steps:

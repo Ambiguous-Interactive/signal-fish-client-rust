@@ -15,6 +15,14 @@ rust-version = "1.94.0"
 readme = "README.md"
 include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
 
+[features]
+# Game-data codecs are on by default, so codecs are automatic for Godot games,
+# the web build included (zstd builds for wasm32-unknown-emscripten with emcc).
+# The feature exists so that a build without a C toolchain for the target can
+# drop the bundled C zstd.
+default = ["game-data-codecs"]
+game-data-codecs = ["signal-fish-client/game-data-codecs"]
+
 [dependencies]
 godot = { version = ">=0.4.5, <0.6", features = ["experimental-wasm", "experimental-wasm-nothreads", "lazy-function-tables"] }
 signal-fish-client = { workspace = true, default-features = false, features = ["polling-client"] }

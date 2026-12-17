@@ -248,6 +248,8 @@ pub fn room_joined_json_with(room_code: &str, game_name: &str, player_id: uuid::
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }],
         is_authority: false,
         lobby_state: LobbyState::Waiting,
@@ -286,6 +288,8 @@ pub fn reconnected_json() -> String {
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }],
         is_authority: true,
         lobby_state: LobbyState::Waiting,
@@ -353,6 +357,8 @@ pub fn player_joined_json(name: &str, player_id: uuid::Uuid) -> String {
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         },
     })
     .expect("player_joined_json serialization")
@@ -424,6 +430,7 @@ pub fn protocol_info_payload(protocol_version: Option<u16>) -> ProtocolInfoPaylo
         transports: v3_fields
             .map(|_| vec![signal_fish_client::protocol::MessageTransport::Websocket]),
         max_outbound_message_size: v3_fields.map(|_| 8 * 1024 * 1024),
+        game_data_codecs: None,
     }
 }
 
@@ -461,6 +468,8 @@ pub fn finalized_reconnected_json() -> String {
                 epoch: Some(1),
                 seq: Some(0),
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
             PlayerInfo {
                 id: peer_id,
@@ -472,6 +481,8 @@ pub fn finalized_reconnected_json() -> String {
                 epoch: Some(1),
                 seq: Some(0),
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
         ],
         is_authority: true,

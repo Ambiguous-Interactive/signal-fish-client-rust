@@ -143,6 +143,8 @@ fn v3_room_baseline_json(peer: uuid::Uuid) -> String {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
                 signal_fish_client::protocol::PlayerInfo {
                     id: peer,
@@ -154,6 +156,8 @@ fn v3_room_baseline_json(peer: uuid::Uuid) -> String {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             ],
             is_authority: true,
@@ -179,6 +183,8 @@ fn v2_room_baseline_json(peer: uuid::Uuid) -> String {
         epoch: None,
         seq: None,
         sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     };
     let message =
         ServerMessage::RoomJoined(Box::new(signal_fish_client::protocol::RoomJoinedPayload {
@@ -462,6 +468,8 @@ fn room_joined_json_for(room_id: uuid::Uuid, room_code: &str, player_id: uuid::U
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }],
         is_authority: false,
         lobby_state: LobbyState::Waiting,
@@ -1865,6 +1873,9 @@ async fn new_spectator_joined_event() {
             id: uuid::Uuid::from_u128(500),
             name: "NewViewer".into(),
             connected_at: "2026-01-01T00:00:00Z".into(),
+            game_data_codecs: None,
+            game_data_format: None,
+            sender_index: None,
         },
         current_spectators: vec![],
         reason: Some(signal_fish_client::protocol::SpectatorStateChangeReason::Joined),
@@ -2052,6 +2063,8 @@ async fn player_reconnected_event_carries_current_metadata() {
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         })),
         sender_index: None,
     })
@@ -2204,6 +2217,7 @@ async fn protocol_info_event() {
             max_protocol_version: None,
             transports: None,
             max_outbound_message_size: None,
+            game_data_codecs: None,
         },
     ))
     .expect("serialize");
@@ -2643,6 +2657,8 @@ async fn player_joined_with_connection_info_direct() {
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         },
     })
     .expect("serialize");

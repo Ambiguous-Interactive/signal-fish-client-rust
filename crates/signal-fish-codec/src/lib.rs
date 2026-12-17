@@ -31,6 +31,8 @@
 //!
 //! Decoders take a `max_len` cap (for example the room's largest game-data
 //! size) and never allocate much past it, whatever length a body claims.
+//! [`decode_batch`] takes a `max_messages` cap the same way: a body of empty
+//! messages holds one message per byte.
 //!
 //! ```
 //! use signal_fish_codec::{decode_batch, encode_batch, StreamDecoder, StreamEncoder};
@@ -46,7 +48,7 @@
 //! let batch = encode_batch([&b"first"[..], &b"second"[..]])?;
 //! let body = encoder.encode(&batch, false)?;
 //! let decoded = decoder.decode(&body, false, 4096)?;
-//! assert_eq!(decode_batch(&decoded)?, [&b"first"[..], &b"second"[..]]);
+//! assert_eq!(decode_batch(&decoded, 4096)?, [&b"first"[..], &b"second"[..]]);
 //! # Ok(())
 //! # }
 //! ```

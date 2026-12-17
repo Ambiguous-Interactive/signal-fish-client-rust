@@ -21,7 +21,7 @@ include = [
 ]
 
 [features]
-default = ["transport-websocket"]
+default = ["transport-websocket", "game-data-codecs"]
 transport-websocket = [
     "dep:tokio-tungstenite",
     "dep:futures-util",
@@ -52,6 +52,11 @@ tokio-runtime = ["tokio/rt", "tokio/time", "tokio/sync", "tokio/macros"]
 # Protocol v3 mesh orchestration helpers (MeshSession tracker + WebRtcDriver seam).
 # Pure-std, zero extra dependencies.
 mesh = []
+# Automatic game-data codecs (zstd and zstd_stream, issue #319) on compact
+# connections. On by default; it builds the bundled C zstd library, so it
+# needs a C compiler for the target. Without it the client never requests
+# the `game_data_codecs` capability.
+game-data-codecs = ["dep:signal-fish-codec"]
 # Internal-only: exposes the doc(hidden) `token_binding::__internal_fuzz_facade`
 # and `protocol::__internal_compact_fuzz_facade` modules consumed by the
 # repository's cargo-fuzz targets. Not covered by semver; production code must
@@ -89,6 +94,9 @@ thiserror = "2.0"
 # modern toolchains through their own dependency graph (tracing-core or
 # tracing-attributes/syn, depending on the release).
 tracing = "0.1.35"
+
+# Optional: the game-data codecs (`game-data-codecs` feature).
+signal-fish-codec = { workspace = true, optional = true }
 
 # Optional Signal Fish token-binding-v2 primitives.
 base64 = { version = "0.23", optional = true }
@@ -193,6 +201,7 @@ version = "0.14.0"
 
 [workspace.dependencies]
 signal-fish-client = { version = "=0.14.0", path = ".", default-features = false }
+signal-fish-codec = { version = "=0.14.0", path = "crates/signal-fish-codec" }
 
 # Release builds validate under the same arithmetic semantics as every debug
 # test, fuzz, and Miri run: integer overflow aborts loudly instead of wrapping

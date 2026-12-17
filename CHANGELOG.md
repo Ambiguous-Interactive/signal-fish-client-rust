@@ -39,8 +39,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token-bound connections. (#318)
 - The new `signal-fish-codec` crate implements the game-data codecs of
   server #2051 (`zstd`, `zstd_stream`, and batch framing) with bounded
-  decoders and language-neutral decode goldens for the other SDKs; the
-  client does not use it yet. (#319)
+  decoders and language-neutral decode goldens for the other SDKs.
+  `decode_batch(body, max_messages)` also bounds the message count and
+  refuses a larger batch with `CodecError::TooManyMessages` before the list
+  grows. (#319)
+- Automatic game-data codecs (server #2051 and #2057). With compact game
+  data negotiated, the client also requests the `game_data_codecs`
+  capability (exported as `GAME_DATA_CODECS_CAPABILITY`) with
+  `Authenticate.game_data_codecs = [0, 1]`, and after the echo compresses
+  binary sends on its own: `zstd_stream` for reliable broadcasts that every
+  other player and spectator can decode, `zstd` for the rest, and no codec
+  when a player or spectator lacks codecs or the payload is small. Received
+  codec frames, batches included, surface as the usual `GameData` and
+  `GameDataBinary` events. A body that does not decode surfaces as
+  `DecodeFailed`; a broken compression stream recovers through
+  `GameDataCodecResync` requests, repeated every second until the sender
+  resets. Of the `DeliveryReport` gaps, only a withheld frame
+  (`unsupported_format`) starts a recovery: `latest` and `volatile` gaps
+  never hide a stream frame. `SignalFishConfig::disable_game_data_codecs()` keeps compact
+  frames uncompressed, and `ClientSnapshot::game_data_codecs` reports the
+  accepted codec ids. A payload above the recipients' decoded-size cap (the
+  server's `max_outbound_message_size`) is sent uncompressed, an inbound
+  batch holds at most 4096 messages, and a codec frame that the transport
+  has not taken yet is re-framed when the room changes. A codec send that
+  cannot be framed ends the connection like a transport send failure. (#319)
+- The `game-data-codecs` cargo feature (default) builds the codecs in through
+  `signal-fish-codec`, which compiles the bundled C zstd. The Godot adapter
+  gains a `game-data-codecs` feature (default) that enables it, so Godot
+  games, web exports included, compress automatically. (#319)
+- `SignalFishEvent::GameDataCodecResyncRequested { by }` reports that the
+  member with room index `by` asked this client to reset its compression
+  stream; the client resets on its own. (#319)
 
 ### Changed
 
@@ -68,6 +97,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** the `SignalFishClientApi` trait adds the required
   `send_binary_game_data_with_delivery` method. Implementations outside the
   SDK must add it. (#318)
+- **Breaking:** a default build now includes the game-data codecs feature,
+  so it compiles the bundled C zstd and needs a C compiler for the target,
+  and a configuration that calls `enable_compact_game_data()` now also
+  requests codecs. A `wasm32-unknown-emscripten` side module (the Godot web
+  GDExtension) must compile that C code position-independent: set
+  `CFLAGS_wasm32_unknown_emscripten=-fPIC` (see `docs/wasm.md`). To keep the
+  previous build, depend with
+  `default-features = false, features = ["transport-websocket"]`; to keep the
+  previous wire, call `disable_game_data_codecs()`. (#319)
+- **Breaking:** `SignalFishConfig` adds the public `game_data_codecs: bool`
+  field (default `true`). Struct literals must add it, or build the config
+  with `SignalFishConfig::new`. (#319)
+- **Breaking:** `ClientSnapshot` adds the public
+  `game_data_codecs: GameDataCodecSet` field, a copyable bit set of codec
+  ids. Exhaustive struct literals must add it, or use
+  `..Default::default()`. (#319)
+- **Breaking:** `PlayerInfo` adds `game_data_codecs: Option<GameDataCodecSet>`
+  and `game_data_format: Option<GameDataEncoding>`; `SpectatorInfo` adds
+  `sender_index: Option<u32>`, `game_data_codecs` and `game_data_format`;
+  `ProtocolInfoPayload` and `ClientMessage::Authenticate` add
+  `game_data_codecs: Option<GameDataCodecSet>`. The set serializes as the
+  wire's JSON array of ids and skips unknown ids when it deserializes. Struct
+  literals must add the fields as `None`, and exhaustive patterns must add
+  them or `..`. (#319)
+- **Breaking:** `ClientMessage` adds `GameDataCodecResync { sender_index }`,
+  and `ServerMessage` and `SignalFishEvent` add
+  `GameDataCodecResyncRequested { by }`. Exhaustive matches must add arms.
+  (#319)
 
 ### Fixed
 

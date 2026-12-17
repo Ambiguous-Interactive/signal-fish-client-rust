@@ -272,6 +272,23 @@ impl DeliveryAccountability {
         self.note_epoch(player_id, epoch, epoch.map(|_| 0), "PlayerReconnected")
     }
 
+    /// Whether a stamped game-data frame from `from_player` repeats or
+    /// precedes one this connection already accepted: an earlier epoch, or a
+    /// `seq` at or below the last one of the current epoch. A pure read:
+    /// [`record_game_data`](Self::record_game_data) then refuses the stamp,
+    /// so a stateful decoder can skip such a frame before validation.
+    pub(crate) fn is_replayed_game_data(
+        &self,
+        from_player: PlayerId,
+        epoch: u32,
+        seq: u64,
+    ) -> bool {
+        self.protocol_v3
+            && self.senders.get(&from_player).is_some_and(|progress| {
+                epoch < progress.epoch || (epoch == progress.epoch && seq <= progress.last_seq)
+            })
+    }
+
     /// Whether a reconnect repeats the current protocol-v3 incarnation.
     ///
     /// The caller still validates the frame; a duplicate only suppresses the
@@ -1285,6 +1302,8 @@ mod tests {
             epoch: Some(epoch),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 

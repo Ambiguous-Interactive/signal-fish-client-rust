@@ -284,6 +284,8 @@ pub struct PlayerInfo {
     pub epoch: Option<u32>,
     pub seq: Option<u64>,
     pub sender_index: Option<u32>,
+    pub game_data_codecs: Option<GameDataCodecSet>,
+    pub game_data_format: Option<GameDataEncoding>,
 }
 ```
 
@@ -298,6 +300,8 @@ pub struct PlayerInfo {
 | `epoch` | `Option<u32>` | Protocol v3 only: the player's current incarnation epoch. |
 | `seq` | `Option<u64>` | Protocol v3 only: the player's exact relay baseline; delivery obligations start at `seq + 1`. |
 | `sender_index` | `Option<u32>` | Compact game data only: the room index that [compact frames](#compact-game-data-negotiated-v3) use to name this incarnation. Absent on every connection that did not negotiate `compact_game_data`. |
+| `game_data_codecs` | `Option<GameDataCodecSet>` | Game-data codecs only: the [codec](#game-data-codecs-negotiated-v3) ids this member negotiated, a JSON array of ids on the wire. An empty set means that the member has no codec; ids this client does not know are skipped. Absent on every connection that did not negotiate `game_data_codecs`. |
+| `game_data_format` | `Option<GameDataEncoding>` | Game-data codecs only: the member's negotiated game-data format. A member decodes a codec frame only in its own format. |
 
 ---
 
@@ -310,6 +314,9 @@ pub struct SpectatorInfo {
     pub id: PlayerId,
     pub name: String,
     pub connected_at: String,
+    pub sender_index: Option<u32>,
+    pub game_data_codecs: Option<GameDataCodecSet>,
+    pub game_data_format: Option<GameDataEncoding>,
 }
 ```
 
@@ -318,6 +325,9 @@ pub struct SpectatorInfo {
 | `id` | `PlayerId` | The spectator's unique identifier. |
 | `name` | `String` | Display name. |
 | `connected_at` | `String` | ISO 8601 timestamp of when the spectator joined. Empty when the server omits the field: protocol-v3 spectator snapshots trim it for privacy (see `PlayerInfo`; signal-fish-server #539). |
+| `sender_index` | `Option<u32>` | Game-data codecs only: a spectator that negotiated codecs takes a room index when it joins. It never sends, but its index orders its join against each sender's codec stream resets. |
+| `game_data_codecs` | `Option<GameDataCodecSet>` | Game-data codecs only: the codec ids this spectator negotiated, as on `PlayerInfo`. |
+| `game_data_format` | `Option<GameDataEncoding>` | Game-data codecs only: the spectator's negotiated game-data format. |
 
 ---
 
@@ -386,6 +396,7 @@ pub struct ProtocolInfoPayload {
     pub max_protocol_version: Option<u16>,
     pub transports: Option<Vec<MessageTransport>>,
     pub max_outbound_message_size: Option<usize>,
+    pub game_data_codecs: Option<GameDataCodecSet>,
 }
 ```
 
@@ -403,7 +414,8 @@ pub struct ProtocolInfoPayload {
 | `min_protocol_version` | `Option<u16>` | **Protocol v3+.** Lowest version this deployment accepts. |
 | `max_protocol_version` | `Option<u16>` | **Protocol v3+.** Highest version this deployment speaks. |
 | `transports` | `Option<Vec<MessageTransport>>` | **Protocol v3+.** Server message transports available to this connection. The only defined value is `websocket` (RFC 6455 text/binary frames). The field must be present on every v3 `ProtocolInfo` (the client rejects a v3 negotiation without it) and every entry must be the `websocket` variant; the client advertises `["relay"]` support for signaling metadata but does not accept a server-side `relay` entry. |
-| `max_outbound_message_size` | `Option<usize>` | **Protocol v3+.** Maximum complete encoded application payload, in bytes, this deployment sends in one WebSocket message. A delivery over this limit is rejected whole and closes that connection with WebSocket close code 1009. Also mirrored into `ClientSnapshot::server_max_outbound_message_size`. |
+| `max_outbound_message_size` | `Option<usize>` | **Protocol v3+.** Maximum complete encoded application payload, in bytes, this deployment sends in one WebSocket message. A delivery over this limit is rejected whole and closes that connection with WebSocket close code 1009. Also mirrored into `ClientSnapshot::server_max_outbound_message_size`, and the decoded-size cap of each [codec body](#game-data-codecs-negotiated-v3). |
+| `game_data_codecs` | `Option<GameDataCodecSet>` | **Game-data codecs.** The accepted codec ids, present exactly when `capabilities` echoes `game_data_codecs`. Ids this client does not know are skipped; the rest must be a nonempty subset of the ids that `Authenticate.game_data_codecs` requested, or it is a protocol violation. Mirrored into `ClientSnapshot::game_data_codecs`. |
 
 !!! warning "Optional means omitted, not `null`"
     Every `Option<...>` field of `ProtocolInfo` uses
@@ -579,10 +591,10 @@ let signal = PeerSignal::try_from(&value)?;                     // fallible
 
 ## `ClientMessage`
 
-Messages sent from the client to the server. There are **15 variants**, all
+Messages sent from the client to the server. There are **16 variants**, all
 constructed internally by `SignalFishClient` methods — you never need to build
-these by hand. `StartGame` is the protocol-v2 explicit-start message; `Signal`
-and `TransportStatus` are protocol-v3 additions.
+these by hand. `StartGame` is the protocol-v2 explicit-start message; `Signal`,
+`TransportStatus`, and `GameDataCodecResync` are protocol-v3 additions.
 
 ```rust,ignore
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -607,6 +619,7 @@ pub enum ClientMessage { /* ... */ }
 | `StartGame` | **(v2)** Explicitly start the game, finalizing the lobby (via `client.start_game()`). |
 | `Signal` | **(v3)** Relay an opaque WebRTC signal to a single peer (via `client.send_signal(...)`). |
 | `TransportStatus` | **(v3)** Report whether a data-path transport is established (via `client.report_transport_status(...)`). |
+| `GameDataCodecResync` | **(game-data codecs)** Ask one sender for a new codec stream reset. The client sends it on its own during a [stream recovery](#game-data-codecs-negotiated-v3). |
 
 !!! note
     You don't construct `ClientMessage` values directly. Call the corresponding
@@ -617,7 +630,7 @@ pub enum ClientMessage { /* ... */ }
 
 ## `ServerMessage`
 
-Messages received from the server. There are **32 variants**. You don't parse
+Messages received from the server. There are **33 variants**. You don't parse
 these manually — they arrive as `SignalFishEvent` variants through the event
 channel. The mesh, delivery, and drain additions are sent only on a v3-negotiated
 connection.
@@ -662,6 +675,7 @@ pub enum ServerMessage { /* ... */ }
 | `DeliveryReport` | **(v3)** Cumulative per-class outcomes plus exact omitted sequence ranges. |
 | `RelayStats` | **(v3)** Optional cumulative connection-level relay diagnostics. |
 | `GoingAway` | **(v3)** Best-effort server drain advisory (absolute Unix-epoch-ms deadline, optional seconds retry hint) preceding a structured close. |
+| `GameDataCodecResyncRequested` | **(game-data codecs)** A member with room index `by` asks this sender for a new codec stream reset. The client resets on its own; the event is informational. |
 
 !!! note
     You don't parse `ServerMessage` directly. The `SignalFishClient` run loop
@@ -679,7 +693,8 @@ safely ignores any of these it doesn't recognize.
 
 | Message | New field(s) | Purpose |
 |---------|--------------|---------|
-| `ClientMessage::Authenticate` | `protocol_version`, `supported_transports`, `supported_topologies`, `requested_capabilities` | Advertise the highest version, data-path transports, topologies, and additive tokens the client can fulfill. V3-capable configurations request `room_operation_ids`, then `compact_game_data` when `SignalFishConfig::enable_compact_game_data()` opted in; default and explicit-v2 configurations omit the field. |
+| `ClientMessage::Authenticate` | `protocol_version`, `supported_transports`, `supported_topologies`, `requested_capabilities` | Advertise the highest version, data-path transports, topologies, and additive tokens the client can fulfill. V3-capable configurations request `room_operation_ids`, then `compact_game_data` when `SignalFishConfig::enable_compact_game_data()` opted in, then `game_data_codecs` unless codecs are off; default and explicit-v2 configurations omit the field. |
+| `ClientMessage::Authenticate` | `game_data_codecs` | **(game-data codecs)** The codec ids the client decodes, `[0, 1]`, sent exactly when it requests `game_data_codecs`. |
 | `ClientMessage::JoinRoom` / `JoinAsSpectator` (and their negotiated forms) | `password` | Join password for password-protected rooms (upstream access-control tier). Required for a sealed room; a password presented to an open room is refused (`PASSWORD_REQUIRED`). Omitted when unset, so existing joins keep byte-identical wire behavior; set it with `JoinRoomParams::with_password` for players and `join_as_spectator_with_password` for spectators. |
 | `ServerMessage::NewSpectatorJoined` / `SpectatorDisconnected` | `spectator_count` | Total spectators after the change on servers with the v3 spectator fan-out slimming tier (where `current_spectators` is an empty delta); absent on the full-roster face. |
 | `ServerMessage::ProtocolInfo` | `protocol_version`, `min_protocol_version`, `max_protocol_version`, `capabilities` | The negotiated version and exact enabled capability tokens. A requested capability is inactive until echoed. |
@@ -687,6 +702,8 @@ safely ignores any of these it doesn't recognize.
 | `ReconnectedPayload` | `replay`, `sender_watermarks`, `reconnection_token` | Required v3 authoritative replay/accountability baseline and rotated reconnect credential. All are absent/empty under v2. |
 | `PlayerInfo` / `ServerMessage::PlayerReconnected` | `sender_index` | **(compact game data)** The incarnation's compact sender index, on every snapshot player, `PlayerJoined.player`, and `PlayerReconnected` beside `epoch`. Absent unless `compact_game_data` was negotiated. |
 | `ServerMessage::GameDataBinary` | `class`, `key` | **(compact game data)** The delivery class and `latest` key of a compact binary frame, as on text `GameData`. A legacy binary frame has neither and is reliable. |
+| `ServerMessage::ProtocolInfo` | `game_data_codecs` | **(game-data codecs)** The accepted codec ids, beside the `game_data_codecs` echo. |
+| `PlayerInfo` / `SpectatorInfo` | `game_data_codecs`, `game_data_format` (and `SpectatorInfo.sender_index`) | **(game-data codecs)** Each member's codec ids, format, and room index, which the client's codec selection and stream barrier read. Absent unless `game_data_codecs` was negotiated. |
 
 ### Correlated room operations (negotiated v3)
 
@@ -727,7 +744,7 @@ frame. Control messages stay JSON text, and JSON game-data sends stay text
 +---+-----------+-------+-------+
 | X |   kind    |  enc  | class |
 +---+-----------+-------+-------+
-X     = 1: a codec section follows (needs game_data_codecs; refused)
+X     = 1: a codec section follows (needs game_data_codecs)
 kind  = 000 room broadcast | 001 addressed (refused) | 010-111 reserved
 enc   = 00 json | 01 message_pack | 10 rkyv | 11 protobuf
 class = 00 reliable | 01 latest (a key follows) | 10 volatile | 11 refused
@@ -749,7 +766,8 @@ index is a lifecycle violation. An `enc=json` broadcast surfaces as
 `SignalFishEvent::GameData`, and one in the negotiated binary format as
 `SignalFishEvent::GameDataBinary`; both carry `seq`, the sender's epoch, and
 the frame's class (`None` for reliable) and `latest` key. They pass the same
-delivery accountability as legacy game data. A codec section, an addressed
+delivery accountability as legacy game data. A codec section without
+negotiated [game-data codecs](#game-data-codecs-negotiated-v3), an addressed
 frame, or any other `enc` is a representation violation, and the payload is
 never surfaced.
 
@@ -767,6 +785,133 @@ shared token-binding sequence. Text frames keep their JSON proof.
 
 The server documents the wire contract and its goldens in its own
 `docs/protocol.md` ("Compact game data").
+
+### Game-data codecs (negotiated v3)
+
+Codec frames (server issues #2051 and #2057) are compact frames whose payload
+is compressed. The client builds them in by default through the
+`game-data-codecs` cargo feature, which links the `signal-fish-codec` crate
+(bundled C zstd). A configuration that negotiates compact game data also
+requests the `game_data_codecs` token, with `Authenticate.game_data_codecs =
+[0, 1]` (`zstd` and `zstd_stream`). `disable_game_data_codecs()`, or a build
+without the feature, keeps the plain compact wire. The client uses codecs
+only after `ProtocolInfo.capabilities` echoes the token, and only the ids
+that `ProtocolInfo.game_data_codecs` lists; `ClientSnapshot::game_data_codecs`
+reports them. The id lists deserialize into `GameDataCodecSet`, a bit set
+that skips ids the client does not know. An echo that the client did not
+request, an echo without `compact_game_data` or without the id list, or an
+id list with no id of `[0, 1]`, is a protocol violation.
+
+| Id | Name | Body |
+|----|------|------|
+| 0 | `zstd` | A varint decoded length and one complete zstd frame. Stateless. |
+| 1 | `zstd_stream` | The sender's flushed zstd stream since its last reset. Reliable broadcasts only. |
+
+A codec frame sets X = 1 and adds a codec byte, `codec(3) reset(1)
+batch(1) reserved(3)`, followed by a varint `basis` on a reset frame, after
+the compact envelope fields. JSON sends stay text `GameData`; only binary
+sends use codecs.
+
+**Outbound.** The client chooses a codec for each binary send when the
+send takes the driver's pending slot, from its view of the room: every
+other player and every spectator, with their codec ids and formats from
+`PlayerInfo` and `SpectatorInfo`. Spectators count like players, because the
+server relays game data to them and withholds a codec frame from a recipient
+without that codec (a `DeliveryReport` gap). The client keeps the view
+current from the room snapshot (`current_players` and `current_spectators`)
+and the deltas: `PlayerJoined`, `PlayerReconnected`, `PlayerLeft`,
+`NewSpectatorJoined`, and `SpectatorDisconnected`.
+
+- A reliable broadcast uses `zstd_stream` when every one of them lists it and
+  negotiated this client's format.
+- Otherwise a send uses `zstd` when every one of them lists `zstd` in this
+  client's format. A player or spectator without codecs (an absent or empty
+  `game_data_codecs`), or a room with no other member, means no codec.
+- A payload below 16 bytes (stream) or 64 bytes (`zstd`) goes without a
+  codec. The client decides this before encoding, because a body that passed
+  through the stream encoder must reach the wire. A `zstd` body that saves
+  nothing is sent uncompressed instead.
+- A payload above the decoded-size cap of the recipients
+  (`ProtocolInfo.max_outbound_message_size`, 8 MiB when absent; see
+  **Inbound**) goes without a codec. Compressed, it could fit the server's
+  inbound limit and still decode past every recipient's cap; plain, the
+  server applies its own size limit as it does without codecs.
+
+While the transport has not taken a framed codec send (it keeps refusing it
+under backpressure), a change of the codec choice re-frames it: a member
+joins or leaves, the room or connection changes, or the stream must reset
+(see below). The frame that the transport takes then matches the room of
+that moment. A discarded `zstd_stream` body never reached the wire, so the
+new frame is a reset; no body is encoded twice into one stream. A codec send
+that cannot be framed at all (an allocation failure) was already admitted,
+so the driver ends the connection as on a transport send failure
+(`Disconnected`, reason `failed to frame binary game data: ...`).
+
+The next stream frame is a reset after this client's own join, reconnect,
+or room change; after `PlayerJoined`, `PlayerReconnected`, or
+`NewSpectatorJoined` of a member with codecs (decided before the
+application sees the event); after `GameDataCodecResyncRequested`; after any
+server `Error` (the server ends the sender's stream at each refused codec
+frame); and when the selection returns to `zstd_stream`, for example after
+the last player or spectator without the stream leaves. Its basis is the
+highest room index the client knows, its own included, and at least the
+`by` of each pending resync request. A request stays pending until the
+transport takes a reset that serves it: a re-framed reset keeps its basis.
+The client never sends an empty frame to reset.
+
+**Inbound.** The client keeps one `zstd_stream` decoder for each sender
+incarnation (room index): a reset frame resets it, a new incarnation starts
+a new one, and a room change or a new connection clears them all. The
+decoded size of each body is capped at `ProtocolInfo.max_outbound_message_size`
+(8 MiB when absent), the largest payload the server relays. A batch frame
+(B = 1) delivers each message in order as its own `GameData` or
+`GameDataBinary` event, with the frame's sender, `seq`, class, and key;
+accountability counts the frame once, and `ClientStats` counts each message.
+A batch holds at most 4096 messages: a larger one is an undecodable frame,
+refused before its messages are split out (a body of empty messages holds
+one message per byte). Senders keep their batches at or below that bound.
+A `zstd_stream` frame whose `seq` repeats or precedes one already accepted
+from its sender incarnation never reaches the decoder, so a replay cannot
+corrupt the stream or start a recovery; the stamp check reports it as a
+delivery violation. These are
+representation violations: X = 1 without negotiated codecs, a codec id that
+`ProtocolInfo` did not accept, a reserved bit or codec id, a reset of
+`zstd`, and `zstd_stream` on a `latest`, `volatile`, or addressed frame.
+
+A body that does not decode, or that decodes above the cap, is the sender's
+fault. The client drops the frame with `SignalFishEvent::DecodeFailed`
+(`message_type` `"CompactGameData"`) and still counts its `seq`, so no false
+accountability gap opens. A failed `zstd` body affects only its frame.
+
+**Stream recovery.** A failed `zstd_stream` body, or a `DeliveryReport` gap
+with reason `unsupported_format` from a sender whose stream the client holds,
+starts a recovery: the client drops that sender's decoder, ignores its stream
+frames until its next reset frame, and sends
+`GameDataCodecResync { sender_index }`. The request repeats
+every second until a reset frame arrives (the server relays at most one per
+second). A sender incarnation has at most one recovery, and the recovery ends
+at the sender's next reset frame or with its incarnation. The trailing
+frames of an ended incarnation (after its `PlayerLeft` or a superseding
+`PlayerReconnected`) still decode with a healthy decoder, and are then
+dropped as stale like plain trailing frames; a failure among them starts no
+recovery. Both drivers use the same timer: the async driver sleeps on the
+tokio clock until the next retry, and the polling driver checks it on each
+`poll()`.
+
+Only a withheld frame can be a stream frame: `zstd_stream` goes only on
+reliable broadcasts, while `latest_superseded`, `latest_dropped_full` and
+`volatile_dropped` gaps omit `latest` and `volatile` values. The client
+therefore ignores those gaps for recovery; a `latest` key that the sender
+updates faster than the server delivers it opens such a gap on every tick,
+and a recovery for each would drop the reliable stream frames that follow
+until the next reset. (The server's SDK rule names every gap; its reasons
+narrow it.)
+
+**Token binding.** A codec frame is still a compact frame: on a token-bound
+connection its 16-byte compact tag covers the codec section and the body.
+
+The server documents the wire contract and its goldens in its own
+`docs/protocol.md` ("Game-data codecs").
 
 ---
 

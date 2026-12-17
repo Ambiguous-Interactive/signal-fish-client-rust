@@ -73,6 +73,7 @@ fn ev_protocol_info_v3() -> SignalFishEvent {
         max_protocol_version: Some(3),
         transports: None,
         max_outbound_message_size: None,
+        game_data_codecs: None,
     })
 }
 
@@ -118,6 +119,8 @@ fn ev_player_joined() -> SignalFishEvent {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         },
     }
 }
