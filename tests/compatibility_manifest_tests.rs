@@ -77,6 +77,15 @@ fn compatibility_manifest_binds_exact_server_artifacts() {
             .as_str(),
         Some("971410b9503dd2f0c9f69c8a0a97e043e3979c79bf3d305e2ad03e21da8584e9")
     );
+    // The first release with compact game-data frames and codecs, for the
+    // E2E rows of client issues #318 and #319. It is not the runtime
+    // compatibility binding above.
+    assert_eq!(
+        manifest["server_release_artifacts"]
+            ["signal-fish-server-v0.16.3-x86_64-unknown-linux-gnu.tar.gz"]
+            .as_str(),
+        Some("4c1b3c530188a75618e9f98ebbaa7a328fb4a7fc835e014c57e72ebb9fec088f")
+    );
 
     let wire_provenance: toml::Value = toml::from_str(
         &fs::read_to_string(root.join("tests/wire-samples/PROVENANCE.toml"))

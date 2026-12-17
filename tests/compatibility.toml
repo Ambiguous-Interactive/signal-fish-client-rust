@@ -22,6 +22,7 @@ generation = "omitted"
 [server_release_artifacts]
 "signal-fish-server-v0.9.1-x86_64-unknown-linux-gnu.tar.gz" = "348a200b6ccc6af20e61e0fbdd9820b98035add64beb86a93c4d49204d55e2ac"
 "signal-fish-server-v0.4.0-x86_64-unknown-linux-gnu.tar.gz" = "971410b9503dd2f0c9f69c8a0a97e043e3979c79bf3d305e2ad03e21da8584e9"
+"signal-fish-server-v0.16.3-x86_64-unknown-linux-gnu.tar.gz" = "4c1b3c530188a75618e9f98ebbaa7a328fb4a7fc835e014c57e72ebb9fec088f"
 
 [wire_samples]
 "v2-client-messages.jsonl" = "929f25d702d3e21f2cca640cd14f9ce044945a6ef9c2c258de56f3f112164227"
