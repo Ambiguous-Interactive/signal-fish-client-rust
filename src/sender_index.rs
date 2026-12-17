@@ -13,6 +13,9 @@
 //!
 //! - A snapshot (`RoomJoined`, `Reconnected`, `SpectatorJoined`) replaces
 //!   the whole table. `PlayerJoined` and `PlayerReconnected` add to it.
+//! - Only a roster message that delivery accountability accepts changes the
+//!   table. Under `ProtocolViolationPolicy::Observe`, a refused message
+//!   still surfaces, but the owner does not apply it here (#325).
 //! - `PlayerLeft` marks the incarnation departed. Its index stays valid while
 //!   delivery accountability still holds that incarnation's terminal
 //!   watermark, that is until frames and gap reports cover `final_seq`.

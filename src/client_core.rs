@@ -2349,7 +2349,7 @@ impl ClientCore {
 
         if !duplicate_reconnect {
             let compact_before = self.compact_game_data();
-            self.update_state(&server_msg);
+            self.update_state(&server_msg, !validation_failed);
             outcome.compact_game_data_negotiated = !compact_before && self.compact_game_data();
             outcome.events.push(SignalFishEvent::from(server_msg));
         }
@@ -2698,6 +2698,7 @@ impl ClientCore {
                 true,
             )
         };
+        let accepted = validation.is_ok();
         let disposition = match validation {
             Ok(disposition) => disposition,
             Err(diagnostic) => {
@@ -2721,7 +2722,7 @@ impl ClientCore {
             return outcome;
         }
 
-        self.update_state(&server_msg);
+        self.update_state(&server_msg, accepted);
         outcome.events.push(SignalFishEvent::from(server_msg));
         outcome
     }
@@ -2933,6 +2934,7 @@ impl ClientCore {
         // The compact header already proved the representation (`enc`
         // matches the payload's lane), so only the delivery rules remain.
         let validation = accountability::validate_server_message(&mut self.accountability, record);
+        let accepted = validation.is_ok();
         // A frame that covered a departed incarnation's `final_seq` retires
         // that index, whether or not the frame itself passed.
         self.sender_indexes
@@ -2975,7 +2977,7 @@ impl ClientCore {
         }
 
         for server_msg in messages {
-            self.update_state(&server_msg);
+            self.update_state(&server_msg, accepted);
             outcome.events.push(SignalFishEvent::from(server_msg));
         }
         outcome
@@ -3759,7 +3761,15 @@ impl ClientCore {
         self.validate_reconnect_replay(payload)
     }
 
-    fn update_state(&mut self, message: &ServerMessage) {
+    /// Apply one inbound message to the client state. `accepted` is the
+    /// verdict of delivery accountability. Under
+    /// [`ProtocolViolationPolicy::Observe`] a refused message still comes
+    /// here and surfaces, but a refused roster message does not change the
+    /// sender-index table or the codec state: a stale or invalid
+    /// announcement must not end or replace a live incarnation (#325). Its
+    /// other effects (the roster, the authority, the session peers) apply
+    /// as the server sent them.
+    fn update_state(&mut self, message: &ServerMessage, accepted: bool) {
         match message {
             ServerMessage::Authenticated { .. } => self.snapshot.authenticated = true,
             ServerMessage::Error {
@@ -3979,7 +3989,7 @@ impl ClientCore {
                 }
                 self.session_peers.remove(player_id);
                 self.room_players.remove(player_id);
-                if self.compact_game_data() {
+                if accepted && self.compact_game_data() {
                     let index = self.sender_indexes.index_of(*player_id, *epoch);
                     self.codecs.player_left(*player_id, index);
                     self.sender_indexes
@@ -3992,7 +4002,7 @@ impl ClientCore {
                 if player.is_authority {
                     self.authority_player = Some(player.id);
                 }
-                if self.compact_game_data() {
+                if accepted && self.compact_game_data() {
                     self.sender_indexes.join(player, &self.accountability);
                     // Before the application sees the event: a codec member
                     // makes the next stream frame a reset.
@@ -4013,7 +4023,7 @@ impl ClientCore {
                         self.authority_player = None;
                     }
                 }
-                if self.compact_game_data() {
+                if accepted && self.compact_game_data() {
                     let old_index = self.sender_indexes.live_index(*player_id);
                     self.sender_indexes.reconnect(
                         *player_id,
@@ -11929,6 +11939,139 @@ mod tests {
             }
         }
 
+        /// Whether `outcome` surfaces a violation and the roster event that
+        /// `matches` names.
+        fn surfaces_with_violation(
+            outcome: &FrameOutcome,
+            matches: impl Fn(&SignalFishEvent) -> bool,
+        ) -> bool {
+            !violation_kinds(outcome).is_empty() && outcome.events.iter().any(matches)
+        }
+
+        /// Under `Observe`, a `PlayerLeft` that delivery accountability
+        /// refuses still surfaces with its violation, but it does not end the
+        /// live incarnation's sender index: later frames from the index still
+        /// resolve (#325).
+        #[test]
+        fn a_refused_player_left_keeps_the_live_sender_index() {
+            let peer = PlayerId::from_u128(PEER);
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            for seq in 1..=3 {
+                assert_clean(&core.process_frame(reliable_json(PEER_INDEX, seq)));
+            }
+            // A delayed `PlayerLeft` of the live epoch, with a `final_seq`
+            // below the last accepted `seq`.
+            let outcome = process(
+                &mut core,
+                ServerMessage::PlayerLeft {
+                    player_id: peer,
+                    epoch: Some(1),
+                    final_seq: Some(1),
+                },
+            );
+            assert!(
+                surfaces_with_violation(&outcome, |event| matches!(
+                    event,
+                    SignalFishEvent::PlayerLeft { .. }
+                )),
+                "{:?}",
+                outcome.events
+            );
+            assert_eq!(core.sender_indexes.live_index(peer), Some(PEER_INDEX));
+            assert_clean(&core.process_frame(reliable_json(PEER_INDEX, 4)));
+            assert_clean(&core.process_frame(reliable_json(PEER_INDEX, 5)));
+        }
+
+        /// Under `Observe`, a stale `PlayerJoined` that delivery
+        /// accountability refuses still surfaces with its violation, but the
+        /// live incarnation keeps its sender index (#325). The join names
+        /// epoch 1 after the first frame of epoch 2 retired the old index.
+        #[test]
+        fn a_refused_stale_join_keeps_the_live_sender_index() {
+            let peer = PlayerId::from_u128(PEER);
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            assert_clean(&process(
+                &mut core,
+                ServerMessage::PlayerReconnected {
+                    player_id: peer,
+                    epoch: Some(2),
+                    sender_index: Some(5),
+                    player: Some(Box::new(PlayerInfo {
+                        epoch: Some(2),
+                        ..indexed(player(PEER), 5)
+                    })),
+                },
+            ));
+            assert_clean(&core.process_frame(reliable_json(5, 1)));
+            let outcome = process(
+                &mut core,
+                ServerMessage::PlayerJoined {
+                    player: indexed(player(PEER), PEER_INDEX),
+                },
+            );
+            assert!(
+                surfaces_with_violation(&outcome, |event| matches!(
+                    event,
+                    SignalFishEvent::PlayerJoined { .. }
+                )),
+                "{:?}",
+                outcome.events
+            );
+            assert_eq!(core.sender_indexes.live_index(peer), Some(5));
+            assert!(!core.sender_indexes.contains(PEER_INDEX));
+            assert_clean(&core.process_frame(reliable_json(5, 2)));
+        }
+
+        /// Under `Observe`, a stale `PlayerReconnected` that delivery
+        /// accountability refuses still surfaces with its violation, but the
+        /// live incarnation keeps its sender index (#325). The reconnect
+        /// names epoch 2 after the announcement of epoch 3.
+        #[test]
+        fn a_refused_stale_reconnect_keeps_the_live_sender_index() {
+            let peer = PlayerId::from_u128(PEER);
+            let mut core = compact_room(
+                GameDataEncoding::MessagePack,
+                ProtocolViolationPolicy::Observe,
+            );
+            assert_clean(&process(
+                &mut core,
+                ServerMessage::PlayerReconnected {
+                    player_id: peer,
+                    epoch: Some(3),
+                    sender_index: Some(6),
+                    player: Some(Box::new(PlayerInfo {
+                        epoch: Some(3),
+                        ..indexed(player(PEER), 6)
+                    })),
+                },
+            ));
+            let outcome = process(
+                &mut core,
+                ServerMessage::PlayerReconnected {
+                    player_id: peer,
+                    epoch: Some(2),
+                    sender_index: Some(5),
+                    player: None,
+                },
+            );
+            assert!(
+                surfaces_with_violation(&outcome, |event| matches!(
+                    event,
+                    SignalFishEvent::PlayerReconnected { .. }
+                )),
+                "{:?}",
+                outcome.events
+            );
+            assert_eq!(core.sender_indexes.live_index(peer), Some(6));
+            assert!(!core.sender_indexes.contains(5));
+        }
+
         #[cfg(feature = "game-data-codecs")]
         mod codecs {
             //! Game-data codecs in the shared core (server issues #2051, #2057
@@ -12640,6 +12783,116 @@ mod tests {
                     send(&mut core, &payload, GameDataDelivery::Latest { key: 7 }),
                     expected
                 );
+            }
+
+            /// Under `Observe`, a `PlayerLeft` that delivery accountability
+            /// refuses does not remove the member from the codec view: the
+            /// peer decodes no codec, so every send stays plain (#325).
+            #[test]
+            fn a_refused_player_left_keeps_the_codec_view() {
+                let peer = PlayerId::from_u128(PEER);
+                let payload = repetitive(300);
+                let mut plain = vec![0x04];
+                plain.extend_from_slice(&payload);
+
+                let mut core = codec_room_with(ProtocolViolationPolicy::Observe, &CODEC_IDS, None);
+                for seq in 1..=3 {
+                    assert_clean(&core.process_frame(reliable_json(PEER_INDEX, seq)));
+                }
+                let outcome = process(
+                    &mut core,
+                    ServerMessage::PlayerLeft {
+                        player_id: peer,
+                        epoch: Some(1),
+                        final_seq: Some(1),
+                    },
+                );
+                assert!(!violation_kinds(&outcome).is_empty());
+                assert_eq!(send(&mut core, &payload, GameDataDelivery::Reliable), plain);
+            }
+
+            /// Under `Observe`, a stale `PlayerJoined` that delivery
+            /// accountability refuses does not replace a codec member with
+            /// one without codecs: a reliable send still uses the stream
+            /// (#325).
+            #[test]
+            fn a_refused_stale_join_keeps_the_codec_view() {
+                let peer = PlayerId::from_u128(PEER);
+                let payload = repetitive(300);
+                let mut core = codec_room(ProtocolViolationPolicy::Observe);
+                assert_clean(&process(
+                    &mut core,
+                    ServerMessage::PlayerReconnected {
+                        player_id: peer,
+                        epoch: Some(2),
+                        sender_index: Some(5),
+                        player: Some(Box::new(with_codecs(
+                            PlayerInfo {
+                                epoch: Some(2),
+                                ..indexed(player(PEER), 5)
+                            },
+                            Some(&CODEC_IDS),
+                        ))),
+                    },
+                ));
+                assert_clean(&core.process_frame(reliable_json(5, 1)));
+                let outcome = process(
+                    &mut core,
+                    ServerMessage::PlayerJoined {
+                        player: indexed(player(PEER), PEER_INDEX),
+                    },
+                );
+                assert!(!violation_kinds(&outcome).is_empty());
+                let frame = send(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(frame[0], 0x84, "{frame:02x?}");
+            }
+
+            /// An accepted new incarnation still updates the sender-index
+            /// table and the codec view, under every policy (#325).
+            #[test]
+            fn an_accepted_new_incarnation_updates_the_table_and_the_codecs() {
+                let peer = PlayerId::from_u128(PEER);
+                let newcomer = PlayerId::from_u128(9);
+                let payload = repetitive(300);
+                let mut plain = vec![0x04];
+                plain.extend_from_slice(&payload);
+                for policy in [
+                    ProtocolViolationPolicy::Observe,
+                    ProtocolViolationPolicy::Quarantine,
+                    ProtocolViolationPolicy::Disconnect,
+                ] {
+                    // A reconnect without codecs: the new index is live, and
+                    // every send is plain.
+                    let mut core = codec_room(policy);
+                    assert_ne!(send(&mut core, &payload, GameDataDelivery::Reliable), plain);
+                    assert_clean(&process(
+                        &mut core,
+                        ServerMessage::PlayerReconnected {
+                            player_id: peer,
+                            epoch: Some(2),
+                            sender_index: Some(5),
+                            player: Some(Box::new(PlayerInfo {
+                                epoch: Some(2),
+                                ..indexed(player(PEER), 5)
+                            })),
+                        },
+                    ));
+                    assert_eq!(core.sender_indexes.live_index(peer), Some(5));
+                    assert_eq!(send(&mut core, &payload, GameDataDelivery::Reliable), plain);
+                    assert_clean(&core.process_frame(reliable_json(5, 1)));
+
+                    // A join without codecs: the same.
+                    let mut core = codec_room(policy);
+                    assert_clean(&process(
+                        &mut core,
+                        ServerMessage::PlayerJoined {
+                            player: indexed(player(9), 7),
+                        },
+                    ));
+                    assert_eq!(core.sender_indexes.live_index(newcomer), Some(7));
+                    assert_eq!(send(&mut core, &payload, GameDataDelivery::Reliable), plain);
+                    assert_clean(&core.process_frame(reliable_json(7, 1)));
+                }
             }
 
             #[test]

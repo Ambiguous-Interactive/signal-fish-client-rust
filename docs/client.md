@@ -526,7 +526,11 @@ Once negotiated:
   suppression apply as before.
 - The client resolves each frame's sender from the `sender_index` that room
   snapshots, `PlayerJoined` and `PlayerReconnected` carry. A missing or
-  unknown index is a `ProtocolViolation`.
+  unknown index is a `ProtocolViolation`. Only a roster message that delivery
+  accountability accepts changes the index table and the codec state. Under
+  `ProtocolViolationPolicy::Observe`, a refused `PlayerJoined`,
+  `PlayerReconnected` or `PlayerLeft` still surfaces with its violation, but
+  it does not end or replace a live member's index or codecs.
 - A token-bound native WebSocket appends a 16-byte tag to each binary frame
   instead of the MessagePack proof map. A custom transport learns of the
   negotiation through `Transport::set_compact_game_data`.
