@@ -435,6 +435,35 @@
       ]
     },
     {
+      "name": "a body cut inside the frame header or a block",
+      "steps": [
+        {
+          "body": "28b52f",
+          "error": "truncated_body",
+          "max_len": 4096,
+          "reset": true
+        },
+        {
+          "body": "28b52ffd00385c0200b2840f15a0390784b74ede6bff63014463ab4d924b02fe87216f78f679992a3a039436089f7d5ea68a4ec0bc4b31a55fa578de62d5096fd210a368a7f72056ab0b0300480d817bcf0c0a",
+          "error": "truncated_body",
+          "max_len": 4096,
+          "reset": true
+        },
+        {
+          "body": "a400004031313139397d5d7d04006016803cf8fc6dc10a",
+          "error": "no_stream",
+          "max_len": 4096,
+          "reset": false
+        },
+        {
+          "body": "28b52ffd00385c0200b2840f15a0390784b74ede6bff63014463ab4d924b02fe87216f78f679992a3a039436089f7d5ea68a4ec0bc4b31a55fa578de62d5096fd210a368a7f72056ab0b0300480d817bcf0c0a0a",
+          "max_len": 4096,
+          "payload": "7b227469636b223a3530302c22656e7473223a5b7b226964223a312c2278223a302e352c2279223a2d332e302c226870223a3130307d2c7b226964223a322c2278223a2d302e32352c2279223a372e302c226870223a3130307d5d7d",
+          "reset": true
+        }
+      ]
+    },
+    {
       "name": "a body that ends its frame",
       "steps": [
         {

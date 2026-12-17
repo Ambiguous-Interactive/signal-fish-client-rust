@@ -62,7 +62,12 @@ where
 /// - [`CodecError::TruncatedVarint`], [`CodecError::NonMinimalVarint`] or
 ///   [`CodecError::LengthOverflow`] for a bad length varint;
 /// - [`CodecError::TruncatedMessage`] for a message that runs past the end
-///   of the body.
+///   of the body;
+/// - [`CodecError::Allocation`] when the message list cannot grow.
+///
+/// The function sets no limit of its own: bound the body, for example with
+/// the cap of the decoder that produced it. Each byte can be one empty
+/// message.
 pub fn decode_batch(body: &[u8]) -> Result<Vec<&[u8]>, CodecError> {
     if body.is_empty() {
         return Err(CodecError::EmptyBatch);
@@ -74,6 +79,9 @@ pub fn decode_batch(body: &[u8]) -> Result<Vec<&[u8]>, CodecError> {
         let length = usize::try_from(length).map_err(|_| CodecError::TruncatedMessage)?;
         let message = after.get(..length).ok_or(CodecError::TruncatedMessage)?;
         rest = after.get(length..).ok_or(CodecError::TruncatedMessage)?;
+        messages
+            .try_reserve(1)
+            .map_err(|_| CodecError::Allocation)?;
         messages.push(message);
     }
     Ok(messages)

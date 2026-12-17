@@ -344,6 +344,21 @@ fn generate_streams() -> Value {
         ok_step(&raw_stream_body(MAX_WINDOW_LOG, &window_payload), true, 4096, &window_payload),
     ]}));
 
+    // A body cut inside its frame header or inside a block: zstd would wait
+    // for the rest. Both are refused, and they end the stream.
+    let mut encoder = StreamEncoder::new().unwrap();
+    let cut_payload = game_json(500);
+    let cut_body = encoder.encode(&cut_payload, true).unwrap();
+    let cut_next = encoder.encode(&game_json(501), false).unwrap();
+    streams.push(
+        json!({"name": "a body cut inside the frame header or a block", "steps": [
+            err_step(&cut_body[..3], true, 4096, "truncated_body"),
+            err_step(&cut_body[..cut_body.len() - 1], true, 4096, "truncated_body"),
+            err_step(&cut_next, false, 4096, "no_stream"),
+            ok_step(&cut_body, true, 4096, &cut_payload),
+        ]}),
+    );
+
     let mut ended = Vec::with_capacity(64);
     zstd_safe::compress(&mut ended, b"done", 3).unwrap();
     streams.push(json!({"name": "a body that ends its frame", "steps": [

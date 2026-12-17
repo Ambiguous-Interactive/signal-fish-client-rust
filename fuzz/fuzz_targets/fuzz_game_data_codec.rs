@@ -53,6 +53,10 @@ fn exercise_stream(data: &[u8]) {
         let had_stream = decoder.has_stream();
         match decoder.decode(body, reset, CAP) {
             Ok(payload) => {
+                assert!(
+                    reset || had_stream,
+                    "a continuation decoded without a stream"
+                );
                 assert!(payload.len() <= CAP, "zstd_stream body decoded above the cap");
                 assert!(decoder.has_stream(), "a decoded body left no stream");
             }

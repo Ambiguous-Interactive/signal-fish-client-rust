@@ -53,6 +53,11 @@ pub enum CodecError {
     #[error("zstd_stream body ends its zstd frame")]
     StreamFrameEnded,
 
+    /// A `zstd_stream` body stops inside a frame header or a block. A
+    /// flushed body ends where the next block header would start.
+    #[error("zstd_stream body stops inside a frame header or a block")]
+    TruncatedBody,
+
     /// A `zstd_stream` frame declares a window above 1 MiB.
     #[error("zstd_stream window is above 1 MiB")]
     WindowTooLarge,
@@ -96,6 +101,7 @@ impl CodecError {
             Self::TrailingBytes => "trailing_bytes",
             Self::NoStream => "no_stream",
             Self::StreamFrameEnded => "stream_frame_ended",
+            Self::TruncatedBody => "truncated_body",
             Self::WindowTooLarge => "window_too_large",
             Self::EmptyBatch => "empty_batch",
             Self::TruncatedMessage => "truncated_message",
@@ -127,6 +133,7 @@ mod tests {
             CodecError::TrailingBytes,
             CodecError::NoStream,
             CodecError::StreamFrameEnded,
+            CodecError::TruncatedBody,
             CodecError::WindowTooLarge,
             CodecError::EmptyBatch,
             CodecError::TruncatedMessage,

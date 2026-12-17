@@ -22,6 +22,11 @@ const FIRST_OUTPUT: usize = 4096;
 /// Room for a frame header and block headers beyond zstd's compress bound.
 const FLUSH_SLACK: usize = 32;
 
+/// zstd's block header size (`ZSTD_blockHeaderSize`). After a complete
+/// flushed body, the decoder's next-input hint is exactly one block header:
+/// the body ends at a block boundary.
+const BLOCK_HEADER_BYTES: usize = 3;
+
 /// A sender's `zstd_stream` encoder.
 ///
 /// The first body must be a reset. Every body is flushed. After an error the
@@ -218,6 +223,8 @@ impl StreamDecoder {
     /// - [`CodecError::WindowTooLarge`] for a frame whose window is above
     ///   1 MiB;
     /// - [`CodecError::StreamFrameEnded`] for a body that ends its frame;
+    /// - [`CodecError::TruncatedBody`] for a body that stops inside a frame
+    ///   header or a block;
     /// - [`CodecError::Zstd`] for a body that zstd cannot decode;
     /// - [`CodecError::Allocation`] when the output cannot be reserved.
     ///
@@ -294,6 +301,13 @@ impl StreamDecoder {
             }
             // All input read and room left over: zstd flushed everything.
             if input.pos() == body.len() && payload.len() < payload.capacity() {
+                // A flushed body ends at a block boundary, where zstd asks
+                // for the next block header. Any other hint means the body
+                // stops inside the frame header or a block: zstd would wait
+                // for the rest, and the stream would go out of step.
+                if hint != BLOCK_HEADER_BYTES {
+                    return Err(CodecError::TruncatedBody);
+                }
                 return Ok(payload);
             }
         }
@@ -331,6 +345,50 @@ mod tests {
                 payload
             })
             .collect()
+    }
+
+    /// A flushed body ends at a block boundary. Cut anywhere else, inside
+    /// the frame header or a block, it is refused and ends the stream; cut
+    /// at a boundary, it decodes to a prefix of the payload.
+    #[test]
+    fn a_body_cut_off_a_block_boundary_is_refused() {
+        let mut encoder = StreamEncoder::new().unwrap();
+        // Above zstd's 128 KiB block size, so the body holds several blocks.
+        let payload: Vec<u8> = (0..300_000_u32)
+            .map(|index| u8::try_from(index.wrapping_mul(7) % 251).unwrap())
+            .collect();
+        let body = encoder.encode(&payload, true).unwrap();
+        // The frame header: magic, descriptor 0x00 (no content size, no
+        // checksum, no dictionary) and one window byte.
+        assert_eq!(body[4], 0x00);
+        let mut boundaries = vec![6_usize];
+        let mut at = 6;
+        while at < body.len() {
+            let header =
+                u32::from(body[at]) | u32::from(body[at + 1]) << 8 | u32::from(body[at + 2]) << 16;
+            let size = usize::try_from(header >> 3).unwrap();
+            // An RLE block (type 1) holds one byte; raw and compressed blocks
+            // hold `size` bytes.
+            let content = if (header >> 1) & 3 == 1 { 1 } else { size };
+            at += 3 + content;
+            boundaries.push(at);
+        }
+        assert_eq!(at, body.len());
+        assert!(boundaries.len() > 3, "the body holds several blocks");
+        for cut in 1..body.len() {
+            let mut decoder = StreamDecoder::new().unwrap();
+            let result = decoder.decode(&body[..cut], true, payload.len());
+            if boundaries.contains(&cut) {
+                let decoded = result.unwrap();
+                assert!(payload.starts_with(&decoded), "cut {cut}");
+                assert!(decoder.has_stream(), "cut {cut}");
+            } else {
+                assert_eq!(result, Err(CodecError::TruncatedBody), "cut {cut}");
+                assert!(!decoder.has_stream(), "cut {cut}");
+            }
+        }
+        let mut decoder = StreamDecoder::new().unwrap();
+        assert_eq!(decoder.decode(&body, true, payload.len()).unwrap(), payload);
     }
 
     #[test]

@@ -56,6 +56,7 @@ and should map its errors to these kinds:
 | `trailing_bytes` | Bytes after the one frame of a `zstd` body |
 | `no_stream` | A `zstd_stream` body without the reset bit, while the decoder has no stream |
 | `stream_frame_ended` | A `zstd_stream` body ends its zstd frame |
+| `truncated_body` | A `zstd_stream` body stops inside a frame header or a block |
 | `window_too_large` | A `zstd_stream` frame window above 1 MiB |
 | `empty_batch` | A batch body with no message |
 | `truncated_message` | A batch message runs past the end of the body |
@@ -73,8 +74,12 @@ and should map its errors to these kinds:
   Any error ends the stream until the next reset body. Decoded output above
   `max_len` is an error, detected without decoding the rest of the body.
   Accept windows up to 1 MiB (`windowLogMax` 20) and refuse larger ones. A
-  body that ends the zstd frame is refused. An empty body decodes to an empty
-  payload.
+  body that ends the zstd frame is refused. A body must end at a block
+  boundary, where zstd's next input is a block header (with libzstd: the
+  hint of `ZSTD_decompressStream` is 3 once the body is consumed). A body
+  that stops inside the frame header or a block is `truncated_body`. An empty
+  body decodes to an empty payload, and so does a complete frame header with
+  no block yet.
 - A batch body holds one or more messages; a message may be empty. Every byte
   belongs to a message.
 

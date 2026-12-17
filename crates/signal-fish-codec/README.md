@@ -48,9 +48,10 @@ fn main() -> Result<(), signal_fish_codec::CodecError> {
 }
 ```
 
-Every decoder takes a cap on the decoded size and refuses a body above it
-without decoding the rest. A `zstd_stream` decoder that fails waits for the
-sender's next reset body.
+The `zstd` and `zstd_stream` decoders take a cap on the decoded size and
+refuse a body above it without decoding the rest. A `zstd_stream` decoder
+that fails waits for the sender's next reset body. `decode_batch` takes no
+cap: pass it only a body that a capped decoder produced.
 
 ## Defaults
 
