@@ -1570,12 +1570,25 @@ impl<T: Transport> SignalFishPollingClient<T> {
 
     /// `close()` with [`PollingClosePolicy::Flush`]: frame every queued
     /// codec send while the connection's codec state still lives, so the
-    /// flush sends compact codec frames rather than raw payloads. Inbound
-    /// frames are no longer processed, so the room view cannot change
-    /// before the transport takes them. A send that cannot be framed is
-    /// abandoned.
+    /// flush sends compact codec frames rather than raw payloads. The
+    /// pending frame is re-framed first if the room view changed since it
+    /// was framed (inbound frames of the last poll), and kept otherwise.
+    /// Inbound frames are no longer processed after this, so the room view
+    /// cannot change before the transport takes the frames. A send that
+    /// cannot be framed is abandoned.
     fn frame_codec_sends_for_close(&mut self, now: Instant) {
-        self.pending_codec = None;
+        if let Some(mut staged) = self.pending_codec.take() {
+            match self.core.refresh_staged_codec_send(&mut staged) {
+                None => {}
+                Some(Ok(frame)) => self.pending_frame = Some(TransportFrame::Binary(frame)),
+                Some(Err(error)) => {
+                    error!(%error, "failed to frame binary game data at close");
+                    self.pending_frame = None;
+                    self.pending_frame_is_game_data = false;
+                    self.record_serialization_failure_at(now);
+                }
+            }
+        }
         if !self
             .cmd_queue
             .iter()

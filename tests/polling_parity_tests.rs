@@ -7679,6 +7679,26 @@ fn codec_member_joined() -> TransportFrame {
     })
 }
 
+/// A `PlayerJoined` of a member without codecs with room index 3.
+#[cfg(feature = "game-data-codecs")]
+fn plain_member_joined() -> TransportFrame {
+    text_server_frame(ServerMessage::PlayerJoined {
+        player: PlayerInfo {
+            id: uuid::Uuid::from_u128(392),
+            name: "plain".into(),
+            is_authority: false,
+            is_ready: false,
+            connected_at: "2026-01-01T00:00:00Z".into(),
+            connection_info: None,
+            epoch: Some(1),
+            seq: Some(0),
+            sender_index: Some(3),
+            game_data_codecs: None,
+            game_data_format: Some(GameDataEncoding::MessagePack),
+        },
+    })
+}
+
 /// Poll a polling client until `done` holds (at most 64 polls).
 #[cfg(feature = "game-data-codecs")]
 fn poll_until<T: Transport>(
@@ -7832,6 +7852,36 @@ fn a_flushing_close_sends_codec_frames() {
         decoder.decode(&frames[1][2..], false, 4096).unwrap(),
         second
     );
+}
+
+/// A flushing `close()` re-frames a pending codec frame whose room view
+/// changed after its last framing: the poll before the close read a join
+/// of a member without codecs after it retried the frame, so the frame on
+/// the wire is plain. (The async `shutdown()` sends only a frame that the
+/// transport already took.)
+#[cfg(feature = "game-data-codecs")]
+#[test]
+fn a_flushing_close_reframes_the_pending_frame_for_the_room_of_the_close() {
+    use signal_fish_client::polling_client::PollingClosePolicy;
+
+    let (mut client, mock) = polling_codec_room(PollingClientOptions {
+        close_policy: PollingClosePolicy::Flush,
+        ..PollingClientOptions::default()
+    });
+    mock.block();
+    let payload = repetitive_msgpack(256);
+    client.send_binary_game_data(payload.clone()).unwrap();
+    let _ = client.poll();
+    assert!(mock.refused() > 0, "the transport refused the frame");
+    // This poll retries the frame first, then reads the join.
+    mock.push(plain_member_joined());
+    let _ = client.poll();
+    client.close();
+    mock.release();
+    poll_until(&mut client, |_| !binary_frames(&mock.sent).is_empty());
+    let mut plain = vec![0x04];
+    plain.extend_from_slice(&payload);
+    assert_eq!(binary_frames(&mock.sent), [plain]);
 }
 
 /// A resync request that takes the free pending slot is younger than the
