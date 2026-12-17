@@ -552,6 +552,13 @@ application code:
   resumes with a reset once the last such member leaves. A payload above
   the server's outbound frame cap (`server_max_outbound_message_size`) also
   goes uncompressed. JSON sends stay text `GameData`.
+- The stream body of a payload that does not compress is larger than the
+  payload, and a stream body must reach the wire once encoded. So a
+  reliable payload uses `zstd_stream` only up to the
+  [codec input limit](#codec-input-limit) (65,123 bytes by default). A
+  larger payload uses `zstd` when that saves a byte, else goes
+  uncompressed, and the stream resumes with a reset. No codec frame is
+  then larger than the server accepts or the transport can send.
 - Received codec frames arrive as the usual `GameData` and `GameDataBinary`
   events. A batch frame delivers one event for each message.
 - A compressed body that does not decode surfaces as `DecodeFailed`. If it
@@ -637,10 +644,8 @@ sends that every other member decodes, otherwise as one `zstd` frame. A
 by one goes as single frames instead, and so does a batch whose room no
 longer selects a codec. A batch stays within three limits:
 
-- the server's payload cap for the format, from
-  `ProtocolInfo.game_data_limits` (64 KiB when absent), less a margin for
-  the worst-case codec expansion, so the server never refuses the frame as
-  too large;
+- the codec input limit (see below), so the server never refuses the frame
+  as too large and every transport can send it;
 - the receivers' decoded-size cap, `server_max_outbound_message_size`
   (8 MiB when absent): no batch decodes past what its receivers accept;
 - 4096 messages, the most a receiver splits out of one batch.
@@ -664,6 +669,26 @@ client counts them in `PollingStats::abandoned_commands`, and an async
 reconnection round discards them. `close()` with
 `PollingClosePolicy::Flush` sends the held batch, framed for the closing
 connection; the async `shutdown()` sends only the frame already in flight.
+
+##### Codec input limit
+
+A `zstd_stream` payload and a decoded batch body can grow in the codec, so
+the client keeps them within one limit. The frame's codec body cap is the
+smallest of:
+
+- the server's payload cap for the format, from
+  `ProtocolInfo.game_data_limits` (64 KiB when absent);
+- 65,534 bytes less 28 bytes of frame overhead: Godot's `WebSocketPeer`
+  keeps a 65,535-byte outbound buffer by default and never sends a larger
+  frame, so such a frame would wait in the send slot and stall the queue
+  behind it, even when the server allows more;
+- the transport's declared frame bound, `Transport::max_frame_hint`, less
+  the same 28 bytes, when the transport declares one.
+
+The codec input limit is that cap less `cap/256 + 128` bytes for the
+worst-case codec expansion: 65,123 bytes with the default cap. `zstd` never
+makes a body larger than its payload (a body that does not shrink goes
+uncompressed), so a single `zstd` send needs no limit.
 
 ---
 

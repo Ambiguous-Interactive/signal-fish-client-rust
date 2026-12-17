@@ -496,14 +496,18 @@ impl GameDataCodecs {
             return None;
         }
         if delivery == GameDataDelivery::Reliable
-            && self.accepted.contains(GameDataCodec::ZstdStream)
-            && self.view.all_decode(GameDataCodec::ZstdStream, format)
+            && self.all_decode(GameDataCodec::ZstdStream, format)
         {
             return Some(GameDataCodec::ZstdStream);
         }
-        (self.accepted.contains(GameDataCodec::Zstd)
-            && self.view.all_decode(GameDataCodec::Zstd, format))
-        .then_some(GameDataCodec::Zstd)
+        self.all_decode(GameDataCodec::Zstd, format)
+            .then_some(GameDataCodec::Zstd)
+    }
+
+    /// Whether the server accepted `codec` and every other member decodes
+    /// it in `format`.
+    fn all_decode(&self, codec: GameDataCodec, format: GameDataEncoding) -> bool {
+        self.accepted.contains(codec) && self.view.all_decode(codec, format)
     }
 
     /// A reliable send that cannot use the stream pauses it: when the
@@ -526,17 +530,33 @@ impl GameDataCodecs {
     /// could fit the server's inbound limit and still decode past the cap
     /// of every recipient. Sent plain, the server applies its own size
     /// limit as it does without codecs.
+    ///
+    /// A reliable payload above `stream_limit` does not use the stream. The
+    /// stream body of a payload that does not compress is larger than the
+    /// payload, and the encoder advances when it encodes the body, so the
+    /// body cannot be discarded when it is too large for the frame. The
+    /// payload goes as any reliable send that cannot use the stream:
+    /// `zstd` when every other member decodes it and the body saves a
+    /// byte, else plain. Like such a send, it makes the next stream frame
+    /// a reset. A `zstd` body is never larger than the payload, so no
+    /// limit applies to it.
     pub(crate) fn encode(
         &mut self,
         format: GameDataEncoding,
         payload: &[u8],
         delivery: GameDataDelivery,
         decoded_cap: usize,
+        stream_limit: usize,
     ) -> Result<Option<EncodedBody>, String> {
         if payload.len() > decoded_cap {
             return Ok(None);
         }
-        let codec = self.select(format, delivery);
+        let mut codec = self.select(format, delivery);
+        if codec == Some(GameDataCodec::ZstdStream) && payload.len() > stream_limit {
+            codec = self
+                .all_decode(GameDataCodec::Zstd, format)
+                .then_some(GameDataCodec::Zstd);
+        }
         self.note_selection(delivery, codec);
         match codec {
             Some(GameDataCodec::ZstdStream) if payload.len() >= MIN_STREAM_PAYLOAD => {
@@ -563,10 +583,12 @@ impl GameDataCodecs {
     /// with the batch bit set.
     ///
     /// `Ok(None)` when the room selects no codec, or when the batch breaks
-    /// a receiver's limit: more than [`MAX_BATCH_MESSAGES`] messages, or a
-    /// decoded body above `decoded_cap`. The caller then sends the messages
-    /// as single frames (the core never builds such a batch). A `zstd` body
-    /// comes back whatever its size, so the caller can weigh it against the
+    /// a limit: more than [`MAX_BATCH_MESSAGES`] messages, or a decoded
+    /// body above `max_body`. `max_body` is the receivers' decoded-size cap
+    /// or the largest body that a codec can expand within the frame,
+    /// whichever is smaller. The caller then sends the messages as single
+    /// frames (the core never builds such a batch). A `zstd` body comes
+    /// back whatever its size, so the caller can weigh it against the
     /// single frames; once this returns a `zstd_stream` body, the caller
     /// must send it.
     pub(crate) fn encode_batch(
@@ -574,13 +596,13 @@ impl GameDataCodecs {
         format: GameDataEncoding,
         messages: &[Vec<u8>],
         delivery: GameDataDelivery,
-        decoded_cap: usize,
+        max_body: usize,
     ) -> Result<Option<EncodedBody>, String> {
         if messages.len() > MAX_BATCH_MESSAGES {
             return Ok(None);
         }
         let body = batch_body(messages)?;
-        if body.len() > decoded_cap {
+        if body.len() > max_body {
             return Ok(None);
         }
         let codec = self.select(format, delivery);
@@ -990,7 +1012,7 @@ mod tests {
         delivery: GameDataDelivery,
     ) -> Option<CompactCodecSection> {
         codecs
-            .encode(MSGPACK, payload, delivery, DEFAULT_DECODE_CAP)
+            .encode(MSGPACK, payload, delivery, DEFAULT_DECODE_CAP, usize::MAX)
             .expect("encode must not fail")
             .map(|encoded| encoded.section)
     }
@@ -1500,7 +1522,7 @@ mod tests {
         for (seq, len) in (1_u64..).zip([100_usize, 300, 17, 1000, 64]) {
             let payload = repetitive(len);
             let encoded = sender
-                .encode(MSGPACK, &payload, RELIABLE, DEFAULT_DECODE_CAP)
+                .encode(MSGPACK, &payload, RELIABLE, DEFAULT_DECODE_CAP, usize::MAX)
                 .unwrap()
                 .expect("a stream frame");
             assert_eq!(
@@ -1509,6 +1531,66 @@ mod tests {
             );
         }
     }
+    /// A reliable payload above the stream limit goes as a reliable send
+    /// that cannot use the stream: `zstd` when it saves a byte, else plain,
+    /// and the next stream frame resets. A payload at the limit streams.
+    #[test]
+    fn a_payload_above_the_stream_limit_does_not_use_the_stream() {
+        const LIMIT: usize = 1000;
+        let encode = |codecs: &mut GameDataCodecs, payload: &[u8]| {
+            codecs
+                .encode(MSGPACK, payload, RELIABLE, DEFAULT_DECODE_CAP, LIMIT)
+                .unwrap()
+        };
+        let mut codecs = room(&[player(2, 1, Some(&[0, 1]))], &[]);
+        let at_limit = encode(&mut codecs, &noise(LIMIT)).expect("a stream frame");
+        assert_eq!(Some(at_limit.section), stream(Some(1)));
+        // The stream body of noise is larger than the payload.
+        assert!(at_limit.body.len() > LIMIT, "{}", at_limit.body.len());
+        assert_eq!(
+            encode(&mut codecs, &noise(LIMIT)).map(|encoded| encoded.section),
+            stream(None)
+        );
+
+        // Noise above the limit goes plain; a compressible payload, zstd.
+        assert_eq!(encode(&mut codecs, &noise(LIMIT + 1)), None);
+        assert!(codecs.stream_needs_reset());
+        let above = repetitive(LIMIT + 1);
+        let zstd_body = encode(&mut codecs, &above).expect("a zstd frame");
+        assert_eq!(Some(zstd_body.section), zstd());
+        assert!(zstd_body.body.len() < above.len());
+        // The stream resumes with a reset.
+        assert_eq!(
+            encode(&mut codecs, &repetitive(200)).map(|encoded| encoded.section),
+            stream(Some(1))
+        );
+
+        // A room where only the stream decodes: plain above the limit.
+        let mut codecs = room(&[player(2, 1, Some(&[1]))], &[]);
+        assert_eq!(encode(&mut codecs, &repetitive(LIMIT + 1)), None);
+        // Other classes never use the stream, so the limit does not apply.
+        let mut codecs = room(&[player(2, 1, Some(&[0, 1]))], &[]);
+        assert_eq!(
+            encode(&mut codecs, &repetitive(200)).map(|encoded| encoded.section),
+            stream(Some(1))
+        );
+        assert!(!codecs.stream_needs_reset());
+        assert_eq!(
+            codecs
+                .encode(
+                    MSGPACK,
+                    &repetitive(LIMIT + 1),
+                    VOLATILE,
+                    DEFAULT_DECODE_CAP,
+                    LIMIT
+                )
+                .unwrap()
+                .map(|encoded| encoded.section),
+            zstd()
+        );
+        assert!(!codecs.stream_needs_reset());
+    }
+
     #[test]
     fn a_batch_past_a_receiver_limit_never_forms() {
         let mut codecs = room(&[player(2, 1, Some(&[0, 1]))], &[]);

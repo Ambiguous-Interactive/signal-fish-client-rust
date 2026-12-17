@@ -15,8 +15,8 @@ use crate::client::{
 };
 use crate::event::{ProtocolViolationKind, ServerErrorInfo, SignalFishEvent};
 use crate::game_data_batching::{
-    client_websocket_frame_len, framed_len, BatchLimits, GameDataBatching,
-    DEFAULT_SERVER_PAYLOAD_CAP,
+    batch_body_limit, client_websocket_frame_len, codec_body_cap, framed_len, BatchLimits,
+    GameDataBatching, DEFAULT_SERVER_PAYLOAD_CAP,
 };
 use crate::game_data_codecs::{
     CodecSet, DecodedBody, GameDataCodecs, DEFAULT_DECODE_CAP, REQUESTED_CODEC_IDS,
@@ -1464,9 +1464,10 @@ impl ClientCore {
             return Err(crate::SignalFishError::BinaryFormatNotNegotiated);
         };
         let cap = self.codec_decode_cap();
+        let stream_limit = self.codec_input_limit();
         let encoded = self
             .codecs
-            .encode(format, payload, delivery, cap)
+            .encode(format, payload, delivery, cap, stream_limit)
             .unwrap_or_else(|error| {
                 // Nothing reached the wire through the failed encoder; the
                 // payload goes without a codec and the stream resets.
@@ -1514,11 +1515,30 @@ impl ClientCore {
             return None;
         }
         let format = self.effective_game_data_format()?;
-        let server_cap = self
-            .game_data_payload_cap
-            .unwrap_or(DEFAULT_SERVER_PAYLOAD_CAP);
-        BatchLimits::of(self.batching, server_cap, self.codec_decode_cap())
-            .map(|limits| (format, limits))
+        BatchLimits::of(
+            self.batching,
+            self.codec_body_cap(),
+            self.codec_decode_cap(),
+        )
+        .map(|limits| (format, limits))
+    }
+
+    /// The largest codec body of one frame on this connection: the
+    /// server's payload cap for the format, bounded by the frame bound (see
+    /// [`codec_body_cap`]).
+    fn codec_body_cap(&self) -> usize {
+        codec_body_cap(
+            self.game_data_payload_cap
+                .unwrap_or(DEFAULT_SERVER_PAYLOAD_CAP),
+            self.max_inbound_frame,
+        )
+    }
+
+    /// The largest payload, or decoded batch body, that a codec may expand
+    /// (`zstd_stream`, or a batch): its codec body stays within
+    /// [`codec_body_cap`](Self::codec_body_cap) (see [`batch_body_limit`]).
+    fn codec_input_limit(&self) -> usize {
+        batch_body_limit(self.codec_body_cap())
     }
 
     /// Take one command from the driver's queue, queued at `queued_at`.
@@ -1789,8 +1809,10 @@ impl ClientCore {
     /// A `zstd_stream` batch is always kept. A `zstd` batch is kept only
     /// when its WebSocket frame is smaller than the plain single frames
     /// that it replaces: its body can still be discarded. A batch that
-    /// breaks a receiver's limit never forms (see
-    /// [`GameDataCodecs::encode_batch`]).
+    /// breaks a receiver's limit, or whose body a codec could expand past
+    /// the frame's codec body cap, never forms (see
+    /// [`GameDataCodecs::encode_batch`]); the core keeps its batches within
+    /// both, so this is a last guard.
     fn frame_batch(
         &mut self,
         messages: &[Vec<u8>],
@@ -1800,8 +1822,11 @@ impl ClientCore {
             return None;
         }
         let format = self.effective_game_data_format()?;
-        let cap = self.codec_decode_cap();
-        let encoded = match self.codecs.encode_batch(format, messages, delivery, cap) {
+        let max_body = self.codec_decode_cap().min(self.codec_input_limit());
+        let encoded = match self
+            .codecs
+            .encode_batch(format, messages, delivery, max_body)
+        {
             Ok(encoded) => encoded?,
             Err(error) => {
                 tracing::warn!("game-data batch encoding failed, sending single frames: {error}");
@@ -13140,7 +13165,9 @@ mod tests {
                 //! batch limits, and re-framing before transfer.
 
                 use super::*;
-                use crate::game_data_batching::{framed_len, GameDataBatchWindow};
+                use crate::game_data_batching::{
+                    framed_len, GameDataBatchWindow, PORTABLE_MAX_FRAME,
+                };
                 use crate::protocol::compact::decode_compact_client_frame;
                 use crate::protocol::GameDataLimitPayload;
                 use signal_fish_codec::{decode_batch, decode_zstd_body};
@@ -13211,6 +13238,9 @@ mod tests {
                 struct Read {
                     delivery: GameDataDelivery,
                     codec: Option<CompactCodecSection>,
+                    /// The bytes after the compact header: the codec body,
+                    /// which the server's payload cap bounds.
+                    body_len: usize,
                     /// The decoded body: the payload, or the batch body.
                     decoded_len: usize,
                     messages: Vec<Vec<u8>>,
@@ -13253,6 +13283,7 @@ mod tests {
                         Read {
                             delivery,
                             codec,
+                            body_len: payload.len(),
                             decoded_len: decoded.len(),
                             messages,
                         }
@@ -13811,6 +13842,132 @@ mod tests {
                     assert_eq!(core.abandon_outbound(), 4);
                     assert!(core.take_outbound().is_none());
                     assert_eq!(core.next_game_data_batch_deadline(), None);
+                }
+
+                /// `len` bytes that no codec shrinks.
+                fn noise(seed: u32, len: usize) -> Vec<u8> {
+                    let mut state = seed | 1;
+                    (0..len)
+                        .map(|_| {
+                            state ^= state << 13;
+                            state ^= state >> 17;
+                            state ^= state << 5;
+                            state.to_le_bytes()[0]
+                        })
+                        .collect()
+                }
+
+                /// Send one reliable payload with batching off and read its
+                /// frame.
+                fn send_one(core: &mut ClientCore, payload: &[u8]) -> (usize, Read) {
+                    push(core, payload, GameDataDelivery::Reliable);
+                    let frames = take_frames(core);
+                    assert_eq!(frames.len(), 1);
+                    let (wire, messages) = &frames[0];
+                    assert_eq!(*messages, 1);
+                    (wire.len(), Receiver::new().read(wire))
+                }
+
+                /// The stream body of an incompressible payload is larger
+                /// than the payload: a payload near the server's payload cap
+                /// does not use the stream, so its frame stays within the
+                /// cap, and the receivers' streams never see a body that the
+                /// server refuses.
+                #[test]
+                fn a_payload_near_the_cap_does_not_use_the_stream() {
+                    let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                    let payload = noise(1, 65_535);
+                    let (_, read) = send_one(&mut core, &payload);
+                    assert_eq!(read.codec, None, "noise goes plain, not as a stream");
+                    assert!(
+                        read.body_len <= DEFAULT_SERVER_PAYLOAD_CAP,
+                        "{}",
+                        read.body_len
+                    );
+                    assert_eq!(read.messages, [payload]);
+                    // The stream goes on with a reset.
+                    let (_, read) = send_one(&mut core, &repetitive(200));
+                    assert!(read
+                        .codec
+                        .is_some_and(|section| section.codec == GameDataCodec::ZstdStream
+                            && section.is_reset()));
+                }
+
+                /// A payload at the codec input limit still uses the stream,
+                /// and its frame fits the frame bound; one byte more does
+                /// not use it.
+                #[test]
+                fn a_payload_at_the_limit_still_uses_the_stream() {
+                    let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                    let limit = core.codec_input_limit();
+                    assert_eq!(limit, 65_123);
+                    let payload = noise(2, limit);
+                    let (wire_len, read) = send_one(&mut core, &payload);
+                    assert!(read
+                        .codec
+                        .is_some_and(|section| section.codec == GameDataCodec::ZstdStream));
+                    assert!(read.body_len > limit, "noise grows in the stream");
+                    assert!(read.body_len <= core.codec_body_cap(), "{}", read.body_len);
+                    assert!(wire_len <= PORTABLE_MAX_FRAME, "{wire_len}");
+                    assert_eq!(read.messages, [payload]);
+
+                    let (_, read) = send_one(&mut core, &noise(3, limit + 1));
+                    assert_eq!(read.codec, None);
+                }
+
+                /// A transport that declares a frame bound lowers the
+                /// limit for a stream payload and a batch to fit it.
+                #[test]
+                fn a_transport_frame_bound_lowers_the_codec_limit() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    core.set_max_inbound_frame(Some(4096));
+                    // 4096 - 28 bytes of frame overhead, less the margin.
+                    assert_eq!(core.codec_body_cap(), 4068);
+                    assert_eq!(core.codec_input_limit(), 3925);
+                    assert_eq!(core.batch_limits().map(|(_, l)| l.max_body), Some(3925));
+
+                    core.set_game_data_batching(GameDataBatching::Off);
+                    let (wire_len, read) = send_one(&mut core, &noise(4, 3925));
+                    assert!(read.codec.is_some(), "the stream at the limit");
+                    assert!(wire_len <= 4096, "{wire_len}");
+                    let (_, read) = send_one(&mut core, &noise(5, 3926));
+                    assert_eq!(read.codec, None);
+
+                    // Two messages that fill more than the limit go in two
+                    // frames, each within the bound.
+                    core.set_game_data_batching(GameDataBatching::PerTick);
+                    for seed in [6, 7] {
+                        push(&mut core, &noise(seed, 2000), GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 1]);
+                    assert!(frames.iter().all(|(wire, _)| wire.len() <= 4096));
+                }
+
+                /// A server that advertises a payload cap above 64 KiB does
+                /// not make batches larger than the portable frame: two
+                /// 40 KiB messages that do not compress go in two frames
+                /// that a 65,535-byte outbound buffer accepts.
+                #[test]
+                fn a_raised_server_cap_keeps_batches_within_the_portable_frame() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    core.game_data_payload_cap = Some(1 << 20);
+                    let payloads = [noise(8, 40 * 1024), noise(9, 40 * 1024)];
+                    for payload in &payloads {
+                        push(&mut core, payload, GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 1]);
+                    let mut receiver = Receiver::new();
+                    let mut sent = Vec::new();
+                    for (wire, _) in &frames {
+                        assert!(wire.len() <= PORTABLE_MAX_FRAME, "{}", wire.len());
+                        sent.extend(receiver.read(wire).messages);
+                    }
+                    assert_eq!(sent, payloads);
+                    assert_eq!(core.codec_body_cap(), 65_506);
                 }
 
                 #[test]

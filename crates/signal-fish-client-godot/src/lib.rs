@@ -20,7 +20,10 @@
 //! growing only the capacity diagnostics. SDK-created peers keep that legacy
 //! outbound default and raise only the inbound buffer; keep game payloads
 //! under ~64 KiB, or construct your own peer with a raised outbound buffer
-//! and wrap it with [`GodotWebSocketTransport::from_peer`].
+//! and wrap it with [`GodotWebSocketTransport::from_peer`]. The frames that
+//! the client makes larger than the payloads you send, compressed
+//! `zstd_stream` bodies and game-data batches, stay below 65,535 bytes even
+//! when the server allows larger payloads.
 //!
 //! # Inbound queue bounds and platform divergence
 //!
@@ -2596,19 +2599,23 @@ mod tests {
         assert_eq!(transport.configured_watermark(), 65_535);
     }
 
-    /// Per-tick batching with the Godot transport: the game sends in
-    /// `_process` and polls once per engine frame, so each frame's binary
-    /// game data leaves as one batch frame.
+    /// A polling client with per-tick batching over the fake Godot backend,
+    /// joined to a room where both members decode both codecs. The server
+    /// sends `protocol_info`. Returns the client and the backend's sent
+    /// frames.
     #[cfg(feature = "game-data-codecs")]
-    #[test]
-    fn per_tick_batching_sends_one_batch_per_engine_frame() {
+    fn per_tick_codec_room(
+        protocol_info: &str,
+    ) -> (
+        signal_fish_client::SignalFishPollingClient<GodotWebSocketTransport>,
+        Rc<RefCell<Vec<TransportFrame>>>,
+    ) {
         use signal_fish_client::protocol::GameDataEncoding;
         use signal_fish_client::{
             GameDataBatching, JoinRoomParams, SignalFishConfig, SignalFishPollingClient,
         };
 
         const AUTHENTICATED: &str = r#"{"type":"Authenticated","data":{"app_name":"test","rate_limits":{"per_minute":60,"per_hour":1000,"per_day":10000}}}"#;
-        const PROTOCOL_INFO: &str = r#"{"type":"ProtocolInfo","data":{"capabilities":["compact_game_data","game_data_codecs"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"],"game_data_codecs":[0,1]}}"#;
         const ROOM_JOINED: &str = r#"{"type":"RoomJoined","data":{"room_id":"00000000-0000-0000-0000-000000005100","room_code":"CODEC","player_id":"00000000-0000-0000-0000-000000005101","game_name":"game","max_players":4,"supports_authority":true,"current_players":[{"id":"00000000-0000-0000-0000-000000005101","name":"local","is_authority":true,"is_ready":false,"connected_at":"2026-01-01T00:00:00Z","epoch":1,"seq":0,"sender_index":0,"game_data_codecs":[0,1],"game_data_format":"message_pack"},{"id":"00000000-0000-0000-0000-000000005102","name":"peer","is_authority":false,"is_ready":false,"connected_at":"2026-01-01T00:00:00Z","epoch":1,"seq":0,"sender_index":1,"game_data_codecs":[0,1],"game_data_format":"message_pack"}],"is_authority":true,"lobby_state":"lobby","ready_players":[],"relay_type":"websocket","current_spectators":[]}}"#;
 
         let mut backend = FakeBackend::new(PeerState::Open);
@@ -2618,7 +2625,7 @@ mod tests {
         let text = |json: &str| Ok((json.as_bytes().to_vec(), true));
         arriving
             .borrow_mut()
-            .extend([text(AUTHENTICATED), text(PROTOCOL_INFO)]);
+            .extend([text(AUTHENTICATED), text(protocol_info)]);
         let transport = GodotWebSocketTransport::from_backend(Box::new(backend));
         let mut config = SignalFishConfig::new("mb_app_test")
             .enable_v3()
@@ -2643,6 +2650,19 @@ mod tests {
             let _ = client.poll();
         }
         assert!(client.current_room_id().is_some());
+        (client, sent)
+    }
+
+    #[cfg(feature = "game-data-codecs")]
+    const CODEC_PROTOCOL_INFO: &str = r#"{"type":"ProtocolInfo","data":{"capabilities":["compact_game_data","game_data_codecs"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"],"game_data_codecs":[0,1]}}"#;
+
+    /// Per-tick batching with the Godot transport: the game sends in
+    /// `_process` and polls once per engine frame, so each frame's binary
+    /// game data leaves as one batch frame.
+    #[cfg(feature = "game-data-codecs")]
+    #[test]
+    fn per_tick_batching_sends_one_batch_per_engine_frame() {
+        let (mut client, sent) = per_tick_codec_room(CODEC_PROTOCOL_INFO);
 
         for frame in 0..3u8 {
             sent.borrow_mut().clear();
@@ -2675,5 +2695,63 @@ mod tests {
             assert!(binary[0].len() < 4 * 60, "{}", binary[0].len());
         }
         assert_eq!(client.stats().game_data_sent, 12);
+    }
+
+    /// Two 40 KiB messages that do not compress never form one batch frame
+    /// larger than Godot's default 65,535-byte outbound buffer, which would
+    /// wait in the send slot for ever and stall the queue behind it. This
+    /// holds with the server's default payload cap and with a raised cap
+    /// (`game_data_limits` of 1 MiB): each message goes in its own frame,
+    /// and the next command still goes out.
+    #[cfg(feature = "game-data-codecs")]
+    #[test]
+    fn large_incompressible_messages_never_stall_the_godot_send_queue() {
+        const RAISED_CAP_PROTOCOL_INFO: &str = r#"{"type":"ProtocolInfo","data":{"capabilities":["compact_game_data","game_data_codecs"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"],"game_data_codecs":[0,1],"game_data_limits":[{"encoding":"message_pack","max_bytes":1048576}]}}"#;
+
+        for protocol_info in [CODEC_PROTOCOL_INFO, RAISED_CAP_PROTOCOL_INFO] {
+            let (mut client, sent) = per_tick_codec_room(protocol_info);
+            sent.borrow_mut().clear();
+            let mut state = 0x2545_f491_u32;
+            let payloads: Vec<Vec<u8>> = (0..2)
+                .map(|_| {
+                    (0..40 * 1024)
+                        .map(|_| {
+                            state ^= state << 13;
+                            state ^= state >> 17;
+                            state ^= state << 5;
+                            state.to_le_bytes()[0]
+                        })
+                        .collect()
+                })
+                .collect();
+            for payload in &payloads {
+                client
+                    .send_binary_game_data(payload.clone())
+                    .expect("the send is admitted");
+            }
+            client.ping().expect("the ping is admitted");
+            // The 64 KiB send budget of a poll takes one 40 KiB frame.
+            for _ in 0..4 {
+                let _ = client.poll();
+            }
+            let sent = sent.borrow();
+            let binary: Vec<&Vec<u8>> = sent
+                .iter()
+                .filter_map(|frame| match frame {
+                    TransportFrame::Binary(bytes) => Some(bytes),
+                    TransportFrame::Text(_) => None,
+                })
+                .collect();
+            assert_eq!(binary.len(), 2, "one frame for each message");
+            for frame in &binary {
+                assert!(frame.len() <= 65_535, "{}", frame.len());
+            }
+            assert!(
+                matches!(sent.last(), Some(TransportFrame::Text(text)) if text.contains("Ping")),
+                "the ping goes out after the game data"
+            );
+            assert_eq!(client.stats().game_data_sent, 2);
+            assert_eq!(client.transport().diagnostics().backend_capacity_hits, 0);
+        }
     }
 }

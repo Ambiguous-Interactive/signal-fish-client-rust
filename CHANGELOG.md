@@ -62,7 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server's `max_outbound_message_size`) is sent uncompressed, an inbound
   batch holds at most 4096 messages, and a codec frame that the transport
   has not taken yet is re-framed when the room changes. A codec send that
-  cannot be framed ends the connection like a transport send failure. (#319)
+  cannot be framed ends the connection like a transport send failure. A
+  reliable payload uses `zstd_stream` only when its stream body is sure to
+  fit the frame: the server's payload cap for the format (64 KiB when
+  `ProtocolInfo` names none), a 65,534-byte frame (the default outbound
+  buffer of Godot's `WebSocketPeer`), and the transport's
+  `max_frame_hint`, each less the margin for the worst-case codec
+  expansion. A larger payload goes as `zstd` when that saves a byte, else
+  uncompressed, so the stream of an incompressible payload near the cap
+  never makes a frame that the server refuses or that the transport cannot
+  send. (#319)
 - The `game-data-codecs` cargo feature (default) builds the codecs in through
   `signal-fish-codec`, which compiles the bundled C zstd. The Godot adapter
   gains a `game-data-codecs` feature (default) that enables it, so Godot
@@ -81,9 +90,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `flush_game_data` on both drivers and the `SignalFishClientApi` trait
   (defaulted for other implementations) flush on demand. The polling client
   flushes a per-tick batch in every `poll()`; the async client needs
-  `flush_game_data()`. A batch stays within the server's payload cap less a
-  codec margin, within the receivers' decoded-size cap, and at 4096 messages
-  or fewer. A `zstd` batch that is not smaller than its messages sent one by
+  `flush_game_data()`. A batch stays within the same codec limit as a
+  `zstd_stream` payload (the server's payload cap, a 65,534-byte frame,
+  and the transport's `max_frame_hint`, less a codec margin), within the
+  receivers' decoded-size cap, and at 4096 messages or fewer, so a batch
+  never stalls Godot's 65,535-byte outbound buffer, even when the server
+  advertises a larger cap. A `zstd` batch that is not smaller than its messages sent one by
   one goes as single frames. `ClientStats::game_data_sent` and the polling
   queue diagnostics count each message of a batch. (#319)
 - `ProtocolInfoPayload::game_data_limits` reads the per-encoding game-data

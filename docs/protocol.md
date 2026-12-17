@@ -421,7 +421,7 @@ pub struct GameDataLimitPayload {
 | `max_protocol_version` | `Option<u16>` | **Protocol v3+.** Highest version this deployment speaks. |
 | `transports` | `Option<Vec<MessageTransport>>` | **Protocol v3+.** Server message transports available to this connection. The only defined value is `websocket` (RFC 6455 text/binary frames). The field must be present on every v3 `ProtocolInfo` (the client rejects a v3 negotiation without it) and every entry must be the `websocket` variant; the client advertises `["relay"]` support for signaling metadata but does not accept a server-side `relay` entry. |
 | `max_outbound_message_size` | `Option<usize>` | **Protocol v3+.** Maximum complete encoded application payload, in bytes, this deployment sends in one WebSocket message. A delivery over this limit is rejected whole and closes that connection with WebSocket close code 1009. Also mirrored into `ClientSnapshot::server_max_outbound_message_size`, and the decoded-size cap of each [codec body](#game-data-codecs-negotiated-v3). |
-| `game_data_limits` | `Option<Vec<GameDataLimitPayload>>` | **Protocol v3+.** Per-encoding game-data payload caps (server #634), present only when the deployment configures `security.max_game_data_bytes`: one `{encoding, max_bytes}` entry for each capped encoding the connection can negotiate. For a binary encoding the cap bounds the payload bytes, the compressed body of a codec frame. [Game-data batching](client.md#game-data-batching) keeps each batch within the entry of the effective format, or within 64 KiB (the server's default frame cap) without one. |
+| `game_data_limits` | `Option<Vec<GameDataLimitPayload>>` | **Protocol v3+.** Per-encoding game-data payload caps (server #634), present only when the deployment configures `security.max_game_data_bytes`: one `{encoding, max_bytes}` entry for each capped encoding the connection can negotiate. For a binary encoding the cap bounds the payload bytes, the compressed body of a codec frame. [Game-data batching](client.md#game-data-batching) and `zstd_stream` keep each codec body within the entry of the effective format, or within 64 KiB (the server's default frame cap) without one, and within a 65,534-byte frame. |
 | `game_data_codecs` | `Option<GameDataCodecSet>` | **Game-data codecs.** The accepted codec ids, present exactly when `capabilities` echoes `game_data_codecs`. Ids this client does not know are skipped; the rest must be a nonempty subset of the ids that `Authenticate.game_data_codecs` requested, or it is a protocol violation. Mirrored into `ClientSnapshot::game_data_codecs`. |
 
 !!! warning "Optional means omitted, not `null`"
@@ -843,6 +843,19 @@ and the deltas: `PlayerJoined`, `PlayerReconnected`, `PlayerLeft`,
   **Inbound**) goes without a codec. Compressed, it could fit the server's
   inbound limit and still decode past every recipient's cap; plain, the
   server applies its own size limit as it does without codecs.
+- A reliable payload above the codec input limit does not use
+  `zstd_stream`: it uses `zstd` when every other member decodes it and the
+  body saves a byte, else no codec, and the next stream frame is a reset.
+  The stream body of an incompressible payload is larger than the payload,
+  and a stream body cannot be discarded once encoded. The limit is the
+  frame's codec body cap less `cap/256 + 128` bytes for the worst-case
+  codec expansion. The codec body cap is the smallest of the server's
+  payload cap for the format (`game_data_limits`, 64 KiB when absent),
+  65,506 bytes (a 65,534-byte frame less 28 bytes of frame overhead; see
+  [Game-data batching](client.md#codec-input-limit)), and the transport's
+  `max_frame_hint` less 28 bytes. The default limit is 65,123 bytes. A
+  `zstd` body is never larger than its payload, so no codec frame passes
+  the server's payload cap where the plain payload would not.
 
 While the transport has not taken a framed codec send (it keeps refusing it
 under backpressure), a change of the codec choice re-frames it: a member
@@ -863,9 +876,8 @@ like a single send. Two or more messages use `zstd_stream` for a reliable
 batch that every other member decodes, else `zstd`; a `zstd` batch that is
 not smaller on the wire than its messages as plain single frames, or a
 batch whose room selects no codec, goes as single frames in order. The
-decoded body stays within the server's payload cap for the format
-(`game_data_limits`, 64 KiB when absent) less `cap/256 + 128` bytes for the
-worst-case codec expansion, and within the receivers' decoded-size cap
+decoded body stays within the codec input limit of a `zstd_stream` payload
+(above), and within the receivers' decoded-size cap
 (`max_outbound_message_size`, 8 MiB when absent). A batch holds at most
 4096 messages. The server gives the frame one `seq` and charges it once.
 

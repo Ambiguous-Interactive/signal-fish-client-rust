@@ -26,12 +26,17 @@
 //!   else `zstd`. A `zstd` batch that would not be smaller on the wire than
 //!   its messages sent one by one, or a room whose selection has no codec
 //!   any more, sends the messages as single frames in order.
-//! - The decoded body stays within the server's payload cap less a margin
-//!   that covers the worst-case codec expansion, so the compressed body is
-//!   never refused as too large, and within the receivers' decoded-size
-//!   cap. A batch holds at most [`GameDataBatchWindow::MAX_MESSAGES`]
-//!   (4096) messages, the most that a receiver splits out. A message too
-//!   large for any batch goes alone, as before.
+//! - The decoded body stays within the frame's codec body cap less a
+//!   margin that covers the worst-case codec expansion, and within the
+//!   receivers' decoded-size cap. The codec body cap is the server's
+//!   payload cap, bounded by a frame of 65,534 bytes (the default outbound
+//!   buffer of Godot's `WebSocketPeer`) or the transport's declared frame
+//!   bound, if smaller. So the server never refuses the batch as too
+//!   large, and every transport can send it. A batch holds at most
+//!   [`GameDataBatchWindow::MAX_MESSAGES`] (4096) messages, the most that
+//!   a receiver splits out. A message too large for any batch goes alone,
+//!   as before. A reliable single send uses `zstd_stream` only within the
+//!   same limit.
 
 use std::time::Duration;
 
@@ -110,8 +115,8 @@ impl GameDataBatchWindow {
     pub const MAX_DELAY: Duration = Duration::from_secs(1);
     /// The smallest accepted [`max_bytes`](Self::max_bytes).
     pub const MIN_BYTES: usize = 64;
-    /// The largest accepted [`max_bytes`](Self::max_bytes). The server's
-    /// payload cap usually bounds a batch first.
+    /// The largest accepted [`max_bytes`](Self::max_bytes). The frame's
+    /// codec body cap (about 64 KiB at most) bounds a batch first.
     pub const MAX_BYTES: usize = 1024 * 1024;
     /// The smallest accepted [`max_messages`](Self::max_messages): a batch
     /// of one message is a single frame.
@@ -128,8 +133,9 @@ impl GameDataBatchWindow {
     ///   Typical values are 5 to 50 ms.
     /// - `max_bytes`: the largest decoded batch body (each message plus its
     ///   varint length), from [`MIN_BYTES`](Self::MIN_BYTES) to
-    ///   [`MAX_BYTES`](Self::MAX_BYTES). The server's payload cap and the
-    ///   receivers' decoded-size cap apply too.
+    ///   [`MAX_BYTES`](Self::MAX_BYTES). The frame's codec body cap (the
+    ///   server's payload cap, and at most about 64 KiB) and the receivers'
+    ///   decoded-size cap apply too.
     /// - `max_messages`: the most messages in one batch, from
     ///   [`MIN_MESSAGES`](Self::MIN_MESSAGES) to
     ///   [`MAX_MESSAGES`](Self::MAX_MESSAGES).
@@ -204,16 +210,46 @@ fn invalid(field: &'static str, problem: String) -> SignalFishError {
 #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
 pub(crate) const DEFAULT_SERVER_PAYLOAD_CAP: usize = 64 * 1024;
 
-/// The largest decoded batch body whose codec body stays within
-/// `server_cap`.
+/// The most bytes that a compact broadcast frame adds to its codec body:
+/// the header byte, a `latest` key varint (at most 5 bytes), the codec
+/// byte, a reset basis varint (at most 5 bytes), and the 16-byte compact
+/// tag that a token-bound connection appends.
+#[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
+pub(crate) const MAX_COMPACT_FRAME_OVERHEAD: usize = 28;
+
+/// The largest frame that every supported transport sends.
+///
+/// Godot's `WebSocketPeer` keeps a 65,535-byte outbound buffer by default
+/// (the Godot adapter keeps that default). It never sends a larger frame,
+/// and a web export refuses a frame of that size too: such a frame waits
+/// in the driver's send slot and stalls every command behind it. A batch
+/// or a stream body can be larger than the messages that the application
+/// sent, so the core keeps those frames within this bound, whatever cap
+/// the server advertises.
+#[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
+pub(crate) const PORTABLE_MAX_FRAME: usize = 65_534;
+
+/// The largest codec body of one frame: the server's payload cap
+/// (`server_cap`), and the frame bound less
+/// [`MAX_COMPACT_FRAME_OVERHEAD`]. The frame bound is
+/// [`PORTABLE_MAX_FRAME`], or the transport's declared frame bound
+/// (`max_frame`, from `Transport::max_frame_hint`) when that is smaller.
+#[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
+pub(crate) fn codec_body_cap(server_cap: usize, max_frame: Option<usize>) -> usize {
+    let frame = max_frame.map_or(PORTABLE_MAX_FRAME, |bound| bound.min(PORTABLE_MAX_FRAME));
+    server_cap.min(frame.saturating_sub(MAX_COMPACT_FRAME_OVERHEAD))
+}
+
+/// The largest codec input, a payload or a decoded batch body, whose codec
+/// body stays within `cap` (see [`codec_body_cap`]).
 ///
 /// A codec body of `n` input bytes is at most about `n + n/256 + 64` bytes
 /// (zstd's compress bound) plus a length varint, or a stream frame header
 /// after a reset. The margin of `cap/256 + 128` bytes covers both, so a
-/// batch is never refused as too large.
+/// batch or a stream body is never too large for the server or the frame.
 #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
-pub(crate) const fn batch_body_limit(server_cap: usize) -> usize {
-    server_cap.saturating_sub((server_cap / 256).saturating_add(128))
+pub(crate) const fn batch_body_limit(cap: usize) -> usize {
+    cap.saturating_sub((cap / 256).saturating_add(128))
 }
 
 // A receiver refuses a batch of more messages than it splits out.
@@ -236,16 +272,17 @@ pub(crate) struct BatchLimits {
 impl BatchLimits {
     /// The limits of `batching`, or `None` when batching is off.
     ///
-    /// The decoded body stays within both caps: the server's payload cap
-    /// less the codec margin (see [`batch_body_limit`]), and `decode_cap`,
-    /// the decoded size that every receiver accepts. A batch never holds
-    /// more than [`GameDataBatchWindow::MAX_MESSAGES`] messages.
+    /// The decoded body stays within both caps: `body_cap`, the frame's
+    /// codec body cap (see [`codec_body_cap`]), less the codec margin (see
+    /// [`batch_body_limit`]), and `decode_cap`, the decoded size that every
+    /// receiver accepts. A batch never holds more than
+    /// [`GameDataBatchWindow::MAX_MESSAGES`] messages.
     pub(crate) fn of(
         batching: GameDataBatching,
-        server_cap: usize,
+        body_cap: usize,
         decode_cap: usize,
     ) -> Option<Self> {
-        let max_body = batch_body_limit(server_cap).min(decode_cap);
+        let max_body = batch_body_limit(body_cap).min(decode_cap);
         match batching {
             GameDataBatching::Off => None,
             GameDataBatching::PerTick => Some(Self {
@@ -426,6 +463,22 @@ mod tests {
             Some(4096)
         );
         assert_eq!(batch_body_limit(100), 0);
+    }
+
+    #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
+    #[test]
+    fn the_codec_body_cap_is_the_smallest_bound() {
+        // The default server cap: the portable frame bound is smaller.
+        assert_eq!(codec_body_cap(65_536, None), 65_534 - 28);
+        // A raised server cap does not raise it.
+        assert_eq!(codec_body_cap(1 << 20, None), 65_506);
+        assert_eq!(codec_body_cap(1 << 20, Some(8 << 20)), 65_506);
+        // A smaller server cap or transport bound wins.
+        assert_eq!(codec_body_cap(2048, None), 2048);
+        assert_eq!(codec_body_cap(65_536, Some(4096)), 4096 - 28);
+        assert_eq!(codec_body_cap(65_536, Some(16)), 0);
+        // The stream and batch input limit of the default cap.
+        assert_eq!(batch_body_limit(codec_body_cap(65_536, None)), 65_123);
     }
 
     #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
