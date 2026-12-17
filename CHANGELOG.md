@@ -70,6 +70,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SignalFishEvent::GameDataCodecResyncRequested { by }` reports that the
   member with room index `by` asked this client to reset its compression
   stream; the client resets on its own. (#319)
+- Opt-in game-data batching (server #2050).
+  `SignalFishConfig::with_game_data_batching` selects
+  `GameDataBatching::Off` (the default), `PerTick`, or
+  `Window(GameDataBatchWindow)`. On a codec connection the client holds
+  binary sends of one class and key and sends them as one compressed batch
+  frame, which receivers split back into one event per message. A send of
+  another class or key, or any other command, flushes the batch first, so
+  the wire keeps the call order. `send_binary_game_data_and_flush` and
+  `flush_game_data` on both drivers and the `SignalFishClientApi` trait
+  (defaulted for other implementations) flush on demand. The polling client
+  flushes a per-tick batch in every `poll()`; the async client needs
+  `flush_game_data()`. A batch stays within the server's payload cap less a
+  codec margin, within the receivers' decoded-size cap, and at 4096 messages
+  or fewer. A `zstd` batch that is not smaller than its messages sent one by
+  one goes as single frames. `ClientStats::game_data_sent` and the polling
+  queue diagnostics count each message of a batch. (#319)
+- `ProtocolInfoPayload::game_data_limits` reads the per-encoding game-data
+  payload caps of server #634 as `GameDataLimitPayload` entries; batching
+  keeps each batch within the cap of the effective format. (#319)
 
 ### Changed
 
@@ -125,6 +144,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ServerMessage` and `SignalFishEvent` add
   `GameDataCodecResyncRequested { by }`. Exhaustive matches must add arms.
   (#319)
+- **Breaking:** `SignalFishConfig` adds the public
+  `game_data_batching: GameDataBatching` field (default `Off`), and
+  `ProtocolInfoPayload` adds
+  `game_data_limits: Option<Vec<GameDataLimitPayload>>`. Struct literals must
+  add them, as `GameDataBatching::Off` and `None`, or build the config with
+  `SignalFishConfig::new`. (#319)
 
 ### Fixed
 

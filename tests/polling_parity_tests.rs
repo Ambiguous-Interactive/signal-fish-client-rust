@@ -1492,6 +1492,7 @@ fn pi_v3_payload() -> ProtocolInfoPayload {
             signal_fish_client::protocol::MessageTransport::Websocket,
         ]),
         max_outbound_message_size: Some(8 * 1024 * 1024),
+        game_data_limits: None,
         game_data_codecs: None,
     }
 }
@@ -7718,13 +7719,18 @@ fn poll_until<T: Transport>(
 fn polling_codec_room(
     options: PollingClientOptions,
 ) -> (SignalFishPollingClient<GatedCodecMock>, GatedCodecMock) {
+    polling_codec_room_with(compact_config(ProtocolViolationPolicy::Quarantine), options)
+}
+
+/// [`polling_codec_room`] with `config`.
+#[cfg(feature = "game-data-codecs")]
+fn polling_codec_room_with(
+    config: SignalFishConfig,
+    options: PollingClientOptions,
+) -> (SignalFishPollingClient<GatedCodecMock>, GatedCodecMock) {
     let prefix = codec_accountability_prefix(uuid::Uuid::from_u128(391));
     let mock = GatedCodecMock::new(&prefix[..2]);
-    let mut client = SignalFishPollingClient::new_with_options(
-        mock.clone(),
-        compact_config(ProtocolViolationPolicy::Quarantine),
-        options,
-    );
+    let mut client = SignalFishPollingClient::new_with_options(mock.clone(), config, options);
     poll_until(&mut client, SignalFishPollingClient::is_authenticated);
     admit_initial_room_operation(&mut client, Some(InitialRoomOperation::JoinPlayer));
     mock.push(prefix[2].clone());
@@ -7907,5 +7913,367 @@ fn a_resync_request_does_not_hide_an_older_queued_command() {
         client.queue_age_stats().current_oldest_queue_age >= std::time::Duration::from_millis(40),
         "{:?}",
         client.queue_age_stats()
+    );
+}
+
+// ── Game-data batching (server issue #2050, client issue #319) ─────────
+
+/// A codec configuration with `batching`.
+#[cfg(feature = "game-data-codecs")]
+fn batching_config(batching: signal_fish_client::GameDataBatching) -> SignalFishConfig {
+    compact_config(ProtocolViolationPolicy::Quarantine).with_game_data_batching(batching)
+}
+
+#[cfg(feature = "game-data-codecs")]
+fn batching_window(delay_ms: u64) -> signal_fish_client::GameDataBatching {
+    signal_fish_client::GameDataBatching::window(
+        std::time::Duration::from_millis(delay_ms),
+        64 * 1024,
+        64,
+    )
+    .unwrap()
+}
+
+/// An async client in the codec room of `codec_accountability_prefix`.
+#[cfg(feature = "game-data-codecs")]
+async fn async_codec_room(
+    config: SignalFishConfig,
+) -> (
+    SignalFishClient,
+    tokio::sync::mpsc::Receiver<SignalFishEvent>,
+    GatedCodecMock,
+) {
+    let prefix = codec_accountability_prefix(uuid::Uuid::from_u128(391));
+    let mock = GatedCodecMock::new(&prefix[..2]);
+    let (mut client, mut events) = SignalFishClient::start(mock.clone(), config);
+    common::wait_for_authentication(&client).await;
+    admit_initial_room_operation(&mut client, Some(InitialRoomOperation::JoinPlayer));
+    mock.push(prefix[2].clone());
+    next_event_of(&mut events, "RoomJoined").await;
+    (client, events, mock)
+}
+
+/// Wait (on the tokio clock) until the transport took `count` binary
+/// frames.
+#[cfg(feature = "game-data-codecs")]
+async fn wait_for_binary_frames(mock: &GatedCodecMock, count: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while binary_frames(&mock.sent).len() < count {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{count} binary frames never reached the transport"));
+}
+
+#[cfg(feature = "game-data-codecs")]
+fn numbered_msgpack(index: u8, len: usize) -> Vec<u8> {
+    let mut payload = repetitive_msgpack(len);
+    payload[1] = index;
+    payload
+}
+
+/// Three reliable sends, two `latest` sends of key 7, a volatile send and
+/// a small reliable send.
+#[cfg(feature = "game-data-codecs")]
+fn batch_sends(client: &mut dyn SignalFishClientApi) -> Vec<Vec<u8>> {
+    let latest = GameDataDelivery::Latest { key: 7 };
+    let sends = [
+        (numbered_msgpack(0, 256), GameDataDelivery::Reliable),
+        (numbered_msgpack(1, 256), GameDataDelivery::Reliable),
+        (numbered_msgpack(2, 256), GameDataDelivery::Reliable),
+        (numbered_msgpack(3, 256), latest),
+        (numbered_msgpack(4, 256), latest),
+        (numbered_msgpack(5, 256), GameDataDelivery::Volatile),
+        (COMPACT_MSGPACK.to_vec(), GameDataDelivery::Reliable),
+    ];
+    for (payload, delivery) in &sends {
+        client
+            .send_binary_game_data_with_delivery(payload.clone(), *delivery)
+            .expect("the send is admitted");
+    }
+    sends.into_iter().map(|(payload, _)| payload).collect()
+}
+
+/// The messages of the client frames of `batch_sends`, in order.
+#[cfg(feature = "game-data-codecs")]
+fn batch_frame_messages(frames: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    use signal_fish_codec::{decode_batch, decode_zstd_body, StreamDecoder};
+
+    let mut stream = StreamDecoder::new().unwrap();
+    let mut messages = Vec::new();
+    for frame in frames {
+        let (decoded, batch) = match frame[..] {
+            [0x84, 0x38, 0x02, ..] => (stream.decode(&frame[3..], true, 1 << 20).unwrap(), true),
+            [0x85, 0x07, 0x08, ..] => (decode_zstd_body(&frame[3..], 1 << 20).unwrap(), true),
+            [0x86, 0x00, ..] => (decode_zstd_body(&frame[2..], 1 << 20).unwrap(), false),
+            [0x04, ..] => (frame[1..].to_vec(), false),
+            _ => panic!("unexpected frame {frame:02x?}"),
+        };
+        if batch {
+            messages.extend(
+                decode_batch(&decoded, 4096)
+                    .unwrap()
+                    .into_iter()
+                    .map(<[u8]>::to_vec),
+            );
+        } else {
+            messages.push(decoded);
+        }
+    }
+    messages
+}
+
+/// Both drivers batch the same sends into the same frames in each mode:
+/// a reliable `zstd_stream` batch, a `zstd` batch of the `latest` key, the
+/// volatile send alone (a class change flushes), and the small send plain.
+/// Per tick, the async client sends at `flush_game_data`, the polling
+/// client at its next `poll`; a window sends the last held send once the
+/// window has passed.
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test]
+async fn batching_modes_have_driver_parity() {
+    use signal_fish_client::GameDataBatching;
+
+    // The window is long enough that a slow runner still polls inside it
+    // after the 5 ms pause below.
+    for batching in [GameDataBatching::PerTick, batching_window(100)] {
+        let window = batching != GameDataBatching::PerTick;
+
+        let (mut polling, polling_mock) =
+            polling_codec_room_with(batching_config(batching), PollingClientOptions::default());
+        let sent = batch_sends(&mut polling);
+        let started = std::time::Instant::now();
+        let _ = polling.poll();
+        if window {
+            // The class changes flushed three frames; the last send waits.
+            assert_eq!(binary_frames(&polling_mock.sent).len(), 3);
+            assert_eq!(polling.polling_stats().current_queue_depth, 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let _ = polling.poll();
+            assert_eq!(binary_frames(&polling_mock.sent).len(), 3);
+            while started.elapsed() < std::time::Duration::from_millis(101) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let _ = polling.poll();
+        }
+        let polling_frames = binary_frames(&polling_mock.sent);
+        assert_eq!(polling_frames.len(), 4, "{batching:?}");
+        assert_eq!(polling.stats().game_data_sent, 7);
+        assert_eq!(polling.polling_stats().current_queue_depth, 0);
+
+        let (mut client, _events, async_mock) = async_codec_room(batching_config(batching)).await;
+        let async_sent = batch_sends(&mut client);
+        let started = tokio::time::Instant::now();
+        // The class changes flush the first three frames at once.
+        wait_for_binary_frames(&async_mock, 3).await;
+        assert_eq!(binary_frames(&async_mock.sent).len(), 3);
+        if !window {
+            // Per tick, the last send waits for the application's flush.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(binary_frames(&async_mock.sent).len(), 3);
+            client.flush_game_data().unwrap();
+        }
+        wait_for_binary_frames(&async_mock, 4).await;
+        if window {
+            assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+        }
+        let async_frames = binary_frames(&async_mock.sent);
+        assert_eq!(async_frames, polling_frames, "{batching:?}");
+        assert_eq!(client.stats().game_data_sent, 7);
+
+        assert_eq!(polling_frames[0][..3], [0x84, 0x38, 0x02]);
+        assert_eq!(polling_frames[1][..3], [0x85, 0x07, 0x08]);
+        assert_eq!(polling_frames[2][..2], [0x86, 0x00]);
+        assert_eq!(polling_frames[3], [0x04, 0x81, 0xa1, 0x78, 0x01]);
+        assert_eq!(batch_frame_messages(&polling_frames), sent);
+        assert_eq!(async_sent, sent);
+        client.shutdown().await;
+    }
+}
+
+/// `send_binary_game_data_and_flush` sends the held batch with it at once,
+/// and `flush_game_data` without held sends queues nothing. Both drivers;
+/// the async client runs on paused time, so its check is exact.
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test(start_paused = true)]
+async fn an_immediate_flush_skips_the_window_on_both_drivers() {
+    let payloads: Vec<Vec<u8>> = (0..3).map(|index| numbered_msgpack(index, 256)).collect();
+    let send = |client: &mut dyn SignalFishClientApi| {
+        client.send_binary_game_data(payloads[0].clone()).unwrap();
+        client.send_binary_game_data(payloads[1].clone()).unwrap();
+        client
+            .send_binary_game_data_and_flush(payloads[2].clone(), GameDataDelivery::Reliable)
+            .unwrap();
+    };
+    let check = |frames: &[Vec<u8>]| {
+        assert_eq!(frames.len(), 1, "{frames:02x?}");
+        assert_eq!(frames[0][..3], [0x84, 0x38, 0x02]);
+        let decoded = signal_fish_codec::StreamDecoder::new()
+            .unwrap()
+            .decode(&frames[0][3..], true, 1 << 20)
+            .unwrap();
+        let messages = signal_fish_codec::decode_batch(&decoded, 4096).unwrap();
+        assert_eq!(
+            messages,
+            [&payloads[0][..], &payloads[1][..], &payloads[2][..]]
+        );
+    };
+
+    let (mut polling, mock) = polling_codec_room_with(
+        batching_config(batching_window(1000)),
+        PollingClientOptions::default(),
+    );
+    polling.flush_game_data().unwrap();
+    assert_eq!(polling.polling_stats().current_queue_depth, 0);
+    send(&mut polling);
+    let _ = polling.poll();
+    check(&binary_frames(&mock.sent));
+    polling.flush_game_data().unwrap();
+    assert_eq!(polling.polling_stats().current_queue_depth, 0);
+
+    let (mut client, _events, mock) =
+        async_codec_room(batching_config(batching_window(1000))).await;
+    let started = tokio::time::Instant::now();
+    send(&mut client);
+    wait_for_binary_frames(&mock, 1).await;
+    // Virtual time moves only by the 1 ms polls of the wait, never to the
+    // end of the 1000 ms window.
+    assert!(started.elapsed() < std::time::Duration::from_millis(1000));
+    check(&binary_frames(&mock.sent));
+    client.shutdown().await;
+}
+
+/// The async client times a batch window on the tokio clock: the batch
+/// goes exactly when virtual time reaches the window's end.
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test(start_paused = true)]
+async fn async_batch_windows_follow_the_tokio_clock() {
+    /// Let the client task run without advancing virtual time (a yield
+    /// keeps the runtime busy, so the paused clock does not auto-advance).
+    async fn settle(mock: &GatedCodecMock) -> usize {
+        for _ in 0..10_000 {
+            if !binary_frames(&mock.sent).is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        binary_frames(&mock.sent).len()
+    }
+
+    let (mut client, _events, mock) = async_codec_room(batching_config(batching_window(20))).await;
+    client
+        .send_binary_game_data(numbered_msgpack(0, 256))
+        .unwrap();
+    client
+        .send_binary_game_data(numbered_msgpack(1, 256))
+        .unwrap();
+    assert_eq!(settle(&mock).await, 0, "the window holds the batch");
+    tokio::time::advance(std::time::Duration::from_millis(19)).await;
+    assert_eq!(settle(&mock).await, 0, "no batch before the window ends");
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    assert_eq!(settle(&mock).await, 1, "the batch at the window's end");
+    assert_eq!(binary_frames(&mock.sent)[0][..3], [0x84, 0x38, 0x02]);
+    assert_eq!(client.stats().game_data_sent, 2);
+    client.shutdown().await;
+}
+
+/// The polling client counts held messages as queued work: in its queue
+/// depth and age, and as abandoned commands when a close drops them.
+#[cfg(feature = "game-data-codecs")]
+#[test]
+fn held_messages_are_client_owned_polling_work() {
+    let (mut client, mock) = polling_codec_room_with(
+        batching_config(batching_window(1000)),
+        PollingClientOptions::default(),
+    );
+    for index in 0..3 {
+        client
+            .send_binary_game_data(numbered_msgpack(index, 256))
+            .unwrap();
+    }
+    let _ = client.poll();
+    assert!(binary_frames(&mock.sent).is_empty());
+    assert_eq!(client.polling_stats().current_queue_depth, 3);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let _ = client.poll();
+    assert!(
+        client.queue_age_stats().current_oldest_queue_age >= std::time::Duration::from_millis(20)
+    );
+    let abandoned = client.polling_stats().abandoned_commands;
+    client.close();
+    assert_eq!(client.polling_stats().abandoned_commands, abandoned + 3);
+    assert_eq!(client.polling_stats().current_queue_depth, 0);
+    assert!(binary_frames(&mock.sent).is_empty());
+}
+
+/// A flushing `close()` re-frames a pending batch frame whose room view
+/// changed after its last framing: after a join of a member without
+/// codecs, no codec carries the batch, so its messages go plain, in order.
+#[cfg(feature = "game-data-codecs")]
+#[test]
+fn a_flushing_close_reframes_a_pending_batch_for_the_room_of_the_close() {
+    use signal_fish_client::polling_client::PollingClosePolicy;
+
+    let (mut client, mock) = polling_codec_room_with(
+        batching_config(signal_fish_client::GameDataBatching::PerTick),
+        PollingClientOptions {
+            close_policy: PollingClosePolicy::Flush,
+            ..PollingClientOptions::default()
+        },
+    );
+    mock.block();
+    let payloads: Vec<Vec<u8>> = (0..3).map(|index| numbered_msgpack(index, 256)).collect();
+    for payload in &payloads {
+        client.send_binary_game_data(payload.clone()).unwrap();
+    }
+    let _ = client.poll();
+    assert!(mock.refused() > 0, "the transport refused the batch");
+    // This poll retries the batch first, then reads the join.
+    mock.push(plain_member_joined());
+    let _ = client.poll();
+    client.close();
+    mock.release();
+    poll_until(&mut client, |_| binary_frames(&mock.sent).len() >= 3);
+    let plain: Vec<Vec<u8>> = payloads
+        .iter()
+        .map(|payload| [&[0x04][..], payload].concat())
+        .collect();
+    assert_eq!(binary_frames(&mock.sent), plain);
+    assert_eq!(client.stats().game_data_sent, 3);
+}
+
+/// `close()` with the flush policy sends the held batch, with the sends
+/// still queued behind it, as codec frames of the closing connection.
+#[cfg(feature = "game-data-codecs")]
+#[test]
+fn a_flushing_close_sends_the_held_batch() {
+    use signal_fish_client::polling_client::PollingClosePolicy;
+
+    let (mut client, mock) = polling_codec_room_with(
+        batching_config(batching_window(1000)),
+        PollingClientOptions {
+            close_policy: PollingClosePolicy::Flush,
+            ..PollingClientOptions::default()
+        },
+    );
+    let payloads: Vec<Vec<u8>> = (0..3).map(|index| numbered_msgpack(index, 256)).collect();
+    client.send_binary_game_data(payloads[0].clone()).unwrap();
+    client.send_binary_game_data(payloads[1].clone()).unwrap();
+    let _ = client.poll();
+    client.send_binary_game_data(payloads[2].clone()).unwrap();
+    assert!(binary_frames(&mock.sent).is_empty());
+    client.close();
+    poll_until(&mut client, |_| !binary_frames(&mock.sent).is_empty());
+    let frames = binary_frames(&mock.sent);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0][..3], [0x84, 0x38, 0x02]);
+    let decoded = signal_fish_codec::StreamDecoder::new()
+        .unwrap()
+        .decode(&frames[0][3..], true, 1 << 20)
+        .unwrap();
+    assert_eq!(
+        signal_fish_codec::decode_batch(&decoded, 4096).unwrap(),
+        [&payloads[0][..], &payloads[1][..], &payloads[2][..]]
     );
 }

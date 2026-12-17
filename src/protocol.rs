@@ -702,6 +702,22 @@ pub struct ProtocolInfoPayload {
         deserialize_with = "deserialize_present_optional"
     )]
     pub max_outbound_message_size: Option<usize>,
+    /// Per-encoding game-data payload caps of this deployment (protocol v3+
+    /// only, server issue #634).
+    ///
+    /// Present only when the deployment configures
+    /// `security.max_game_data_bytes`, and only for encodings that the
+    /// connection can negotiate. Without an entry for a binary encoding the
+    /// server applies its frame cap (`security.max_message_size`, 64 KiB by
+    /// default), which `ProtocolInfo` does not advertise. A codec frame's
+    /// cap applies to its compressed body; game-data batching keeps each
+    /// batch below it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_optional"
+    )]
+    pub game_data_limits: Option<Vec<GameDataLimitPayload>>,
     /// The codecs that the server accepts from this connection (server
     /// issue #2057). Present only when `capabilities` echoes
     /// [`GAME_DATA_CODECS_CAPABILITY`]; the client uses only these codecs.
@@ -742,6 +758,20 @@ pub struct PlayerNameRulesPayload {
     /// Additional allowed characters as a free-form string, when advertised.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub additional_allowed_characters: Option<String>,
+}
+
+/// One per-encoding game-data payload cap in
+/// [`ProtocolInfoPayload::game_data_limits`] (server issue #634).
+///
+/// `max_bytes` bounds the sender-controlled payload bytes in the encoding's
+/// own measure: raw bytes for binary encodings (the compressed body of a
+/// codec frame), canonical JSON bytes for the `json` text lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameDataLimitPayload {
+    /// The encoding that the cap applies to.
+    pub encoding: GameDataEncoding,
+    /// The largest accepted payload, in bytes.
+    pub max_bytes: usize,
 }
 
 /// A STUN/TURN server for WebRTC ICE negotiation (protocol v3).

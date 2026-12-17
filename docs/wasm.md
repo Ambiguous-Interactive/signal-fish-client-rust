@@ -501,6 +501,8 @@ until v3 is negotiated. Room commands additionally fail fast with
 | `send_game_data_with_delivery(data, delivery)` | `fn send_game_data_with_delivery(&mut self, data: serde_json::Value, delivery: GameDataDelivery) -> Result<()>` | Send JSON game data with an explicit delivery policy; `Latest` and `Volatile` require v3. |
 | `send_binary_game_data(payload)` | `fn send_binary_game_data(&mut self, payload: Vec<u8>) -> Result<()>` | Queue an opaque protocol-v3 binary game-data payload. |
 | `send_binary_game_data_with_delivery(payload, delivery)` | `fn send_binary_game_data_with_delivery(&mut self, payload: Vec<u8>, delivery: GameDataDelivery) -> Result<()>` | Queue binary game data with a delivery class; `Latest` and `Volatile` need compact game data. |
+| `send_binary_game_data_and_flush(payload, delivery)` | `fn send_binary_game_data_and_flush(&mut self, payload: Vec<u8>, delivery: GameDataDelivery) -> Result<()>` | Queue binary game data and flush the held game-data batch with it. |
+| `flush_game_data()` | `fn flush_game_data(&mut self) -> Result<()>` | Flush the held game-data batch at the next `poll()`. |
 | `request_authority(flag)` | `fn request_authority(&mut self, become_authority: bool) -> Result<()>` | Request or relinquish authority. |
 | `provide_connection_info(info)` | `fn provide_connection_info(&mut self, info: ConnectionInfo) -> Result<()>` | Provide P2P connection info. |
 | `reconnect(player_id, room_id, auth_token)` | `fn reconnect(&mut self, player_id: PlayerId, room_id: RoomId, auth_token: String) -> Result<()>` | Reconnect to a room after disconnection. |

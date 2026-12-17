@@ -51,8 +51,10 @@
 //!   A sender incarnation has at most one recovery at a time. An ended
 //!   incarnation starts no recovery, while a healthy decoder still decodes
 //!   its trailing frames.
-//! - **Batches.** An inbound batch holds at most `MAX_BATCH_MESSAGES`
-//!   messages; a larger one does not decode.
+//! - **Batches.** A batch holds at most `MAX_BATCH_MESSAGES` messages, and
+//!   its decoded body stays within the decoded-size cap: a larger inbound
+//!   batch does not decode, and the client never sends one (see
+//!   `game_data_batching`).
 //!
 //! Without the `game-data-codecs` cargo feature the client never requests
 //! the capability, so the state stays inert; its encode and decode paths
@@ -62,7 +64,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "game-data-codecs")]
-use signal_fish_codec::{decode_batch, StreamDecoder, StreamEncoder, ZstdDecoder, ZstdEncoder};
+use signal_fish_codec::{
+    decode_batch, encode_batch, StreamDecoder, StreamEncoder, ZstdDecoder, ZstdEncoder,
+};
 
 use crate::client::GameDataDelivery;
 use crate::protocol::compact::{CompactCodecSection, GameDataCodec};
@@ -91,7 +95,6 @@ pub(crate) const DEFAULT_DECODE_CAP: usize = 8 * 1024 * 1024;
 /// undecodable frame (`DecodeFailed`), refused before its messages are
 /// split out: a body of empty messages holds one message per byte. Senders
 /// keep their batches at or below it.
-#[cfg(feature = "game-data-codecs")]
 pub(crate) const MAX_BATCH_MESSAGES: usize = 4096;
 
 /// The codec ids that this client requests in `Authenticate`.
@@ -481,6 +484,37 @@ impl GameDataCodecs {
         self.resync_basis.map_or(known, |by| known.max(by))
     }
 
+    /// The codec that the room selects for a broadcast of `delivery`, if
+    /// any: `zstd_stream` for a reliable send when every other member
+    /// decodes it, else `zstd` when every other member decodes that.
+    pub(crate) fn select(
+        &self,
+        format: GameDataEncoding,
+        delivery: GameDataDelivery,
+    ) -> Option<GameDataCodec> {
+        if !self.negotiated() {
+            return None;
+        }
+        if delivery == GameDataDelivery::Reliable
+            && self.accepted.contains(GameDataCodec::ZstdStream)
+            && self.view.all_decode(GameDataCodec::ZstdStream, format)
+        {
+            return Some(GameDataCodec::ZstdStream);
+        }
+        (self.accepted.contains(GameDataCodec::Zstd)
+            && self.view.all_decode(GameDataCodec::Zstd, format))
+        .then_some(GameDataCodec::Zstd)
+    }
+
+    /// A reliable send that cannot use the stream pauses it: when the
+    /// selection returns to the stream, the first stream frame resets, so
+    /// members that joined meanwhile decode it.
+    fn note_selection(&mut self, delivery: GameDataDelivery, codec: Option<GameDataCodec>) {
+        if delivery == GameDataDelivery::Reliable && codec != Some(GameDataCodec::ZstdStream) {
+            self.stream_needs_reset = true;
+        }
+    }
+
     /// Choose and apply a codec for one outbound broadcast payload.
     ///
     /// `Ok(None)` sends the payload without a codec. Once this returns a
@@ -499,31 +533,72 @@ impl GameDataCodecs {
         delivery: GameDataDelivery,
         decoded_cap: usize,
     ) -> Result<Option<EncodedBody>, String> {
-        if !self.negotiated() || payload.len() > decoded_cap {
+        if payload.len() > decoded_cap {
             return Ok(None);
         }
-        let reliable = delivery == GameDataDelivery::Reliable;
-        let stream = self.accepted.contains(GameDataCodec::ZstdStream)
-            && self.view.all_decode(GameDataCodec::ZstdStream, format);
-        if reliable && !stream {
-            // The stream pauses: when the selection returns to it, the first
-            // stream frame resets, so members that joined meanwhile decode
-            // it.
-            self.stream_needs_reset = true;
-        }
-        if reliable && stream {
-            if payload.len() < MIN_STREAM_PAYLOAD {
-                return Ok(None);
+        let codec = self.select(format, delivery);
+        self.note_selection(delivery, codec);
+        match codec {
+            Some(GameDataCodec::ZstdStream) if payload.len() >= MIN_STREAM_PAYLOAD => {
+                self.encode_stream(payload).map(Some)
             }
-            return self.encode_stream(payload).map(Some);
+            Some(GameDataCodec::Zstd) if payload.len() >= MIN_ZSTD_PAYLOAD => {
+                let body = self.encode_zstd(payload)?;
+                // The codec byte counts too: a body that does not save a
+                // byte goes without a codec.
+                if body.len() >= payload.len().saturating_sub(1) {
+                    return Ok(None);
+                }
+                Ok(Some(EncodedBody {
+                    section: CompactCodecSection::new(GameDataCodec::Zstd),
+                    body,
+                }))
+            }
+            _ => Ok(None),
         }
-        if self.accepted.contains(GameDataCodec::Zstd)
-            && payload.len() >= MIN_ZSTD_PAYLOAD
-            && self.view.all_decode(GameDataCodec::Zstd, format)
-        {
-            return self.encode_zstd(payload);
+    }
+
+    /// Choose and apply a codec for one outbound batch of two or more
+    /// messages: the batch framing of `messages`, compressed as one body,
+    /// with the batch bit set.
+    ///
+    /// `Ok(None)` when the room selects no codec, or when the batch breaks
+    /// a receiver's limit: more than [`MAX_BATCH_MESSAGES`] messages, or a
+    /// decoded body above `decoded_cap`. The caller then sends the messages
+    /// as single frames (the core never builds such a batch). A `zstd` body
+    /// comes back whatever its size, so the caller can weigh it against the
+    /// single frames; once this returns a `zstd_stream` body, the caller
+    /// must send it.
+    pub(crate) fn encode_batch(
+        &mut self,
+        format: GameDataEncoding,
+        messages: &[Vec<u8>],
+        delivery: GameDataDelivery,
+        decoded_cap: usize,
+    ) -> Result<Option<EncodedBody>, String> {
+        if messages.len() > MAX_BATCH_MESSAGES {
+            return Ok(None);
         }
-        Ok(None)
+        let body = batch_body(messages)?;
+        if body.len() > decoded_cap {
+            return Ok(None);
+        }
+        let codec = self.select(format, delivery);
+        self.note_selection(delivery, codec);
+        let Some(codec) = codec else {
+            return Ok(None);
+        };
+        let encoded = match codec {
+            GameDataCodec::ZstdStream => self.encode_stream(&body)?,
+            GameDataCodec::Zstd => EncodedBody {
+                section: CompactCodecSection::new(GameDataCodec::Zstd),
+                body: self.encode_zstd(&body)?,
+            },
+        };
+        Ok(Some(EncodedBody {
+            section: encoded.section.batched(),
+            body: encoded.body,
+        }))
     }
 
     #[cfg(feature = "game-data-codecs")]
@@ -566,25 +641,16 @@ impl GameDataCodecs {
     }
 
     #[cfg(feature = "game-data-codecs")]
-    fn encode_zstd(&mut self, payload: &[u8]) -> Result<Option<EncodedBody>, String> {
+    fn encode_zstd(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let encoder = match &mut self.zstd_encoder {
             Some(encoder) => encoder,
             slot @ None => slot.insert(ZstdEncoder::new().map_err(|error| error.to_string())?),
         };
-        let body = encoder.encode(payload).map_err(|error| error.to_string())?;
-        // The codec byte counts too: a body that does not save a byte goes
-        // without a codec.
-        if body.len() >= payload.len().saturating_sub(1) {
-            return Ok(None);
-        }
-        Ok(Some(EncodedBody {
-            section: CompactCodecSection::new(GameDataCodec::Zstd),
-            body,
-        }))
+        encoder.encode(payload).map_err(|error| error.to_string())
     }
 
     #[cfg(not(feature = "game-data-codecs"))]
-    fn encode_zstd(&mut self, _payload: &[u8]) -> Result<Option<EncodedBody>, String> {
+    fn encode_zstd(&mut self, _payload: &[u8]) -> Result<Vec<u8>, String> {
         Err("game-data codecs are not built in".into())
     }
 
@@ -811,6 +877,17 @@ fn decode_stream_body(
     _reset: bool,
     _cap: usize,
 ) -> Result<Vec<u8>, String> {
+    Err("game-data codecs are not built in".into())
+}
+
+/// The batch framing of `messages`: each one's varint length, then itself.
+#[cfg(feature = "game-data-codecs")]
+fn batch_body(messages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    encode_batch(messages).map_err(|error| error.to_string())
+}
+
+#[cfg(not(feature = "game-data-codecs"))]
+fn batch_body(_messages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     Err("game-data codecs are not built in".into())
 }
 
@@ -1431,5 +1508,46 @@ mod tests {
                 DecodedBody::Messages(vec![payload])
             );
         }
+    }
+    #[test]
+    fn a_batch_past_a_receiver_limit_never_forms() {
+        let mut codecs = room(&[player(2, 1, Some(&[0, 1]))], &[]);
+        let messages = vec![repetitive(100); 3];
+        // Three messages of 100 bytes take 303 bytes in a batch body.
+        assert!(codecs
+            .encode_batch(MSGPACK, &messages, RELIABLE, 302)
+            .unwrap()
+            .is_none());
+        let encoded = codecs
+            .encode_batch(MSGPACK, &messages, RELIABLE, 303)
+            .unwrap()
+            .expect("a batch at the cap forms");
+        assert_eq!(
+            encoded.section,
+            CompactCodecSection::reset(GameDataCodec::ZstdStream, 1).batched()
+        );
+        let mut receiver = GameDataCodecs::default();
+        receiver.negotiate(CodecSet::from_ids(&REQUESTED_CODEC_IDS));
+        receiver.enter_room(
+            id(2),
+            &[player(2, 1, Some(&[0, 1])), player(OWN, 0, Some(&[0, 1]))],
+            &[],
+        );
+        assert_eq!(
+            receiver.decode(0, 1, encoded.section, &encoded.body, 303),
+            DecodedBody::Messages(messages)
+        );
+
+        let mut codecs = room(&[player(2, 1, Some(&[0, 1]))], &[]);
+        let at_bound = vec![vec![7u8]; MAX_BATCH_MESSAGES];
+        assert!(codecs
+            .encode_batch(MSGPACK, &at_bound, VOLATILE, DEFAULT_DECODE_CAP)
+            .unwrap()
+            .is_some());
+        let past_bound = vec![vec![7u8]; MAX_BATCH_MESSAGES + 1];
+        assert!(codecs
+            .encode_batch(MSGPACK, &past_bound, VOLATILE, DEFAULT_DECODE_CAP)
+            .unwrap()
+            .is_none());
     }
 }

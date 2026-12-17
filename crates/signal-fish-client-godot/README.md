@@ -33,6 +33,13 @@ compressed with zstd, also in web exports (the zstd C library builds with the
 Emscripten SDK's `emcc`). Depend on the adapter with `default-features = false`
 to build without it.
 
+With codecs, the game can also batch its binary game data per engine frame:
+`SignalFishConfig::with_game_data_batching(GameDataBatching::PerTick)` holds
+the binary sends of a frame and sends them as one compressed frame at the
+next `poll()`. Because the polling client sends only in `poll()`, this adds
+no delay when the game polls once per `_process`. See
+[Game-data batching](https://Ambiguous-Interactive.github.io/signal-fish-client-rust/client/#game-data-batching).
+
 ## Quick start
 
 Drive the polling client from a Node's `_process` callback:

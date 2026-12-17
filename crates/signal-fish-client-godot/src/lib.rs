@@ -1038,6 +1038,10 @@ mod tests {
 
     use super::*;
 
+    /// A packet as `receive_packet` hands it out: bytes and whether it was
+    /// text, or an error.
+    type FakePacket = Result<(Vec<u8>, bool), String>;
+
     #[derive(Debug)]
     struct FakeBackend {
         states: VecDeque<PeerState>,
@@ -1067,6 +1071,9 @@ mod tests {
         /// `onmessage` until the close event). `close()` clears the queue
         /// first, then hands these over.
         inbound_after_close: VecDeque<Result<(Vec<u8>, bool), String>>,
+        /// Packets that reach the peer at its next `poll()`, for tests that
+        /// script the server after the transport owns the backend.
+        arriving: Rc<RefCell<VecDeque<FakePacket>>>,
     }
 
     impl FakeBackend {
@@ -1094,6 +1101,7 @@ mod tests {
                 connect_error: None,
                 capacity_refusals: 0,
                 inbound_after_close: VecDeque::new(),
+                arriving: Rc::new(RefCell::new(VecDeque::new())),
             }
         }
     }
@@ -1118,6 +1126,7 @@ mod tests {
             if let Some(state) = self.states.pop_front() {
                 self.state = state;
             }
+            self.packets.extend(self.arriving.borrow_mut().drain(..));
             if let Some(buffered) = self.buffered_after_poll.pop_front() {
                 self.buffered = buffered;
             }
@@ -2585,5 +2594,86 @@ mod tests {
         );
         transport.begin_poll_cycle();
         assert_eq!(transport.configured_watermark(), 65_535);
+    }
+
+    /// Per-tick batching with the Godot transport: the game sends in
+    /// `_process` and polls once per engine frame, so each frame's binary
+    /// game data leaves as one batch frame.
+    #[cfg(feature = "game-data-codecs")]
+    #[test]
+    fn per_tick_batching_sends_one_batch_per_engine_frame() {
+        use signal_fish_client::protocol::GameDataEncoding;
+        use signal_fish_client::{
+            GameDataBatching, JoinRoomParams, SignalFishConfig, SignalFishPollingClient,
+        };
+
+        const AUTHENTICATED: &str = r#"{"type":"Authenticated","data":{"app_name":"test","rate_limits":{"per_minute":60,"per_hour":1000,"per_day":10000}}}"#;
+        const PROTOCOL_INFO: &str = r#"{"type":"ProtocolInfo","data":{"capabilities":["compact_game_data","game_data_codecs"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"],"game_data_codecs":[0,1]}}"#;
+        const ROOM_JOINED: &str = r#"{"type":"RoomJoined","data":{"room_id":"00000000-0000-0000-0000-000000005100","room_code":"CODEC","player_id":"00000000-0000-0000-0000-000000005101","game_name":"game","max_players":4,"supports_authority":true,"current_players":[{"id":"00000000-0000-0000-0000-000000005101","name":"local","is_authority":true,"is_ready":false,"connected_at":"2026-01-01T00:00:00Z","epoch":1,"seq":0,"sender_index":0,"game_data_codecs":[0,1],"game_data_format":"message_pack"},{"id":"00000000-0000-0000-0000-000000005102","name":"peer","is_authority":false,"is_ready":false,"connected_at":"2026-01-01T00:00:00Z","epoch":1,"seq":0,"sender_index":1,"game_data_codecs":[0,1],"game_data_format":"message_pack"}],"is_authority":true,"lobby_state":"lobby","ready_players":[],"relay_type":"websocket","current_spectators":[]}}"#;
+
+        let mut backend = FakeBackend::new(PeerState::Open);
+        backend.drain_immediately_on_send = true;
+        let arriving = Rc::clone(&backend.arriving);
+        let sent = Rc::clone(&backend.sent);
+        let text = |json: &str| Ok((json.as_bytes().to_vec(), true));
+        arriving
+            .borrow_mut()
+            .extend([text(AUTHENTICATED), text(PROTOCOL_INFO)]);
+        let transport = GodotWebSocketTransport::from_backend(Box::new(backend));
+        let mut config = SignalFishConfig::new("mb_app_test")
+            .enable_v3()
+            .enable_compact_game_data()
+            .with_game_data_batching(GameDataBatching::PerTick);
+        config.game_data_format = Some(GameDataEncoding::MessagePack);
+        let mut client = SignalFishPollingClient::new(transport, config);
+        for _ in 0..8 {
+            if client.is_authenticated() {
+                break;
+            }
+            let _ = client.poll();
+        }
+        client
+            .join_room(JoinRoomParams::new("game", "local"))
+            .expect("the join is admitted");
+        arriving.borrow_mut().push_back(text(ROOM_JOINED));
+        for _ in 0..8 {
+            if client.current_room_id().is_some() {
+                break;
+            }
+            let _ = client.poll();
+        }
+        assert!(client.current_room_id().is_some());
+
+        for frame in 0..3u8 {
+            sent.borrow_mut().clear();
+            for input in 0..4u8 {
+                let mut payload = vec![0x82, 0xa1, 0x66, frame, 0xa1, 0x69, input];
+                payload.resize(60, 0x00);
+                client
+                    .send_binary_game_data(payload)
+                    .expect("the send is admitted");
+            }
+            // The engine frame ends: one poll, one batch frame.
+            let _ = client.poll();
+            let binary: Vec<Vec<u8>> = sent
+                .borrow()
+                .iter()
+                .filter_map(|frame| match frame {
+                    TransportFrame::Binary(bytes) => Some(bytes.clone()),
+                    TransportFrame::Text(_) => None,
+                })
+                .collect();
+            assert_eq!(binary.len(), 1, "frame {frame}: {binary:02x?}");
+            // A reliable `zstd_stream` batch: a reset (basis 1) first, then
+            // continuations.
+            let expected: &[u8] = if frame == 0 {
+                &[0x84, 0x38, 0x01]
+            } else {
+                &[0x84, 0x28]
+            };
+            assert!(binary[0].starts_with(expected), "{:02x?}", binary[0]);
+            assert!(binary[0].len() < 4 * 60, "{}", binary[0].len());
+        }
+        assert_eq!(client.stats().game_data_sent, 12);
     }
 }

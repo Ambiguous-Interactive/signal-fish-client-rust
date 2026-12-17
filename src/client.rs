@@ -93,7 +93,7 @@ use tracing::{debug, error, warn};
 
 #[cfg(feature = "tokio-runtime")]
 use crate::client_core::{
-    serialize_client_message, ClientCore, ClientOperation, CoreCommand as ClientCommand,
+    serialize_client_message, ClientCore, ClientOperation, CoreCommand as ClientCommand, Outbound,
     SignalGeneration, StagedCodecSend,
 };
 #[cfg(feature = "tokio-runtime")]
@@ -361,6 +361,17 @@ pub struct SignalFishConfig {
     /// codecs off with
     /// [`disable_game_data_codecs`](Self::disable_game_data_codecs).
     pub game_data_codecs: bool,
+    /// Batch binary game data (server issue #2050).
+    ///
+    /// [`GameDataBatching::Off`](crate::GameDataBatching::Off) by default:
+    /// every message is its own frame. The other modes hold binary game
+    /// data and send several messages in one compact frame, trading delay
+    /// for bytes, frames and rate-limit charges. They take effect only on a
+    /// connection that negotiated game-data codecs (see
+    /// [`game_data_codecs`](Self::game_data_codecs)), because a batch needs
+    /// a codec. Set it with
+    /// [`with_game_data_batching`](Self::with_game_data_batching).
+    pub game_data_batching: crate::GameDataBatching,
 }
 
 impl std::fmt::Debug for SignalFishConfig {
@@ -393,6 +404,7 @@ impl std::fmt::Debug for SignalFishConfig {
             )
             .field("compact_game_data", &self.compact_game_data)
             .field("game_data_codecs", &self.game_data_codecs)
+            .field("game_data_batching", &self.game_data_batching)
             .finish()
     }
 }
@@ -415,6 +427,7 @@ impl PartialEq for SignalFishConfig {
             && self.connect_token == other.connect_token
             && self.compact_game_data == other.compact_game_data
             && self.game_data_codecs == other.game_data_codecs
+            && self.game_data_batching == other.game_data_batching
     }
 }
 
@@ -486,6 +499,7 @@ impl SignalFishConfig {
             connect_token: None,
             compact_game_data: false,
             game_data_codecs: true,
+            game_data_batching: crate::GameDataBatching::Off,
         }
     }
 
@@ -608,6 +622,40 @@ impl SignalFishConfig {
     #[must_use]
     pub fn disable_game_data_codecs(mut self) -> Self {
         self.game_data_codecs = false;
+        self
+    }
+
+    /// Batch binary game data (server issue #2050).
+    ///
+    /// Batching holds binary game-data sends and sends several messages in
+    /// one compact frame: one header, one compressed body and one WebSocket
+    /// frame, charged once against the server's rate limits. Receivers get
+    /// each message as its own event. It takes effect on a compact
+    /// connection with game-data codecs (see
+    /// [`enable_compact_game_data`](Self::enable_compact_game_data)); JSON
+    /// game data and other connections are never batched. Held messages
+    /// wait, so the default is [`GameDataBatching::Off`](crate::GameDataBatching::Off).
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use signal_fish_client::{GameDataBatching, SignalFishConfig};
+    ///
+    /// let per_tick = SignalFishConfig::new("mb_app_abc123")
+    ///     .enable_v3()
+    ///     .enable_compact_game_data()
+    ///     .with_game_data_batching(GameDataBatching::PerTick);
+    ///
+    /// let window = GameDataBatching::window(Duration::from_millis(20), 16 * 1024, 64)
+    ///     .expect("a valid window");
+    /// let windowed = SignalFishConfig::new("mb_app_abc123")
+    ///     .enable_v3()
+    ///     .enable_compact_game_data()
+    ///     .with_game_data_batching(window);
+    /// # let _ = (per_tick, windowed);
+    /// ```
+    #[must_use]
+    pub fn with_game_data_batching(mut self, batching: crate::GameDataBatching) -> Self {
+        self.game_data_batching = batching;
         self
     }
 
@@ -1293,7 +1341,12 @@ pub struct ClientStats {
     /// Counted at the ownership-transfer boundary: the first
     /// [`Transport::poll_send`] call that takes the frame from the client. A
     /// later backend completion error does not undo that transfer, and this
-    /// counter does not imply peer or server delivery.
+    /// counter does not imply peer or server delivery. A
+    /// [game-data batch](crate::GameDataBatching) frame counts each of its
+    /// messages; on a transport that publishes diagnostics, such as the
+    /// Godot adapter,
+    /// [`accepted_frames`](crate::TransportDiagnostics::accepted_frames)
+    /// counts frames.
     pub game_data_sent: u64,
     /// `GameData`/`GameDataBinary` messages received from the server.
     ///
@@ -1558,6 +1611,7 @@ impl SignalFishClient {
             config.requested_capabilities(),
         );
         core.set_max_inbound_frame(transport.max_frame_hint());
+        core.set_game_data_batching(config.game_data_batching);
         if config.reconnect_policy.is_some() {
             // Opt-in retention: the player-room reconnection context
             // survives a terminal disconnect so the policy can issue the
@@ -1851,6 +1905,63 @@ impl SignalFishClient {
         delivery: GameDataDelivery,
     ) -> Result<()> {
         self.send_operation(ClientOperation::Binary(payload, delivery))
+    }
+
+    /// Send binary game data and flush the held game-data batch right after
+    /// it.
+    ///
+    /// With [`GameDataBatching`](crate::GameDataBatching) off, or on a
+    /// connection without game-data codecs, this is
+    /// [`send_binary_game_data_with_delivery`](Self::send_binary_game_data_with_delivery).
+    /// Otherwise the message joins the held batch, and the batch goes out
+    /// at once instead of waiting for its tick or window: use it for a
+    /// message that must not wait. The messages held before it go in the
+    /// same flush, so the send order stays the same.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_binary_game_data_with_delivery`](Self::send_binary_game_data_with_delivery).
+    pub fn send_binary_game_data_and_flush(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        self.send_operation_flushing(ClientOperation::Binary(payload, delivery), true)
+    }
+
+    /// Send the held game-data batch now.
+    ///
+    /// With [`GameDataBatching::PerTick`](crate::GameDataBatching::PerTick),
+    /// call it at the end of each tick: this client has no tick of its own.
+    /// The flush request is queued behind the sends before it and flushes
+    /// exactly those, so it never reorders anything. It returns `Ok(())`
+    /// without queuing anything when no send that batching may hold was
+    /// queued since the last flush request (batching off included).
+    ///
+    /// # Errors
+    ///
+    /// [`SignalFishError::SendBufferFull`] when the command queue is full
+    /// (the held messages then wait for the next flush trigger), or
+    /// [`SignalFishError::NotConnected`] after the transport loop ended.
+    pub fn flush_game_data(&mut self) -> Result<()> {
+        let mut core = lock_core(&self.state);
+        if !core.wants_game_data_flush() {
+            return Ok(());
+        }
+        let command = ClientCommand::FlushGameData;
+        let note = command.batch_note();
+        let result = match self.cmd_tx.try_send(command) {
+            Ok(()) => {
+                core.note_queued(note);
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => Err(SignalFishError::SendBufferFull {
+                capacity: self.cmd_tx.max_capacity(),
+            }),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SignalFishError::NotConnected),
+        };
+        drop(core);
+        result
     }
 
     /// Waiting binary send that paces on command-queue capacity.
@@ -2447,14 +2558,25 @@ impl SignalFishClient {
     // ── Internal helpers ────────────────────────────────────────────
 
     fn send_operation(&self, operation: ClientOperation) -> Result<()> {
+        self.send_operation_flushing(operation, false)
+    }
+
+    /// [`send_operation`](Self::send_operation); with `flush`, a binary
+    /// game-data send also flushes the held batch right after it.
+    fn send_operation_flushing(&self, operation: ClientOperation, flush: bool) -> Result<()> {
         // Keep the state lock through nonblocking queue admission. In
         // particular, an exact-generation signal must not pass validation and
         // then race with a replacement SessionPlan before it is queued.
         let mut core = lock_core(&self.state);
-        let (command, admission) = core.prepare_with_admission(operation)?;
+        let (mut command, admission) = core.prepare_with_admission(operation)?;
+        if flush {
+            command.request_flush();
+        }
+        let note = command.batch_note();
         let result = match self.cmd_tx.try_send(command) {
             Ok(()) => {
                 core.record_admission(admission);
+                core.note_queued(note);
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(_)) => Err(SignalFishError::SendBufferFull {
@@ -2493,9 +2615,11 @@ impl SignalFishClient {
             .await
             .map_err(|_| SignalFishError::NotConnected)?;
         after_reserve();
-        let core = lock_core(&self.state);
+        let mut core = lock_core(&self.state);
         let command = core.prepare_reliable(operation, binding)?;
+        let note = command.batch_note();
         permit.send(command);
+        core.note_queued(note);
         drop(core);
         Ok(())
     }
@@ -2546,6 +2670,18 @@ impl crate::client_api::SignalFishClientApi for SignalFishClient {
         delivery: GameDataDelivery,
     ) -> Result<()> {
         SignalFishClient::send_binary_game_data_with_delivery(self, payload, delivery)
+    }
+
+    fn send_binary_game_data_and_flush(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        SignalFishClient::send_binary_game_data_and_flush(self, payload, delivery)
+    }
+
+    fn flush_game_data(&mut self) -> Result<()> {
+        SignalFishClient::flush_game_data(self)
     }
 
     fn set_ready(&mut self) -> Result<()> {
@@ -2961,11 +3097,13 @@ async fn finish_send_and_close_bounded(
 #[cfg(feature = "tokio-runtime")]
 struct PendingSend {
     frame: Option<TransportFrame>,
-    /// `true` only until the transport first takes ownership of this game-data frame.
-    is_game_data: bool,
-    /// The codec send framed into `frame`, kept until the transport takes
-    /// the frame: the frame is re-framed when the codec choice changes
-    /// before then (see [`refresh_pending_codec_send`]).
+    /// The game-data messages in this frame (a batch carries several),
+    /// counted when the transport first takes ownership of it; zero after
+    /// that and for control frames.
+    game_data_messages: u64,
+    /// The codec game data framed into `frame`, kept until the transport
+    /// takes the frame: the frame is re-framed when the codec choice
+    /// changes before then (see [`refresh_pending_codec_send`]).
     codec: Option<StagedCodecSend>,
     /// An admitted send that could not be framed: the next poll reports it
     /// as a send failure, which ends the connection.
@@ -2974,10 +3112,10 @@ struct PendingSend {
 
 #[cfg(feature = "tokio-runtime")]
 impl PendingSend {
-    const fn frame(frame: TransportFrame, is_game_data: bool) -> Self {
+    const fn frame(frame: TransportFrame, game_data_messages: u64) -> Self {
         Self {
             frame: Some(frame),
-            is_game_data,
+            game_data_messages,
             codec: None,
             failure: None,
         }
@@ -2987,7 +3125,7 @@ impl PendingSend {
         error!(%error, "failed to frame binary game data");
         Self {
             frame: None,
-            is_game_data: false,
+            game_data_messages: 0,
             codec: None,
             failure: Some(SignalFishError::TransportSend(
                 format!("failed to frame binary game data: {error}").into(),
@@ -2996,11 +3134,13 @@ impl PendingSend {
     }
 }
 
-/// Re-frame a staged codec send that the transport has not taken, when the
-/// codec choice changed since it was framed (a member joined or left, or
-/// the stream must reset): the frame that the transport takes matches the
-/// room of that moment. Only the round loop calls this, between inbound
-/// frames; teardown sends the staged frame as it is.
+/// Re-frame staged codec game data that the transport has not taken, when
+/// the codec choice changed since it was framed (a member joined or left,
+/// or the stream must reset): the frame that the transport takes matches
+/// the room of that moment. A batch that can no longer go as one frame
+/// keeps its first message here, and the core sends the others next. Only
+/// the round loop calls this, between inbound frames; teardown sends the
+/// staged frame as it is.
 #[cfg(feature = "tokio-runtime")]
 fn refresh_pending_codec_send(
     pending_send: &mut Option<PendingSend>,
@@ -3019,7 +3159,10 @@ fn refresh_pending_codec_send(
     }
     match lock_core(state).refresh_staged_codec_send(staged) {
         None => {}
-        Some(Ok(frame)) => pending.frame = Some(TransportFrame::Binary(frame)),
+        Some(Ok(frame)) => {
+            pending.frame = Some(TransportFrame::Binary(frame));
+            pending.game_data_messages = staged.messages();
+        }
         Some(Err(error)) => *pending = PendingSend::framing_failed(&error),
     }
 }
@@ -3044,9 +3187,9 @@ fn poll_pending_send(
     // here until the backend wakes the task. Without this refresh, callers
     // reading diagnostics mid-backpressure would see pre-deferral counters.
     lock_core(state).record_transport_diagnostics(transport.diagnostics());
-    if was_client_owned && pending.frame.is_none() && pending.is_game_data {
-        lock_core(state).record_game_data_sent();
-        pending.is_game_data = false;
+    if was_client_owned && pending.frame.is_none() && pending.game_data_messages > 0 {
+        lock_core(state).record_game_data_sent(pending.game_data_messages);
+        pending.game_data_messages = 0;
     }
     if pending.frame.is_some() && matches!(result, std::task::Poll::Ready(Ok(()))) {
         // Every successful completion must leave the caller's slot empty,
@@ -3464,7 +3607,7 @@ async fn transport_loop(
             core.begin_connection_round();
         }
         transport = AbortOnDropTransport::new(created);
-        seed = Some(PendingSend::frame(TransportFrame::Text(json), false));
+        seed = Some(PendingSend::frame(TransportFrame::Text(json), 0));
     }
     debug!("transport loop exited");
 }
@@ -3539,28 +3682,42 @@ async fn connection_round(
                 stage_command(command, &mut pending_send, state);
             }
         }
-        // A running codec stream recovery repeats its request on a timer.
-        // Polling it first queues every due request, so a deadline in the
-        // past never re-arms the timer arm below while a send is pending.
+        // A running codec stream recovery repeats its request on a timer,
+        // and a game-data batch window flushes on one. Polling both first
+        // queues every due request and makes every due batch ready, so a
+        // deadline in the past never re-arms the timer arm below while a
+        // send is pending.
         let (internal, codec_deadline) = {
             let mut core = lock_core(state);
             // The tokio clock, so that the retry timer below and the core
             // agree under paused (test) time too.
             let now = tokio::time::Instant::now().into_std();
             core.poll_game_data_codecs(now);
+            core.poll_game_data_batch(now);
             let internal = if pending_send.is_none() {
                 core.take_internal_message(now)
             } else {
                 None
             };
-            (
-                internal,
-                core.next_game_data_codec_deadline()
-                    .map(tokio::time::Instant::from_std),
-            )
+            let deadline = [
+                core.next_game_data_codec_deadline(),
+                core.next_game_data_batch_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            (internal, deadline.map(tokio::time::Instant::from_std))
         };
         if let Some(message) = internal {
             stage_command(ClientCommand::Message(message), &mut pending_send, state);
+        }
+        // Then the core's staged messages and game data, in send order: a
+        // free pending slot takes the next one, framed now.
+        if pending_send.is_none() {
+            let next = lock_core(state).take_outbound();
+            if let Some(next) = next {
+                stage_outbound(next, &mut pending_send, state);
+            }
         }
         // A staged codec frame that the transport refused so far follows the
         // room changes of the inbound frames processed since.
@@ -3591,7 +3748,11 @@ async fn connection_round(
                     exit = ConnectionRoundExit::Terminal;
                     break;
                 };
-                stage_command(command, &mut pending_send, state);
+                // The core stages it (or holds it in a game-data batch);
+                // the next iteration hands it to the transport. The tokio
+                // clock times a batch window, as it does the codec timers.
+                lock_core(state)
+                    .push_outbound(command, tokio::time::Instant::now().into_std());
             }
             _ = shutdown.fired() => {
                 finish_core_shutdown(
@@ -3854,20 +4015,51 @@ async fn connection_round(
     exit
 }
 
-/// Convert one dequeued (or automatically staged) command into a pending
-/// outbound frame. Serialization failures release the operation's fence
-/// exactly like the dequeue path always has.
+/// Stage a command that goes out ahead of the core's staged work (the
+/// automatic room reconnect, or a codec stream recovery's request) as the
+/// pending outbound frame. Serialization failures release the operation's
+/// fence exactly like the dequeue path always has.
 #[cfg(feature = "tokio-runtime")]
 fn stage_command(
     command: ClientCommand,
     pending_send: &mut Option<PendingSend>,
     state: &Arc<Mutex<ClientCore>>,
 ) {
-    let pending = match command {
-        ClientCommand::Message(message) => match serialize_client_message(&message) {
+    let now = tokio::time::Instant::now().into_std();
+    let next = match command {
+        ClientCommand::Message(message) => Ok(Outbound::Message(message, now)),
+        other => {
+            // Not reached: both callers stage messages. Through the core,
+            // another command keeps the send order.
+            let next = {
+                let mut core = lock_core(state);
+                core.push_outbound(other, now);
+                core.take_outbound()
+            };
+            let Some(next) = next else {
+                return;
+            };
+            next
+        }
+    };
+    stage_outbound(next, pending_send, state);
+}
+
+/// Put the next outbound item of the core into the free pending slot. Codec
+/// game data was framed when the core handed it out; game data that could
+/// not be framed was already admitted, so it ends the connection as a send
+/// failure.
+#[cfg(feature = "tokio-runtime")]
+fn stage_outbound(
+    outbound: crate::error::Result<Outbound>,
+    pending_send: &mut Option<PendingSend>,
+    state: &Arc<Mutex<ClientCore>>,
+) {
+    let pending = match outbound {
+        Ok(Outbound::Message(message, _)) => match serialize_client_message(&message) {
             Ok(json) => Some(PendingSend::frame(
                 TransportFrame::Text(json),
-                matches!(message, ClientMessage::GameData { .. }),
+                u64::from(matches!(message, ClientMessage::GameData { .. })),
             )),
             Err(error) => {
                 error!("failed to serialize ClientMessage: {error}");
@@ -3875,21 +4067,11 @@ fn stage_command(
                 None
             }
         },
-        ClientCommand::Binary(payload) => {
-            Some(PendingSend::frame(TransportFrame::Binary(payload), true))
-        }
-        // Framed (and, on a codec connection, compressed) only now that the
-        // send takes the pending slot. A send that cannot be framed was
-        // already admitted: it ends the connection as a send failure.
-        ClientCommand::CodecBinary(outbound) => {
-            Some(match lock_core(state).stage_codec_binary(outbound) {
-                Ok((frame, staged)) => PendingSend {
-                    codec: Some(staged),
-                    ..PendingSend::frame(TransportFrame::Binary(frame), true)
-                },
-                Err(error) => PendingSend::framing_failed(&error),
-            })
-        }
+        Ok(Outbound::Frame(ready)) => Some(PendingSend {
+            codec: ready.staged,
+            ..PendingSend::frame(TransportFrame::Binary(ready.frame), ready.messages)
+        }),
+        Err(error) => Some(PendingSend::framing_failed(&error)),
     };
     if pending.is_some() {
         *pending_send = pending;
@@ -4778,6 +4960,7 @@ mod tests {
                 max_protocol_version: None,
                 transports: None,
                 max_outbound_message_size: None,
+                game_data_limits: None,
                 game_data_codecs: None,
             },
         ))
@@ -5183,7 +5366,7 @@ mod tests {
                 ProtocolViolationPolicy::Quarantine,
                 false,
             )));
-            let mut pending = PendingSend::frame(frame, true);
+            let mut pending = PendingSend::frame(frame, 1);
             let mut transport = LyingTransport;
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -5194,7 +5377,7 @@ mod tests {
                     if diagnostic.to_string().contains("nonempty caller frame slot")
             ));
             assert!(pending.frame.is_some(), "the caller must retain ownership");
-            assert!(pending.is_game_data, "no transfer may be recorded");
+            assert_eq!(pending.game_data_messages, 1, "no transfer may be recorded");
             assert_eq!(lock_core(&state).stats().game_data_sent, 0);
         }
     }
@@ -7196,6 +7379,7 @@ mod tests {
             max_protocol_version: Some(3),
             transports: Some(vec![crate::protocol::MessageTransport::Websocket]),
             max_outbound_message_size: Some(8 * 1024 * 1024),
+            game_data_limits: None,
             game_data_codecs: None,
         }))
         .unwrap()
@@ -7742,7 +7926,7 @@ mod tests {
             });
             let mut pending_send = hang_accepted_send.then_some(PendingSend {
                 frame: None,
-                is_game_data: false,
+                game_data_messages: 0,
                 codec: None,
                 failure: None,
             });

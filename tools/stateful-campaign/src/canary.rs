@@ -73,6 +73,7 @@ fn ev_protocol_info_v3() -> SignalFishEvent {
         max_protocol_version: Some(3),
         transports: None,
         max_outbound_message_size: None,
+        game_data_limits: None,
         game_data_codecs: None,
     })
 }

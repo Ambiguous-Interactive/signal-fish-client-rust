@@ -47,6 +47,33 @@ pub trait SignalFishClientApi {
         payload: Vec<u8>,
         delivery: GameDataDelivery,
     ) -> Result<()>;
+    /// Send opaque binary game data and flush the held game-data batch
+    /// right after it, so the message does not wait for its tick or window;
+    /// see
+    /// [`SignalFishConfig::with_game_data_batching`](crate::SignalFishConfig::with_game_data_batching).
+    ///
+    /// Both SDK drivers implement it. The default, for implementations
+    /// without batching, is
+    /// [`send_binary_game_data_with_delivery`](Self::send_binary_game_data_with_delivery).
+    fn send_binary_game_data_and_flush(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        self.send_binary_game_data_with_delivery(payload, delivery)
+    }
+    /// Send the held game-data batch: queue a flush behind the sends before
+    /// it. A no-op when no send that batching may hold was queued since the
+    /// last flush. With
+    /// [`GameDataBatching::PerTick`](crate::GameDataBatching::PerTick), the
+    /// async client needs this call at the end of each tick; the polling
+    /// client flushes in every `poll()`.
+    ///
+    /// Both SDK drivers implement it. The default, for implementations
+    /// without batching, does nothing.
+    fn flush_game_data(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Mark the local player ready.
     ///
     /// The wire `PlayerReady` message toggles readiness: call exactly once

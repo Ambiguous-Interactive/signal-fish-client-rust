@@ -25,7 +25,7 @@ use tracing::{debug, error};
 
 use crate::client::{ClientSnapshot, GameDataDelivery, JoinRoomParams, RoomRole, SignalFishConfig};
 use crate::client_core::{
-    serialize_client_message, ClientCore, ClientOperation, CoreCommand as PollingCommand,
+    serialize_client_message, ClientCore, ClientOperation, CoreCommand as PollingCommand, Outbound,
     SignalGeneration, StagedCodecSend,
 };
 use crate::error::{Result, SignalFishError};
@@ -121,7 +121,8 @@ pub struct PollingClientOptions {
 /// Cumulative polling-driver scheduling and close diagnostics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PollingStats {
-    /// Current client-owned outbound command/frame depth.
+    /// Current client-owned outbound command/frame depth. A game-data
+    /// batch, held or framed, counts each of its messages.
     pub current_queue_depth: u64,
     /// Highest observed client-owned outbound depth.
     pub peak_queue_depth: u64,
@@ -134,7 +135,8 @@ pub struct PollingStats {
     /// Commands abandoned by close policy, close-deadline expiry, a send
     /// failure during close flush, a server- or transport-initiated
     /// disconnect while work is queued, or dequeue-time serialization
-    /// failures. A frame already counted in
+    /// failures. The messages of a game-data batch count one by one. A frame
+    /// already counted in
     /// [`ClientStats::game_data_sent`](crate::ClientStats::game_data_sent)
     /// at transfer can also be counted here if teardown discards it: the
     /// counters measure acceptance and teardown independently.
@@ -242,7 +244,10 @@ pub struct SignalFishPollingClient<T: Transport> {
     /// The transport accepted the current frame and is still completing it.
     /// While true, poll with `None` and do not dequeue a replacement frame.
     send_in_flight: bool,
-    pending_frame_is_game_data: bool,
+    /// The game-data messages in the pending frame (a batch carries
+    /// several), counted once the transport takes it; zero for control
+    /// frames.
+    pending_frame_game_data: u64,
     pending_inbound: Option<TransportFrame>,
     terminal_receive_stopped: bool,
     close_phase: ClosePhase,
@@ -304,13 +309,16 @@ impl<T: Transport> SignalFishPollingClient<T> {
             pending_codec: None,
             pending_frame_enqueued_at: None,
             send_in_flight: false,
-            pending_frame_is_game_data: false,
+            pending_frame_game_data: 0,
             pending_inbound: None,
             terminal_receive_stopped: false,
             close_phase: ClosePhase::Open,
         };
         client.refresh_queue_diagnostics_at(now);
         client.core.set_max_inbound_frame(max_inbound_frame);
+        client
+            .core
+            .set_game_data_batching(config.game_data_batching);
         client
     }
 
@@ -386,8 +394,11 @@ impl<T: Transport> SignalFishPollingClient<T> {
             events.push(SignalFishEvent::Connected);
         }
 
-        // A codec stream recovery repeats its request on a one-second timer.
+        // A codec stream recovery repeats its request on a one-second timer,
+        // and a game-data batch window flushes when its oldest message is
+        // due.
         self.core.poll_game_data_codecs(now);
+        self.core.poll_game_data_batch(now);
         if let Err(error) = self.drive_outbound(&mut cx, now) {
             error!(%error, "transport send failed");
             self.abandon_client_owned(false, now);
@@ -617,6 +628,54 @@ impl<T: Transport> SignalFishPollingClient<T> {
         delivery: GameDataDelivery,
     ) -> Result<()> {
         self.queue_operation(ClientOperation::Binary(payload, delivery))
+    }
+
+    /// Queue binary game data and flush the held game-data batch right
+    /// after it.
+    ///
+    /// With [`GameDataBatching`](crate::GameDataBatching) off, or on a
+    /// connection without game-data codecs, this is
+    /// [`send_binary_game_data_with_delivery`](Self::send_binary_game_data_with_delivery).
+    /// Otherwise the message joins the held batch, and the next
+    /// [`poll`](Self::poll) sends the batch instead of holding it for its
+    /// window. The messages held before it go in the same flush, so the
+    /// send order stays the same.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_binary_game_data_with_delivery`](Self::send_binary_game_data_with_delivery).
+    pub fn send_binary_game_data_and_flush(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        self.queue_operation_flushing(ClientOperation::Binary(payload, delivery), true)
+    }
+
+    /// Send the held game-data batch at the next [`poll`](Self::poll).
+    ///
+    /// Every `poll` already flushes a
+    /// [`GameDataBatching::PerTick`](crate::GameDataBatching::PerTick)
+    /// batch; with a [`Window`](crate::GameDataBatching::Window), this sends
+    /// the held messages without waiting for the window. The flush request
+    /// is queued behind the sends before it and flushes exactly those. It
+    /// returns `Ok(())` without queuing anything when no send that batching
+    /// may hold was queued since the last flush request (batching off
+    /// included).
+    ///
+    /// # Errors
+    ///
+    /// [`SignalFishError::SendBufferFull`] when the command queue is full,
+    /// or [`SignalFishError::NotConnected`] after the connection ended.
+    pub fn flush_game_data(&mut self) -> Result<()> {
+        if !self.core.wants_game_data_flush() {
+            return Ok(());
+        }
+        let command = PollingCommand::FlushGameData;
+        let note = command.batch_note();
+        self.queue_command_at(command, Instant::now())?;
+        self.core.note_queued(note);
+        Ok(())
     }
 
     /// Signal readiness to start the game.
@@ -1176,9 +1235,20 @@ impl<T: Transport> SignalFishPollingClient<T> {
     // ── Private helpers ─────────────────────────────────────────────
 
     fn queue_operation(&mut self, operation: ClientOperation) -> Result<()> {
-        let (command, admission) = self.core.prepare_with_admission(operation)?;
+        self.queue_operation_flushing(operation, false)
+    }
+
+    /// [`queue_operation`](Self::queue_operation); with `flush`, a binary
+    /// game-data send also flushes the held batch right after it.
+    fn queue_operation_flushing(&mut self, operation: ClientOperation, flush: bool) -> Result<()> {
+        let (mut command, admission) = self.core.prepare_with_admission(operation)?;
+        if flush {
+            command.request_flush();
+        }
+        let note = command.batch_note();
         self.queue_command_at(command, Instant::now())?;
         self.core.record_admission(admission);
+        self.core.note_queued(note);
         Ok(())
     }
 
@@ -1245,17 +1315,32 @@ impl<T: Transport> SignalFishPollingClient<T> {
                         continue;
                     };
                     self.pending_frame_enqueued_at = Some(now);
-                    self.pending_frame_is_game_data = false;
+                    self.pending_frame_game_data = 0;
                     self.pending_frame = Some(TransportFrame::Text(json));
                     self.refresh_queue_diagnostics_at(now);
                     continue;
                 }
-                let Some(queued) = self.cmd_queue.pop_front() else {
+                // Then the core's staged messages and game data, in send
+                // order. The core stages each dequeued command, or holds a
+                // binary game-data send in a batch. Codec game data is
+                // framed as it takes the pending slot; a send that cannot be
+                // framed was already admitted, so it ends the connection as
+                // a send failure.
+                let Some(next) = self.core.take_outbound() else {
+                    if let Some(queued) = self.cmd_queue.pop_front() {
+                        self.core.push_outbound(queued.command, queued.enqueued_at);
+                        continue;
+                    }
+                    // The queue is drained: the end of the application's
+                    // tick, where a per-tick batch flushes.
+                    if self.core.end_game_data_tick() {
+                        continue;
+                    }
                     break;
                 };
-                self.pending_frame_enqueued_at = Some(queued.enqueued_at);
-                match queued.command {
-                    PollingCommand::Message(message) => {
+                match next.map_err(|error| self.codec_framing_failed(error, now))? {
+                    Outbound::Message(message, queued_at) => {
+                        self.pending_frame_enqueued_at = Some(queued_at);
                         let Some(json) = self.finish_serialization_at(
                             serialize_client_message(&message),
                             &message,
@@ -1263,24 +1348,15 @@ impl<T: Transport> SignalFishPollingClient<T> {
                         ) else {
                             continue;
                         };
-                        self.pending_frame_is_game_data =
-                            matches!(message, ClientMessage::GameData { .. });
+                        self.pending_frame_game_data =
+                            u64::from(matches!(message, ClientMessage::GameData { .. }));
                         self.pending_frame = Some(TransportFrame::Text(json));
                     }
-                    PollingCommand::Binary(payload) => {
-                        self.pending_frame_is_game_data = true;
-                        self.pending_frame = Some(TransportFrame::Binary(payload));
-                    }
-                    PollingCommand::CodecBinary(outbound) => {
-                        // Framed (and, on a codec connection, compressed)
-                        // only now that the send takes the pending slot.
-                        let (frame, staged) = self
-                            .core
-                            .stage_codec_binary(outbound)
-                            .map_err(|error| self.codec_framing_failed(error, now))?;
-                        self.pending_frame_is_game_data = true;
-                        self.pending_frame = Some(TransportFrame::Binary(frame));
-                        self.pending_codec = Some(staged);
+                    Outbound::Frame(ready) => {
+                        self.pending_frame_enqueued_at = Some(ready.queued_at);
+                        self.pending_frame_game_data = ready.messages;
+                        self.pending_frame = Some(TransportFrame::Binary(ready.frame));
+                        self.pending_codec = ready.staged;
                     }
                 }
                 self.refresh_queue_diagnostics_at(now);
@@ -1288,8 +1364,13 @@ impl<T: Transport> SignalFishPollingClient<T> {
                 // The transport has not taken the staged codec frame: it
                 // must match the room view of the moment it does.
                 if let Some(result) = self.core.refresh_staged_codec_send(staged) {
+                    // A batch that now goes as single frames keeps its first
+                    // message here; the core sends the others next.
+                    let messages = staged.messages();
                     let frame = result.map_err(|error| self.codec_framing_failed(error, now))?;
                     self.pending_frame = Some(TransportFrame::Binary(frame));
+                    self.pending_frame_game_data = messages;
+                    self.refresh_queue_diagnostics_at(now);
                 }
             }
 
@@ -1311,10 +1392,11 @@ impl<T: Transport> SignalFishPollingClient<T> {
             let transferred = self.pending_frame.is_none();
             if transferred {
                 self.pending_codec = None;
-                if self.pending_frame_is_game_data {
-                    self.core.record_game_data_sent();
+                if self.pending_frame_game_data > 0 {
+                    self.core
+                        .record_game_data_sent(self.pending_frame_game_data);
                 }
-                self.pending_frame_is_game_data = false;
+                self.pending_frame_game_data = 0;
                 self.pending_frame_enqueued_at = None;
                 sent_frames = sent_frames.saturating_add(1);
                 sent_bytes = next_bytes.unwrap_or(usize::MAX);
@@ -1533,26 +1615,42 @@ impl<T: Transport> SignalFishPollingClient<T> {
     }
 
     fn has_outbound_work(&self) -> bool {
-        self.send_in_flight || self.pending_frame.is_some() || !self.cmd_queue.is_empty()
+        self.send_in_flight
+            || self.pending_frame.is_some()
+            || !self.cmd_queue.is_empty()
+            || self.core.has_ready_outbound()
     }
 
     fn abandon_client_owned(&mut self, include_in_flight: bool, now: Instant) {
-        let mut abandoned = self.cmd_queue.len();
-        abandoned = abandoned.saturating_add(usize::from(self.pending_frame.is_some()));
+        let mut abandoned = u64::try_from(self.cmd_queue.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(self.pending_frame_depth());
         if include_in_flight {
-            abandoned = abandoned.saturating_add(usize::from(self.send_in_flight));
+            abandoned = abandoned.saturating_add(u64::from(self.send_in_flight));
             self.send_in_flight = false;
         }
         self.cmd_queue.clear();
         self.pending_frame = None;
         self.pending_codec = None;
         self.pending_frame_enqueued_at = None;
-        self.pending_frame_is_game_data = false;
+        self.pending_frame_game_data = 0;
+        // Held and staged game data counts like the queued commands.
+        abandoned = abandoned.saturating_add(self.core.abandon_outbound());
         self.polling_stats.abandoned_commands = self
             .polling_stats
             .abandoned_commands
-            .saturating_add(u64::try_from(abandoned).unwrap_or(u64::MAX));
+            .saturating_add(abandoned);
         self.refresh_queue_diagnostics_at(now);
+    }
+
+    /// The client-owned depth of the pending frame: one command, or each
+    /// message of a batch.
+    fn pending_frame_depth(&self) -> u64 {
+        if self.pending_frame.is_some() {
+            self.pending_frame_game_data.max(1)
+        } else {
+            0
+        }
     }
 
     /// An admitted codec send that cannot be framed (an allocation
@@ -1563,59 +1661,61 @@ impl<T: Transport> SignalFishPollingClient<T> {
         error!(%error, "failed to frame binary game data");
         self.pending_frame = None;
         self.pending_codec = None;
-        self.pending_frame_is_game_data = false;
+        self.pending_frame_game_data = 0;
         self.record_serialization_failure_at(now);
         SignalFishError::TransportSend(format!("failed to frame binary game data: {error}").into())
     }
 
-    /// `close()` with [`PollingClosePolicy::Flush`]: frame every queued
-    /// codec send while the connection's codec state still lives, so the
-    /// flush sends compact codec frames rather than raw payloads. The
-    /// pending frame is re-framed first if the room view changed since it
-    /// was framed (inbound frames of the last poll), and kept otherwise.
+    /// `close()` with [`PollingClosePolicy::Flush`]: frame all queued and
+    /// held codec game data while the connection's codec state still lives,
+    /// so the flush sends compact codec frames rather than raw payloads.
+    /// The pending frame is re-framed first if the room view changed since
+    /// it was framed (inbound frames of the last poll), and kept otherwise.
+    /// The queued commands then go through the core, so batching applies
+    /// to them as in [`poll`](Self::poll), and the held batch flushes.
     /// Inbound frames are no longer processed after this, so the room view
-    /// cannot change before the transport takes the frames. A send that
+    /// cannot change before the transport takes the frames. Game data that
     /// cannot be framed is abandoned.
     fn frame_codec_sends_for_close(&mut self, now: Instant) {
+        let mut abandoned = 0u64;
+        let mut changed = false;
         if let Some(mut staged) = self.pending_codec.take() {
             match self.core.refresh_staged_codec_send(&mut staged) {
                 None => {}
-                Some(Ok(frame)) => self.pending_frame = Some(TransportFrame::Binary(frame)),
+                Some(Ok(frame)) => {
+                    // A batch that now goes as single frames keeps its
+                    // first message here; the core frames the others below.
+                    self.pending_frame = Some(TransportFrame::Binary(frame));
+                    self.pending_frame_game_data = staged.messages();
+                    changed = true;
+                }
                 Some(Err(error)) => {
                     error!(%error, "failed to frame binary game data at close");
+                    abandoned = staged.messages().max(1);
                     self.pending_frame = None;
-                    self.pending_frame_is_game_data = false;
-                    self.record_serialization_failure_at(now);
+                    self.pending_frame_game_data = 0;
+                    self.pending_frame_enqueued_at = None;
                 }
             }
         }
-        if !self
+        let codec_queued = self
             .cmd_queue
             .iter()
-            .any(|queued| matches!(queued.command, PollingCommand::CodecBinary(_)))
-        {
-            return;
-        }
-        let mut abandoned = 0u64;
-        let queued = std::mem::take(&mut self.cmd_queue);
-        for mut queued in queued {
-            if let PollingCommand::CodecBinary(outbound) = queued.command {
-                match self.core.stage_codec_binary(outbound) {
-                    Ok((frame, _staged)) => queued.command = PollingCommand::Binary(frame),
-                    Err(error) => {
-                        error!(%error, "failed to frame binary game data at close");
-                        abandoned = abandoned.saturating_add(1);
-                        continue;
-                    }
-                }
+            .any(|queued| matches!(queued.command, PollingCommand::CodecBinary(_)));
+        if codec_queued || self.core.has_codec_outbound() {
+            while let Some(queued) = self.cmd_queue.pop_front() {
+                self.core.push_outbound(queued.command, queued.enqueued_at);
             }
-            self.cmd_queue.push_back(queued);
+            abandoned = abandoned.saturating_add(self.core.frame_outbound_for_close());
+            changed = true;
         }
         if abandoned > 0 {
             self.polling_stats.abandoned_commands = self
                 .polling_stats
                 .abandoned_commands
                 .saturating_add(abandoned);
+        }
+        if changed || abandoned > 0 {
             self.refresh_queue_diagnostics_at(now);
         }
     }
@@ -1645,11 +1745,12 @@ impl<T: Transport> SignalFishPollingClient<T> {
     }
 
     fn refresh_queue_diagnostics_at(&mut self, now: Instant) {
-        let depth = self
-            .cmd_queue
-            .len()
-            .saturating_add(usize::from(self.pending_frame.is_some()));
-        self.polling_stats.current_queue_depth = u64::try_from(depth).unwrap_or(u64::MAX);
+        // Messages that the core holds in a game-data batch or has staged
+        // are still client-owned; a batch counts each of its messages.
+        self.polling_stats.current_queue_depth = u64::try_from(self.cmd_queue.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(self.pending_frame_depth())
+            .saturating_add(self.core.outbound_depth());
         self.polling_stats.peak_queue_depth = self
             .polling_stats
             .peak_queue_depth
@@ -1658,13 +1759,14 @@ impl<T: Transport> SignalFishPollingClient<T> {
         // The pending frame can be younger than the queue front: a control
         // message that the client sends on its own (a codec resync request)
         // takes the free slot ahead of older queued commands.
-        let oldest = match (
+        let oldest = [
             self.pending_frame_enqueued_at,
+            self.core.oldest_outbound(),
             self.cmd_queue.front().map(|queued| queued.enqueued_at),
-        ) {
-            (Some(pending), Some(front)) => Some(pending.min(front)),
-            (pending, front) => pending.or(front),
-        };
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let current = oldest.map_or(Duration::ZERO, |enqueued_at| {
             now.saturating_duration_since(enqueued_at)
         });
@@ -1732,6 +1834,18 @@ impl<T: Transport> crate::client_api::SignalFishClientApi for SignalFishPollingC
         delivery: GameDataDelivery,
     ) -> Result<()> {
         SignalFishPollingClient::send_binary_game_data_with_delivery(self, payload, delivery)
+    }
+
+    fn send_binary_game_data_and_flush(
+        &mut self,
+        payload: Vec<u8>,
+        delivery: GameDataDelivery,
+    ) -> Result<()> {
+        SignalFishPollingClient::send_binary_game_data_and_flush(self, payload, delivery)
+    }
+
+    fn flush_game_data(&mut self) -> Result<()> {
+        SignalFishPollingClient::flush_game_data(self)
     }
 
     fn set_ready(&mut self) -> Result<()> {
@@ -3168,6 +3282,7 @@ mod tests {
             max_protocol_version: Some(3),
             transports: Some(vec![crate::protocol::MessageTransport::Websocket]),
             max_outbound_message_size: Some(8 * 1024 * 1024),
+            game_data_limits: None,
             game_data_codecs: None,
         }
     }
@@ -5414,6 +5529,7 @@ mod tests {
                 max_protocol_version: None,
                 transports: None,
                 max_outbound_message_size: None,
+                game_data_limits: None,
                 game_data_codecs: None,
             },
         ))
