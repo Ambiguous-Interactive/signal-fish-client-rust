@@ -67,11 +67,15 @@ pub enum GameDataBatching {
     /// The polling client flushes in every `poll()`: the messages sent since
     /// the previous poll go out together, which adds no delay over
     /// [`Off`](Self::Off) because the polling client sends only in `poll()`.
-    /// While the transport has not taken the previous frame, the batch keeps
-    /// filling until a poll in which it has. The async client has no tick of its own: call
-    /// `flush_game_data` at the end of each tick, or held messages wait
-    /// until a size limit, a message of another class or key, or any other
-    /// outbound command flushes them.
+    /// A poll seals the batch that it holds also when it cannot send all of
+    /// its work (its send budget runs out, or the transport has not taken
+    /// the previous frame), so no later message joins that batch. The
+    /// messages that such a poll does not reach stay queued, and the next
+    /// poll that reaches them batches them with the messages sent since.
+    /// The async client has no tick of its own: call `flush_game_data` at
+    /// the end of each tick, or held messages wait until a size limit, a
+    /// message of another class or key, or any other outbound command
+    /// flushes them.
     PerTick,
     /// Hold messages until the oldest one has waited
     /// [`max_delay`](GameDataBatchWindow::max_delay), or until the batch

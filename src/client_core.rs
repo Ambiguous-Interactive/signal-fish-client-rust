@@ -1687,10 +1687,20 @@ impl ClientCore {
     /// anything is ready to send.
     #[cfg(feature = "polling-client")]
     pub(crate) fn end_game_data_tick(&mut self) -> bool {
+        self.seal_game_data_tick();
+        self.has_ready_outbound()
+    }
+
+    /// A polling-driver `poll()` returns: in per-tick mode the held batch
+    /// flushes, also when the poll did not drain its queue (its send budget
+    /// ran out, or the transport has not taken the previous frame). No send
+    /// of a later tick joins the batch then. The sends that the poll did not
+    /// reach stay queued and go into the next poll's batch.
+    #[cfg(feature = "polling-client")]
+    pub(crate) fn seal_game_data_tick(&mut self) {
         if self.batching == GameDataBatching::PerTick {
             self.flush_game_data_batch();
         }
-        self.has_ready_outbound()
     }
 
     /// Whether codec game data waits in the core: a held batch, or a send

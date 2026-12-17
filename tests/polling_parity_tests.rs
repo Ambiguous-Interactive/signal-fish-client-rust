@@ -8207,6 +8207,56 @@ fn held_messages_are_client_owned_polling_work() {
     assert!(binary_frames(&mock.sent).is_empty());
 }
 
+/// A poll seals its per-tick batch also when its send budget runs out
+/// before it drains the queue: a send of a later tick never joins that
+/// batch. The sends that the poll did not reach go into the next poll's
+/// batch.
+#[cfg(feature = "game-data-codecs")]
+#[test]
+fn a_poll_that_runs_out_of_send_budget_seals_its_per_tick_batch() {
+    let (mut client, mock) = polling_codec_room_with(
+        batching_config(signal_fish_client::GameDataBatching::PerTick),
+        PollingClientOptions {
+            work_budget: PollingWorkBudget {
+                send_frames: 1,
+                ..PollingWorkBudget::default()
+            },
+            ..PollingClientOptions::default()
+        },
+    );
+    let volatile = |client: &mut SignalFishPollingClient<GatedCodecMock>, index: u8| {
+        client
+            .send_binary_game_data_with_delivery(
+                numbered_msgpack(index, 256),
+                GameDataDelivery::Volatile,
+            )
+            .unwrap();
+    };
+    client
+        .send_binary_game_data(numbered_msgpack(0, 256))
+        .unwrap();
+    volatile(&mut client, 1);
+    volatile(&mut client, 2);
+    // The volatile send flushes the reliable one, which takes the one
+    // frame of the budget. The poll holds message 1 and does not reach
+    // message 2.
+    let _ = client.poll();
+    assert_eq!(binary_frames(&mock.sent).len(), 1);
+    assert_eq!(client.stats().game_data_sent, 1);
+
+    // The next tick sends message 3. Message 1 leaves alone: the first
+    // poll sealed its batch.
+    volatile(&mut client, 3);
+    let _ = client.poll();
+    assert_eq!(binary_frames(&mock.sent).len(), 2);
+    assert_eq!(client.stats().game_data_sent, 2);
+    // Messages 2 and 3 go together in the next poll.
+    let _ = client.poll();
+    assert_eq!(binary_frames(&mock.sent).len(), 3);
+    assert_eq!(client.stats().game_data_sent, 4);
+    assert_eq!(client.polling_stats().current_queue_depth, 0);
+}
+
 /// A flushing `close()` re-frames a pending batch frame whose room view
 /// changed after its last framing: after a join of a member without
 /// codecs, no codec carries the batch, so its messages go plain, in order.

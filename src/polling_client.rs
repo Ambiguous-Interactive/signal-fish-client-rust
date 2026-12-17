@@ -399,7 +399,11 @@ impl<T: Transport> SignalFishPollingClient<T> {
         // due.
         self.core.poll_game_data_codecs(now);
         self.core.poll_game_data_batch(now);
-        if let Err(error) = self.drive_outbound(&mut cx, now) {
+        let sent = self.drive_outbound(&mut cx, now);
+        // The poll ends the application's tick: a per-tick batch that the
+        // poll could not send is sealed, so no later send joins it.
+        self.core.seal_game_data_tick();
+        if let Err(error) = sent {
             error!(%error, "transport send failed");
             self.abandon_client_owned(false, now);
             // A lazy handshake may complete inside the failing `poll_send`
@@ -636,10 +640,12 @@ impl<T: Transport> SignalFishPollingClient<T> {
     /// With [`GameDataBatching`](crate::GameDataBatching) off, or on a
     /// connection without game-data codecs, this is
     /// [`send_binary_game_data_with_delivery`](Self::send_binary_game_data_with_delivery).
-    /// Otherwise the message joins the held batch, and the next
-    /// [`poll`](Self::poll) sends the batch instead of holding it for its
-    /// window. The messages held before it go in the same flush, so the
-    /// send order stays the same.
+    /// Otherwise the message joins the held batch, and the first
+    /// [`poll`](Self::poll) that reaches the message sends the batch instead
+    /// of holding it for its window. That is the next poll, unless its send
+    /// budget runs out, or the transport has not taken the previous frame,
+    /// before it gets there. The messages held before it go in the same
+    /// flush, so the send order stays the same.
     ///
     /// # Errors
     ///
@@ -652,16 +658,18 @@ impl<T: Transport> SignalFishPollingClient<T> {
         self.queue_operation_flushing(ClientOperation::Binary(payload, delivery), true)
     }
 
-    /// Send the held game-data batch at the next [`poll`](Self::poll).
+    /// Queue a flush of the held game-data batch.
     ///
-    /// Every `poll` already flushes a
+    /// The flush request is queued behind the sends before it and flushes
+    /// exactly those. The batch leaves in the first [`poll`](Self::poll)
+    /// that reaches the request: the next poll, unless its send budget runs
+    /// out, or the transport has not taken the previous frame, before it
+    /// gets there. Every `poll` already flushes a
     /// [`GameDataBatching::PerTick`](crate::GameDataBatching::PerTick)
     /// batch; with a [`Window`](crate::GameDataBatching::Window), this sends
-    /// the held messages without waiting for the window. The flush request
-    /// is queued behind the sends before it and flushes exactly those. It
-    /// returns `Ok(())` without queuing anything when no send that batching
-    /// may hold was queued since the last flush request (batching off
-    /// included).
+    /// the held messages without waiting for the window. It returns `Ok(())`
+    /// without queuing anything when no send that batching may hold was
+    /// queued since the last flush request (batching off included).
     ///
     /// # Errors
     ///

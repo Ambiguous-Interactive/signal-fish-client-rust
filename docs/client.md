@@ -632,9 +632,13 @@ What the client batches, and when a batch flushes early:
   before it, and does nothing when no send was held since the last flush.
 - The polling client sends only in `poll()`: a `PerTick` batch adds no
   delay there, and a window's batch leaves at the first poll at or after its
-  deadline. While the transport has not taken the previous frame, a
-  `PerTick` batch keeps filling until a poll in which it has. The async client times a window itself (on the tokio clock) and
-  needs `flush_game_data()` for `PerTick`.
+  deadline. Every `poll()` seals the `PerTick` batch that it holds, so no
+  later send joins it. A poll does not always reach every queued command:
+  its send budget can run out, or the transport can still hold the
+  previous frame. The commands that it does not reach stay queued, a flush
+  request included, and the next poll that reaches the sends batches them
+  with the sends queued since. The async client times a window itself (on
+  the tokio clock) and needs `flush_game_data()` for `PerTick`.
 
 A flushed batch is framed when it takes the driver's send slot, like a
 single send, and is framed again if the room changes before the transport
@@ -1229,8 +1233,8 @@ configured capacity.
 | `send_game_data_with_delivery(data, delivery)` | Select a protocol-v3 JSON delivery class. |
 | `send_binary_game_data(payload: Vec<u8>)` | Send a protocol-v3 binary game-data frame. |
 | `send_binary_game_data_with_delivery(payload, delivery)` | Send binary game data with a delivery class; `Latest` and `Volatile` need compact game data. |
-| `send_binary_game_data_and_flush(payload, delivery)` | Send binary game data and flush the held [game-data batch](#game-data-batching) with it at the next `poll()`. |
-| `flush_game_data()` | Flush the held game-data batch at the next `poll()`; a `PerTick` batch flushes in every `poll()` anyway. |
+| `send_binary_game_data_and_flush(payload, delivery)` | Send binary game data and flush the held [game-data batch](#game-data-batching) with it in the first `poll()` that reaches the send. |
+| `flush_game_data()` | Queue a flush of the held game-data batch behind the earlier commands. The batch leaves in the first `poll()` that reaches the flush: the next one, unless that poll's send budget runs out, or the transport has not taken the previous frame, before it gets there. A `PerTick` batch flushes in every `poll()` anyway. |
 | `request_authority(become_authority: bool)` | Request or release room authority. |
 | `provide_connection_info(info: ConnectionInfo)` | Provide P2P connection information. |
 | `reconnect(player_id, room_id, auth_token)` | Reconnect to a previous session. |

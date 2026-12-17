@@ -64,10 +64,12 @@ pub trait SignalFishClientApi {
     }
     /// Send the held game-data batch: queue a flush behind the sends before
     /// it. A no-op when no send that batching may hold was queued since the
-    /// last flush. With
+    /// last flush. The polling client sends the batch in the first `poll()`
+    /// that reaches the flush. With
     /// [`GameDataBatching::PerTick`](crate::GameDataBatching::PerTick), the
     /// async client needs this call at the end of each tick; the polling
-    /// client flushes in every `poll()`.
+    /// client flushes, and seals, the batch that it holds in every
+    /// `poll()`.
     ///
     /// Both SDK drivers implement it. The default, for implementations
     /// without batching, does nothing.
