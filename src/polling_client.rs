@@ -135,7 +135,8 @@ pub struct PollingStats {
     /// Commands abandoned by close policy, close-deadline expiry, a send
     /// failure during close flush, a server- or transport-initiated
     /// disconnect while work is queued, or dequeue-time serialization
-    /// failures. The messages of a game-data batch count one by one. A frame
+    /// failures. The messages of a game-data batch count one by one, also
+    /// for a batch frame in flight that the close deadline abandons. A frame
     /// already counted in
     /// [`ClientStats::game_data_sent`](crate::ClientStats::game_data_sent)
     /// at transfer can also be counted here if teardown discards it: the
@@ -244,6 +245,10 @@ pub struct SignalFishPollingClient<T: Transport> {
     /// The transport accepted the current frame and is still completing it.
     /// While true, poll with `None` and do not dequeue a replacement frame.
     send_in_flight: bool,
+    /// The client-owned depth of the frame in flight: one command, or each
+    /// message of a batch. Kept until the transport completes the frame, or
+    /// until the close deadline abandons it.
+    in_flight_depth: u64,
     /// The game-data messages in the pending frame (a batch carries
     /// several), counted once the transport takes it; zero for control
     /// frames.
@@ -309,6 +314,7 @@ impl<T: Transport> SignalFishPollingClient<T> {
             pending_codec: None,
             pending_frame_enqueued_at: None,
             send_in_flight: false,
+            in_flight_depth: 0,
             pending_frame_game_data: 0,
             pending_inbound: None,
             terminal_receive_stopped: false,
@@ -1290,17 +1296,18 @@ impl<T: Transport> SignalFishPollingClient<T> {
             let mut no_frame = None;
             match self.transport.poll_send(cx, &mut no_frame) {
                 std::task::Poll::Ready(Ok(())) => {
+                    self.send_in_flight = false;
+                    self.in_flight_depth = 0;
                     if no_frame.is_some() {
-                        self.send_in_flight = false;
                         return Err(SignalFishError::TransportSend(
                             "transport reported send completion with a nonempty caller frame slot"
                                 .into(),
                         ));
                     }
-                    self.send_in_flight = false;
                 }
                 std::task::Poll::Ready(Err(error)) => {
                     self.send_in_flight = false;
+                    self.in_flight_depth = 0;
                     return Err(error);
                 }
                 std::task::Poll::Pending => return Ok(()),
@@ -1396,6 +1403,9 @@ impl<T: Transport> SignalFishPollingClient<T> {
                 break;
             }
 
+            // A batch frame in flight stays the client's work of each of its
+            // messages until the transport completes it.
+            let depth = self.pending_frame_depth();
             let result = self.transport.poll_send(cx, &mut self.pending_frame);
             let transferred = self.pending_frame.is_none();
             if transferred {
@@ -1428,6 +1438,7 @@ impl<T: Transport> SignalFishPollingClient<T> {
                 std::task::Poll::Pending => {
                     if transferred {
                         self.send_in_flight = true;
+                        self.in_flight_depth = depth;
                     }
                     break;
                 }
@@ -1634,8 +1645,11 @@ impl<T: Transport> SignalFishPollingClient<T> {
             .unwrap_or(u64::MAX)
             .saturating_add(self.pending_frame_depth());
         if include_in_flight {
-            abandoned = abandoned.saturating_add(u64::from(self.send_in_flight));
+            if self.send_in_flight {
+                abandoned = abandoned.saturating_add(self.in_flight_depth.max(1));
+            }
             self.send_in_flight = false;
+            self.in_flight_depth = 0;
         }
         self.cmd_queue.clear();
         self.pending_frame = None;
@@ -5752,6 +5766,92 @@ mod tests {
             client.pending_frame.is_some(),
             "expected pending frame to remain retained"
         );
+    }
+
+    /// Delivers the scripted inbound frames of its inner mock and sends text
+    /// through it, but takes the first binary frame and never completes it:
+    /// every later send poll is `Pending`.
+    #[cfg(feature = "game-data-codecs")]
+    struct HangingBinaryTransport {
+        inner: MockTransport,
+        hung: bool,
+    }
+
+    #[cfg(feature = "game-data-codecs")]
+    impl Transport for HangingBinaryTransport {
+        fn abort(&mut self) {}
+
+        fn poll_send(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+            frame: &mut Option<TransportFrame>,
+        ) -> std::task::Poll<std::result::Result<(), SignalFishError>> {
+            if self.hung {
+                return std::task::Poll::Pending;
+            }
+            if matches!(frame, Some(TransportFrame::Binary(_))) {
+                let _ = frame.take();
+                self.hung = true;
+                return std::task::Poll::Pending;
+            }
+            self.inner.poll_send(cx, frame)
+        }
+
+        fn poll_recv(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<std::result::Result<TransportFrame, SignalFishError>>> {
+            self.inner.poll_recv(cx)
+        }
+
+        fn poll_close(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), SignalFishError>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// A batch frame that the transport took but never completes is still
+    /// the client's work of each of its messages: the close deadline counts
+    /// every message as abandoned, not one command.
+    #[cfg(feature = "game-data-codecs")]
+    #[test]
+    fn an_abandoned_batch_in_flight_counts_each_message() {
+        use crate::client_core::codec_driver_fixtures as fixtures;
+
+        let transport = HangingBinaryTransport {
+            inner: MockTransport::new().with_incoming(vec![
+                Some(Ok(fixtures::authenticated_json())),
+                Some(Ok(fixtures::protocol_info_json())),
+                Some(Ok(fixtures::room_joined_json())),
+            ]),
+            hung: false,
+        };
+        let config = fixtures::config().with_game_data_batching(crate::GameDataBatching::PerTick);
+        let mut client = SignalFishPollingClient::new(transport, config);
+        admit_player_join(&mut client);
+        let _ = client.poll();
+        assert!(client.core.game_data_codecs());
+
+        for index in 0..3u8 {
+            client
+                .send_binary_game_data(vec![index; 256])
+                .expect("the send is admitted");
+        }
+        let base = Instant::now();
+        let _ = client.poll_at(base);
+        assert!(client.send_in_flight, "the transport holds the batch");
+        assert_eq!(client.stats().game_data_sent, 3);
+        let abandoned = client.polling_stats().abandoned_commands;
+
+        client.close_at(base);
+        assert!(client.send_in_flight);
+        let _ = client.poll_at(base + client.shutdown_timeout);
+        assert_eq!(client.polling_stats().close_deadline_expirations, 1);
+        assert_eq!(client.polling_stats().abandoned_commands, abandoned + 3);
+        assert!(!client.send_in_flight);
+        assert_eq!(client.in_flight_depth, 0);
     }
 
     /// An admitted codec send that cannot be framed ends the connection as
