@@ -90,8 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `flush_game_data` on both drivers and the `SignalFishClientApi` trait
   (defaulted for other implementations) flush on demand. The polling client
   flushes and seals a per-tick batch in every `poll()`, also in a poll whose
-  send budget runs out; the async client needs `flush_game_data()`. A batch stays within the same codec limit as a
-  `zstd_stream` payload (the server's payload cap, a 65,534-byte frame,
+  send budget runs out; the async client needs `flush_game_data()`. A
+  graceful async `shutdown()` sends the held batch and the other work that
+  the loop took from the command queue before the close, framed for the
+  closing connection, as a flushing polling `close()` does. A batch stays
+  within the same codec limit as a `zstd_stream` payload (the server's payload cap, a 65,534-byte frame,
   and the transport's `max_frame_hint`, less a codec margin), within the
   receivers' decoded-size cap, and at 4096 messages or fewer, so a batch
   never stalls Godot's 65,535-byte outbound buffer, even when the server

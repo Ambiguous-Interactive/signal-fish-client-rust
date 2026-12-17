@@ -443,8 +443,10 @@ Under the hood this:
 
 1. Sends a signal to the background transport loop via a `oneshot` channel.
 2. The loop attempts `SignalFishEvent::Disconnected`, finishes any
-   backend-owned send, and drives `Transport::poll_close` within the configured
-   close deadline (default **1 second**).
+   backend-owned send, sends the work that it took from the command queue
+   (held game data included), and drives `Transport::poll_close` within the
+   configured close deadline (default **1 second**). Commands still in the
+   command queue are not sent.
 3. Deadline expiry invokes `Transport::abort`, after which the loop normally
    returns. `shutdown()` uses a later deadline-plus-grace watchdog to cancel
    the task only if it still does not stop.

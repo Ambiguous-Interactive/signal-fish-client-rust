@@ -672,7 +672,11 @@ drops the held and framed messages with the queued commands: the polling
 client counts them in `PollingStats::abandoned_commands`, and an async
 reconnection round discards them. `close()` with
 `PollingClosePolicy::Flush` sends the held batch, framed for the closing
-connection; the async `shutdown()` sends only the frame already in flight.
+connection. The async `shutdown()` does the same for the work that its loop
+took from the command queue: the frame that the transport has not taken,
+the held batch, and the other staged work, within `shutdown_timeout`.
+Commands still in the command queue are not sent. Dropping the async
+client, or cancelling its task, sends nothing more.
 
 ##### Codec input limit
 
@@ -1078,9 +1082,13 @@ client.shutdown().await;
 Shutdown proceeds in four stages:
 
 1. Sends a oneshot signal to the background transport loop.
-2. The loop finishes a backend-owned send and drives `Transport::poll_close`
-   within the configurable deadline (default **1 second**, set via
-   [`SignalFishConfig::shutdown_timeout`](#signalfishconfig)).
+2. The loop finishes a backend-owned send, sends the work that it took from
+   the command queue (a frame that the transport has not taken, and the
+   held [game-data batch](#game-data-batching) and other staged work,
+   framed for the closing connection), and drives `Transport::poll_close`,
+   all within the configurable deadline (default **1 second**, set via
+   [`SignalFishConfig::shutdown_timeout`](#signalfishconfig)). Commands
+   still in the command queue are not sent.
 3. If the deadline expires, the transport's required `abort` fallback releases
    or safely detaches backend resources and the loop normally returns. A later
    watchdog cancels the task only if it still does not stop. The `Disconnected`
@@ -1100,7 +1108,8 @@ Shutdown proceeds in four stages:
 !!! warning "Drop fallback"
     If `shutdown()` is never called, the `Drop` implementation **aborts** the
     background task immediately; the task's ownership guard invokes
-    `Transport::abort` as it is cancelled. Always prefer an explicit
+    `Transport::abort` as it is cancelled. Nothing more is sent: held
+    game data and staged work are dropped. Always prefer an explicit
     `shutdown().await` for a clean disconnect.
 
 ---

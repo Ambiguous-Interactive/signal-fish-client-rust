@@ -7862,8 +7862,8 @@ fn a_flushing_close_sends_codec_frames() {
 /// A flushing `close()` re-frames a pending codec frame whose room view
 /// changed after its last framing: the poll before the close read a join
 /// of a member without codecs after it retried the frame, so the frame on
-/// the wire is plain. (The async `shutdown()` sends only a frame that the
-/// transport already took.)
+/// the wire is plain. (The async `shutdown()` does the same; see
+/// `an_async_shutdown_sends_the_pending_frame_for_the_room_of_the_close`.)
 #[cfg(feature = "game-data-codecs")]
 #[test]
 fn a_flushing_close_reframes_the_pending_frame_for_the_room_of_the_close() {
@@ -8323,6 +8323,68 @@ fn a_flushing_close_reframes_a_pending_batch_for_the_room_of_the_close() {
     client.close();
     mock.release();
     poll_until(&mut client, |_| binary_frames(&mock.sent).len() >= 3);
+    let plain: Vec<Vec<u8>> = payloads
+        .iter()
+        .map(|payload| [&[0x04][..], payload].concat())
+        .collect();
+    assert_eq!(binary_frames(&mock.sent), plain);
+    assert_eq!(client.stats().game_data_sent, 3);
+}
+
+/// A graceful async `shutdown()` sends the held batch before the close, as
+/// a flushing `close()` of the polling client does: the application did
+/// not call `flush_game_data()` for its last tick.
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test(start_paused = true)]
+async fn an_async_shutdown_sends_the_held_batch() {
+    let (mut client, _events, mock) = async_codec_room(batching_config(
+        signal_fish_client::GameDataBatching::PerTick,
+    ))
+    .await;
+    let payloads: Vec<Vec<u8>> = (0..3).map(|index| numbered_msgpack(index, 256)).collect();
+    for payload in &payloads {
+        client.send_binary_game_data(payload.clone()).unwrap();
+    }
+    // Virtual time: the loop moves the sends into the held batch.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(binary_frames(&mock.sent).is_empty());
+    client.shutdown().await;
+    let frames = binary_frames(&mock.sent);
+    assert_eq!(frames.len(), 1, "{frames:02x?}");
+    assert_eq!(frames[0][..3], [0x84, 0x38, 0x02]);
+    assert_eq!(batch_frame_messages(&frames), payloads);
+    assert_eq!(client.stats().game_data_sent, 3);
+}
+
+/// A graceful async `shutdown()` sends a pending batch frame that the
+/// transport has not taken, framed for the room of the close: after a
+/// join of a member without codecs, the messages go plain, in order.
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test(start_paused = true)]
+async fn an_async_shutdown_sends_the_pending_frame_for_the_room_of_the_close() {
+    let (mut client, _events, mock) = async_codec_room(batching_config(
+        signal_fish_client::GameDataBatching::PerTick,
+    ))
+    .await;
+    mock.block();
+    let payloads: Vec<Vec<u8>> = (0..3).map(|index| numbered_msgpack(index, 256)).collect();
+    for payload in &payloads {
+        client.send_binary_game_data(payload.clone()).unwrap();
+    }
+    client.flush_game_data().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(mock.refused() > 0, "the transport refused the batch");
+    mock.push(plain_member_joined());
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let release = {
+        let mock = mock.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            mock.release();
+        })
+    };
+    client.shutdown().await;
+    release.await.unwrap();
     let plain: Vec<Vec<u8>> = payloads
         .iter()
         .map(|payload| [&[0x04][..], payload].concat())

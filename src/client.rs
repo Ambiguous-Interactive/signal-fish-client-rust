@@ -296,8 +296,9 @@ pub struct SignalFishConfig {
     /// Deadline for graceful async shutdown and polling-client close.
     ///
     /// When [`SignalFishClient::shutdown`] is called, the background transport
-    /// loop is given this much time to finish a backend-owned send and drive
-    /// [`Transport::poll_close`]. Expiry invokes [`Transport::abort`], after
+    /// loop is given this much time to finish a backend-owned send, send the
+    /// work that it took from the command queue (held game data included),
+    /// and drive [`Transport::poll_close`]. Expiry invokes [`Transport::abort`], after
     /// which the loop normally returns; a later watchdog cancels the task only
     /// if it still does not stop. The polling client uses the same duration to
     /// bound queued-work flushing and its transport close handshake.
@@ -1667,12 +1668,20 @@ impl SignalFishClient {
     /// finish; if the timeout expires (e.g. a transport whose `poll_close`
     /// remains pending), the transport is aborted and the loop normally
     /// returns. A later watchdog cancels the task if it still does not stop.
+    ///
+    /// Before the close, the loop sends the work that it took from the
+    /// command queue, within the same timeout: a frame that the transport
+    /// has not taken, then the held
+    /// [game-data batch](crate::GameDataBatching) and other staged work,
+    /// framed for the closing connection. Commands still in the command
+    /// queue are not sent.
+    ///
     /// Task cancellation and handle drop also finish the loop without a
-    /// graceful deadline: the transport's required abort fallback runs, or —
-    /// in the rare race where the loop observes the dropped handle's closed
-    /// command channel before cancellation lands — an immediate graceful
-    /// close wins. Cleanup runs exactly once either way and is never
-    /// repeated. The same budget bounds a terminal disconnect when
+    /// graceful deadline, and they send nothing more: the transport's
+    /// required abort fallback runs, or — in the rare race where the loop
+    /// observes the dropped handle's closed command channel before
+    /// cancellation lands — an immediate graceful close wins. Cleanup runs
+    /// exactly once either way and is never repeated. The same budget bounds a terminal disconnect when
     /// `shutdown` is never called: a consumer that wedges permanently cannot
     /// keep the loop (and every waiting reliable sender) alive past it.
     /// After shutdown completes, the event
@@ -2923,9 +2932,52 @@ async fn finish_core_shutdown(
     // attempt. Starting a fresh budget instead would stack teardown time
     // past `shutdown_timeout` — the hang class issues #141 and #149
     // eliminated.
+    // The work that the loop took from the command queue is framed now,
+    // while the codec state of the connection still exists: the disconnect
+    // below clears it.
+    let sends = frame_outbound_for_shutdown(pending_send, state);
     let event = lock_core(state).disconnect(Some("client shut down".into()));
     let _ = event_tx.try_send(event);
-    finish_send_and_close_bounded(transport, pending_send, state, shutdown_timeout).await;
+    finish_sends_and_close_bounded(transport, pending_send, sends, state, shutdown_timeout).await;
+}
+
+/// The frames that a graceful shutdown sends before the close, in send
+/// order: the pending frame that the transport has not taken, re-framed
+/// for the room of the close, then the staged and held work of the core,
+/// held game data included. The flushing `close()` of the polling client
+/// uses the same rules. Commands that are still in the command queue are
+/// not sent, and neither is work that cannot be framed.
+#[cfg(feature = "tokio-runtime")]
+fn frame_outbound_for_shutdown(
+    pending_send: &mut Option<PendingSend>,
+    state: &Arc<Mutex<ClientCore>>,
+) -> std::collections::VecDeque<PendingSend> {
+    let mut sends = std::collections::VecDeque::new();
+    refresh_pending_codec_send(pending_send, state);
+    if pending_send
+        .as_ref()
+        .is_some_and(|pending| pending.frame.is_some() || pending.failure.is_some())
+    {
+        sends.extend(
+            pending_send
+                .take()
+                .filter(|pending| pending.failure.is_none()),
+        );
+    }
+    lock_core(state).push_outbound(
+        ClientCommand::FlushGameData,
+        tokio::time::Instant::now().into_std(),
+    );
+    loop {
+        let next = lock_core(state).take_outbound();
+        let Some(next) = next else {
+            break;
+        };
+        let mut staged = None;
+        stage_outbound(next, &mut staged, state);
+        sends.extend(staged.filter(|send| send.failure.is_none()));
+    }
+    sends
 }
 
 #[cfg(feature = "tokio-runtime")]
@@ -3057,6 +3109,27 @@ async fn finish_send_and_close_bounded(
     state: &Arc<Mutex<ClientCore>>,
     timeout: Duration,
 ) {
+    finish_sends_and_close_bounded(
+        transport,
+        pending_send,
+        std::collections::VecDeque::new(),
+        state,
+        timeout,
+    )
+    .await;
+}
+
+/// Finish a send that the transport took, send `sends` in order, then close
+/// the transport, all within `timeout`. When the time runs out, the
+/// transport is aborted.
+#[cfg(feature = "tokio-runtime")]
+async fn finish_sends_and_close_bounded(
+    transport: &mut impl Transport,
+    pending_send: &mut Option<PendingSend>,
+    sends: std::collections::VecDeque<PendingSend>,
+    state: &Arc<Mutex<ClientCore>>,
+    timeout: Duration,
+) {
     if timeout.is_zero() {
         *pending_send = None;
         transport.abort();
@@ -3080,6 +3153,14 @@ async fn finish_send_and_close_bounded(
             }
         }
         *pending_send = None;
+        for mut send in sends {
+            let send_result =
+                std::future::poll_fn(|cx| poll_pending_send(transport, &mut send, state, cx)).await;
+            if let Err(error) = send_result {
+                warn!("send failed while closing transport: {error}");
+                break;
+            }
+        }
         if let Err(error) = close_transport(transport).await {
             warn!("transport close failed; aborting transport: {error}");
             transport.abort();
@@ -3138,9 +3219,9 @@ impl PendingSend {
 /// the codec choice changed since it was framed (a member joined or left,
 /// or the stream must reset): the frame that the transport takes matches
 /// the room of that moment. A batch that can no longer go as one frame
-/// keeps its first message here, and the core sends the others next. Only
-/// the round loop calls this, between inbound frames; teardown sends the
-/// staged frame as it is.
+/// keeps its first message here, and the core sends the others next. The
+/// round loop calls this between inbound frames, and a graceful shutdown
+/// calls it once more for the room of the close.
 #[cfg(feature = "tokio-runtime")]
 fn refresh_pending_codec_send(
     pending_send: &mut Option<PendingSend>,

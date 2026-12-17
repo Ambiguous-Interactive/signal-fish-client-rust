@@ -74,8 +74,8 @@ pub enum GameDataBatching {
     /// poll that reaches them batches them with the messages sent since.
     /// The async client has no tick of its own: call `flush_game_data` at
     /// the end of each tick, or held messages wait until a size limit, a
-    /// message of another class or key, or any other outbound command
-    /// flushes them.
+    /// message of another class or key, any other outbound command, or a
+    /// graceful `shutdown()` flushes them.
     PerTick,
     /// Hold messages until the oldest one has waited
     /// [`max_delay`](GameDataBatchWindow::max_delay), or until the batch
