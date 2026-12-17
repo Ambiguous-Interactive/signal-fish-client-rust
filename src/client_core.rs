@@ -14,6 +14,10 @@ use crate::client::{
     GameDataDelivery, JoinRoomParams, ProtocolViolationPolicy, RoomRole, SignalFishConfig,
 };
 use crate::event::{ProtocolViolationKind, ServerErrorInfo, SignalFishEvent};
+use crate::game_data_batching::{
+    batch_body_limit, client_websocket_frame_len, codec_body_cap, framed_len, BatchLimits,
+    GameDataBatching, DEFAULT_SERVER_PAYLOAD_CAP,
+};
 use crate::game_data_codecs::{
     CodecSet, DecodedBody, GameDataCodecs, DEFAULT_DECODE_CAP, REQUESTED_CODEC_IDS,
 };
@@ -129,29 +133,212 @@ impl CapabilitySet {
 pub(crate) enum CoreCommand {
     Message(ClientMessage),
     Binary(Vec<u8>),
-    /// A binary game-data send on a codec connection. The driver frames it
-    /// with [`ClientCore::stage_codec_binary`] when it takes the pending
-    /// slot, not when it queues it, and re-frames it while the transport has
-    /// not taken it: the frame that the transport takes uses the room view
-    /// of that moment.
+    /// A binary game-data send on a codec connection. The driver hands it
+    /// to [`ClientCore::push_outbound`], which holds it in a batch or makes
+    /// it ready; it is framed only when it takes the driver's pending slot
+    /// (see [`ClientCore::take_outbound`]), and re-framed while the
+    /// transport has not taken it: the frame that the transport takes uses
+    /// the room view of that moment.
     CodecBinary(OutboundBinary),
+    /// `flush_game_data`: send the held batch now. Queued like any command,
+    /// so it flushes exactly the messages sent before it.
+    FlushGameData,
+}
+
+impl CoreCommand {
+    /// Make a binary game-data send flush the held batch right after it
+    /// (`send_binary_game_data_and_flush`). Other commands never wait.
+    pub(crate) fn request_flush(&mut self) {
+        if let Self::CodecBinary(outbound) = self {
+            outbound.flush = true;
+        }
+    }
+
+    /// How queuing this command changes whether `flush_game_data` has work.
+    pub(crate) fn batch_note(&self) -> BatchNote {
+        match self {
+            Self::CodecBinary(OutboundBinary { flush: false, .. }) => BatchNote::MayHold,
+            // Any other command flushes the held batch before it goes, so
+            // the wire keeps the call order: after it, an explicit flush has
+            // no work.
+            Self::CodecBinary(OutboundBinary { flush: true, .. })
+            | Self::FlushGameData
+            | Self::Message(_)
+            | Self::Binary(_) => BatchNote::Flushes,
+        }
+    }
+}
+
+/// See [`CoreCommand::batch_note`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchNote {
+    /// A send that batching may hold.
+    MayHold,
+    /// A command that flushes the held batch: an explicit flush, a send
+    /// that asks for one, and every command that is not a held send.
+    Flushes,
 }
 
 /// One queued binary game-data send whose framing waits for the driver.
 pub(crate) struct OutboundBinary {
     payload: Vec<u8>,
     delivery: GameDataDelivery,
+    /// Flush the held batch right after this message.
+    flush: bool,
 }
 
-/// A framed codec-connection send in a driver's pending slot: what the
+/// What a driver hands the transport next, in send order (see
+/// [`ClientCore::take_outbound`]).
+pub(crate) enum Outbound {
+    /// A text message for the driver to serialize, with its queue time
+    /// (which only the polling driver's queue diagnostics read).
+    Message(
+        ClientMessage,
+        #[cfg_attr(not(feature = "polling-client"), allow(dead_code))] Instant,
+    ),
+    /// A binary frame: a framed command, or game data framed for the
+    /// transport's pending slot.
+    Frame(ReadyFrame),
+}
+
+/// A binary frame for the driver's pending slot.
+pub(crate) struct ReadyFrame {
+    pub(crate) frame: Vec<u8>,
+    /// The game-data messages in the frame (a batch carries several), for
+    /// [`ClientStats::game_data_sent`].
+    pub(crate) messages: u64,
+    /// When the oldest message in the frame was queued.
+    #[cfg_attr(not(feature = "polling-client"), allow(dead_code))]
+    pub(crate) queued_at: Instant,
+    /// A codec-connection send, for re-framing while the transport has not
+    /// taken the frame (see [`ClientCore::refresh_staged_codec_send`]).
+    pub(crate) staged: Option<StagedCodecSend>,
+}
+
+/// Codec-connection game data on its way to the transport: one message, or
+/// the messages of one batch, all of one delivery class.
+struct CodecSend {
+    messages: CodecMessages,
+    delivery: GameDataDelivery,
+    /// When the oldest message was queued.
+    queued_at: Instant,
+}
+
+impl CodecSend {
+    fn message_count(&self) -> u64 {
+        u64::try_from(self.messages.len()).unwrap_or(u64::MAX)
+    }
+}
+
+/// The messages of a [`CodecSend`]. A single message stays inline, so a
+/// single send allocates no list; only a batch holds one.
+enum CodecMessages {
+    One(Vec<u8>),
+    /// The messages of a batch, in send order.
+    Batch(Vec<Vec<u8>>),
+}
+
+impl CodecMessages {
+    /// The messages of a held batch. A batch of one message is a single
+    /// message.
+    fn from_held(mut messages: Vec<Vec<u8>>) -> Self {
+        if messages.len() == 1 {
+            if let Some(message) = messages.pop() {
+                return Self::One(message);
+            }
+        }
+        Self::Batch(messages)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Batch(messages) => messages.len(),
+        }
+    }
+}
+
+/// An item of the core's ready queue, in send order.
+enum StagedOutbound {
+    Message(ClientMessage, Instant),
+    /// A framed binary frame of `messages` game-data messages.
+    Frame {
+        frame: Vec<u8>,
+        messages: u64,
+        queued_at: Instant,
+    },
+    /// Codec game data, framed when it takes the driver's pending slot.
+    Codec(CodecSend),
+}
+
+impl StagedOutbound {
+    fn depth(&self) -> u64 {
+        match self {
+            Self::Message(..) => 1,
+            Self::Frame { messages, .. } => *messages,
+            Self::Codec(send) => send.message_count(),
+        }
+    }
+
+    #[cfg(feature = "polling-client")]
+    fn queued_at(&self) -> Instant {
+        match self {
+            Self::Message(_, queued_at) | Self::Frame { queued_at, .. } => *queued_at,
+            Self::Codec(send) => send.queued_at,
+        }
+    }
+}
+
+/// Binary game-data messages that batching holds for one frame.
+struct HeldBatch {
+    delivery: GameDataDelivery,
+    messages: Vec<Vec<u8>>,
+    /// The decoded batch body size: each message and its varint length.
+    body_len: usize,
+    /// When the oldest held message was queued.
+    queued_at: Instant,
+}
+
+/// The outbound work between a driver's queue and its pending slot: the
+/// held batch, and the messages and sends ready to go, in order.
+#[derive(Default)]
+struct OutboundStage {
+    held: Option<HeldBatch>,
+    ready: VecDeque<StagedOutbound>,
+    /// A send that batching may hold was queued after the last flush
+    /// request, so `flush_game_data` has work to queue.
+    unflushed: bool,
+}
+
+impl OutboundStage {
+    /// Messages and commands staged here, a batch counting each of its
+    /// messages.
+    fn depth(&self) -> u64 {
+        let held = self.held.as_ref().map_or(0, |held| {
+            u64::try_from(held.messages.len()).unwrap_or(u64::MAX)
+        });
+        self.ready
+            .iter()
+            .fold(held, |depth, staged| depth.saturating_add(staged.depth()))
+    }
+}
+
+/// Framed codec-connection game data in a driver's pending slot: what the
 /// driver needs to re-frame it while the transport has not taken it (see
 /// [`ClientCore::refresh_staged_codec_send`]).
 pub(crate) struct StagedCodecSend {
-    outbound: OutboundBinary,
+    send: CodecSend,
     /// The codec revision that the frame was framed under.
     revision: u64,
     /// The frame's body advanced the stream encoder.
     stream: bool,
+}
+
+impl StagedCodecSend {
+    /// The game-data messages in the staged frame.
+    pub(crate) fn messages(&self) -> u64 {
+        self.send.message_count()
+    }
 }
 
 const GAME_DATA_JSON_ENVELOPE_CAPACITY: usize = 128;
@@ -222,6 +409,7 @@ impl std::fmt::Debug for CoreCommand {
             Self::Message(_) => "Message",
             Self::Binary(_) => "Binary",
             Self::CodecBinary(_) => "CodecBinary",
+            Self::FlushGameData => "FlushGameData",
         })
     }
 }
@@ -348,6 +536,12 @@ pub(crate) struct ClientCore {
     // Game-data codec state (inert unless `game_data_codecs` was
     // negotiated): the room view, encoders, decoders and recoveries.
     codecs: GameDataCodecs,
+    // The configured batching mode (inert unless codecs are negotiated).
+    batching: GameDataBatching,
+    // The held batch and the frames ready for the driver's transport slot.
+    outbound: OutboundStage,
+    // `ProtocolInfo.game_data_limits` for the effective format, if any.
+    game_data_payload_cap: Option<usize>,
     /// Test hook: the next codec framing fails, as an allocation failure
     /// would.
     #[cfg(test)]
@@ -575,6 +769,9 @@ impl ClientCore {
             room_players: HashSet::new(),
             sender_indexes: SenderIndexTable::default(),
             codecs: GameDataCodecs::default(),
+            batching: GameDataBatching::Off,
+            outbound: OutboundStage::default(),
+            game_data_payload_cap: None,
             #[cfg(test)]
             fail_next_codec_frame: false,
             room_max_players: None,
@@ -718,7 +915,9 @@ impl ClientCore {
         self.snapshot.room_code.as_deref()
     }
 
-    pub(crate) fn validate(&self, operation: &ClientOperation) -> crate::error::Result<()> {
+    /// Refuse an outbound command when the connection ended, or when a send
+    /// failure stopped admission until it ends.
+    pub(crate) fn ensure_connected(&self) -> crate::error::Result<()> {
         #[cfg(feature = "tokio-runtime")]
         if self.admission_frozen {
             return Err(crate::SignalFishError::NotConnected);
@@ -726,6 +925,11 @@ impl ClientCore {
         if !self.is_connected() {
             return Err(crate::SignalFishError::NotConnected);
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, operation: &ClientOperation) -> crate::error::Result<()> {
+        self.ensure_connected()?;
         if matches!(
             operation,
             ClientOperation::JoinRoom(_)
@@ -918,6 +1122,9 @@ impl ClientCore {
         self.snapshot.connected = true;
         self.snapshot.transport_ready = false;
         self.admission_frozen = false;
+        // Held and ready game data ended with the previous connection, like
+        // the commands still queued for it.
+        let _ = self.abandon_outbound();
     }
 
     /// Consume the retained player-room reconnection context after
@@ -1037,7 +1244,11 @@ impl ClientCore {
             ClientOperation::Binary(payload, delivery) => {
                 if self.game_data_codecs() {
                     return Ok((
-                        CoreCommand::CodecBinary(OutboundBinary { payload, delivery }),
+                        CoreCommand::CodecBinary(OutboundBinary {
+                            payload,
+                            delivery,
+                            flush: false,
+                        }),
                         admission,
                     ));
                 }
@@ -1163,32 +1374,21 @@ impl ClientCore {
         Ok(wire)
     }
 
-    /// Frame one queued codec-connection binary send for the transport's
-    /// pending slot.
-    ///
-    /// The driver calls this when the send takes its pending slot, and keeps
-    /// the returned [`StagedCodecSend`] with the frame until the transport
-    /// takes it (see [`refresh_staged_codec_send`](Self::refresh_staged_codec_send)).
-    /// The codec choice uses the room view of that moment. A send whose
-    /// connection ended meanwhile is framed for the current one.
-    ///
-    /// # Errors
-    ///
-    /// A send that cannot be framed: the drivers end the connection as on a
-    /// transport send failure, since the send was already admitted.
+    /// Frame one codec-connection binary send at once, as a single frame
+    /// (the core tests' shortcut past the outbound stage).
+    #[cfg(all(test, feature = "game-data-codecs"))]
     pub(crate) fn stage_codec_binary(
         &mut self,
         outbound: OutboundBinary,
     ) -> crate::error::Result<(Vec<u8>, StagedCodecSend)> {
-        let (frame, stream) = self.finish_codec_binary(&outbound)?;
-        Ok((
-            frame,
-            StagedCodecSend {
-                outbound,
-                revision: self.codecs.revision(),
-                stream,
-            },
-        ))
+        let OutboundBinary {
+            payload, delivery, ..
+        } = outbound;
+        self.frame_codec_send(CodecSend {
+            messages: CodecMessages::One(payload),
+            delivery,
+            queued_at: Instant::now(),
+        })
     }
 
     /// Re-frame a staged send that the transport has not taken yet, when
@@ -1197,8 +1397,11 @@ impl ClientCore {
     /// frame that the transport takes then matches the room at transfer.
     ///
     /// A discarded `zstd_stream` body never reached the wire, so the stream
-    /// resets: no body is encoded twice into one stream. Returns `None`
-    /// while the staged frame is current.
+    /// resets: no body is encoded twice into one stream. A batch that can no
+    /// longer go as one frame keeps its first message in the staged send
+    /// and puts the others first in the ready queue, so the driver reads
+    /// [`StagedCodecSend::messages`] again. Returns `None` while the staged
+    /// frame is current.
     pub(crate) fn refresh_staged_codec_send(
         &mut self,
         staged: &mut StagedCodecSend,
@@ -1210,7 +1413,7 @@ impl ClientCore {
             self.codecs.force_stream_reset();
         }
         Some(
-            self.finish_codec_binary(&staged.outbound)
+            self.frame_codec_messages(&mut staged.send)
                 .map(|(frame, stream)| {
                     staged.revision = self.codecs.revision();
                     staged.stream = stream;
@@ -1219,11 +1422,33 @@ impl ClientCore {
         )
     }
 
-    /// Frame one codec-connection binary send, and say whether its body
-    /// advanced the stream encoder.
-    fn finish_codec_binary(
+    /// Frame codec-connection game data for the driver's pending slot, and
+    /// keep what a re-framing needs.
+    fn frame_codec_send(
         &mut self,
-        outbound: &OutboundBinary,
+        mut send: CodecSend,
+    ) -> crate::error::Result<(Vec<u8>, StagedCodecSend)> {
+        let (frame, stream) = self.frame_codec_messages(&mut send)?;
+        Ok((
+            frame,
+            StagedCodecSend {
+                send,
+                revision: self.codecs.revision(),
+                stream,
+            },
+        ))
+    }
+
+    /// Frame the messages of `send` as one frame, and say whether its body
+    /// advanced the stream encoder.
+    ///
+    /// Two or more messages go as one batch frame when the room selects a
+    /// codec for it (see [`frame_batch`](Self::frame_batch)). Otherwise the
+    /// first message is framed alone and stays in `send`, and the others go
+    /// first in the ready queue, each to be framed alone in turn.
+    fn frame_codec_messages(
+        &mut self,
+        send: &mut CodecSend,
     ) -> crate::error::Result<(Vec<u8>, bool)> {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_codec_frame) {
@@ -1232,20 +1457,57 @@ impl ClientCore {
                 "test: codec framing failed",
             )));
         }
-        let OutboundBinary { payload, delivery } = outbound;
-        let delivery = *delivery;
+        if let CodecMessages::Batch(messages) = &mut send.messages {
+            if messages.len() > 1 {
+                if let Some(framed) = self.frame_batch(messages, send.delivery) {
+                    return Ok(framed);
+                }
+            }
+            let mut messages = std::mem::take(messages).into_iter();
+            let first = messages.next();
+            for payload in messages.rev() {
+                self.outbound
+                    .ready
+                    .push_front(StagedOutbound::Codec(CodecSend {
+                        messages: CodecMessages::One(payload),
+                        delivery: send.delivery,
+                        queued_at: send.queued_at,
+                    }));
+            }
+            if let Some(first) = first {
+                send.messages = CodecMessages::One(first);
+            }
+        }
+        match &send.messages {
+            CodecMessages::One(payload) => self.finish_codec_binary(payload, send.delivery),
+            // Unreachable: a codec send holds at least one message.
+            CodecMessages::Batch(_) => Err(crate::SignalFishError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a game-data send without a message",
+            ))),
+        }
+    }
+
+    /// Frame one codec-connection binary send, and say whether its body
+    /// advanced the stream encoder.
+    fn finish_codec_binary(
+        &mut self,
+        payload: &[u8],
+        delivery: GameDataDelivery,
+    ) -> crate::error::Result<(Vec<u8>, bool)> {
         if !self.game_data_codecs() {
             return self
-                .frame_binary_game_data(payload.clone(), delivery)
+                .frame_binary_game_data(payload.to_vec(), delivery)
                 .map(|frame| (frame, false));
         }
         let Some(format) = self.effective_game_data_format() else {
             return Err(crate::SignalFishError::BinaryFormatNotNegotiated);
         };
         let cap = self.codec_decode_cap();
+        let stream_limit = self.codec_input_limit();
         let encoded = self
             .codecs
-            .encode(format, payload, delivery, cap)
+            .encode(format, payload, delivery, cap, stream_limit)
             .unwrap_or_else(|error| {
                 // Nothing reached the wire through the failed encoder; the
                 // payload goes without a codec and the stream resets.
@@ -1254,7 +1516,7 @@ impl ClientCore {
             });
         let (codec, body) = match &encoded {
             Some(encoded) => (Some(encoded.section), encoded.body.as_slice()),
-            None => (None, payload.as_slice()),
+            None => (None, payload),
         };
         let frame = CompactClientFrame::Broadcast {
             encoding: CompactEncoding::from(format),
@@ -1276,6 +1538,384 @@ impl ClientCore {
             )));
         }
         Ok((wire, stream))
+    }
+
+    // ── Outbound staging and game-data batching ─────────────────────
+
+    /// Set the batching mode of [`SignalFishConfig::game_data_batching`].
+    pub(crate) fn set_game_data_batching(&mut self, batching: GameDataBatching) {
+        self.batching = batching;
+    }
+
+    /// The format and batch limits of this connection, or `None` when
+    /// batching does not apply: it is off, or the connection negotiated no
+    /// codecs (a frame without a codec cannot be a batch).
+    fn batch_limits(&self) -> Option<(GameDataEncoding, BatchLimits)> {
+        if !self.game_data_codecs() {
+            return None;
+        }
+        let format = self.effective_game_data_format()?;
+        BatchLimits::of(
+            self.batching,
+            self.codec_body_cap(),
+            self.codec_decode_cap(),
+        )
+        .map(|limits| (format, limits))
+    }
+
+    /// The largest codec body of one frame on this connection: the
+    /// server's payload cap for the format, bounded by the frame bound (see
+    /// [`codec_body_cap`]).
+    fn codec_body_cap(&self) -> usize {
+        codec_body_cap(
+            self.game_data_payload_cap
+                .unwrap_or(DEFAULT_SERVER_PAYLOAD_CAP),
+            self.max_inbound_frame,
+        )
+    }
+
+    /// The largest payload, or decoded batch body, that a codec may expand
+    /// (`zstd_stream`, or a batch): its codec body stays within
+    /// [`codec_body_cap`](Self::codec_body_cap) (see [`batch_body_limit`]).
+    fn codec_input_limit(&self) -> usize {
+        batch_body_limit(self.codec_body_cap())
+    }
+
+    /// Take one command from the driver's queue, queued at `queued_at`.
+    ///
+    /// The command lands in the ready queue behind everything before it,
+    /// or, for a binary game-data send that batching holds, in the held
+    /// batch. Any other command first flushes the held batch, so the wire
+    /// order is the send order. Read the result with
+    /// [`take_outbound`](Self::take_outbound).
+    pub(crate) fn push_outbound(&mut self, command: CoreCommand, queued_at: Instant) {
+        match command {
+            CoreCommand::Message(message) => {
+                self.flush_game_data_batch();
+                self.outbound
+                    .ready
+                    .push_back(StagedOutbound::Message(message, queued_at));
+            }
+            CoreCommand::Binary(frame) => {
+                self.flush_game_data_batch();
+                self.outbound.ready.push_back(StagedOutbound::Frame {
+                    frame,
+                    messages: 1,
+                    queued_at,
+                });
+            }
+            CoreCommand::CodecBinary(outbound) => self.hold_codec_binary(outbound, queued_at),
+            CoreCommand::FlushGameData => self.flush_game_data_batch(),
+        }
+    }
+
+    /// The next message or frame for the driver's free pending slot, in
+    /// send order.
+    ///
+    /// Codec game data is framed here, with the room view of this moment;
+    /// the driver keeps the frame's [`ReadyFrame::staged`] until the
+    /// transport takes the frame (see
+    /// [`refresh_staged_codec_send`](Self::refresh_staged_codec_send)).
+    ///
+    /// # Errors
+    ///
+    /// Admitted game data that cannot be framed: the drivers end the
+    /// connection as on a transport send failure.
+    pub(crate) fn take_outbound(&mut self) -> Option<crate::error::Result<Outbound>> {
+        let staged = self.outbound.ready.pop_front()?;
+        Some(match staged {
+            StagedOutbound::Message(message, queued_at) => {
+                Ok(Outbound::Message(message, queued_at))
+            }
+            StagedOutbound::Frame {
+                frame,
+                messages,
+                queued_at,
+            } => Ok(Outbound::Frame(ReadyFrame {
+                frame,
+                messages,
+                queued_at,
+                staged: None,
+            })),
+            StagedOutbound::Codec(send) => {
+                let queued_at = send.queued_at;
+                self.frame_codec_send(send).map(|(frame, staged)| {
+                    Outbound::Frame(ReadyFrame {
+                        frame,
+                        messages: staged.messages(),
+                        queued_at,
+                        staged: Some(staged),
+                    })
+                })
+            }
+        })
+    }
+
+    /// Whether a message or frame waits in the ready queue.
+    #[cfg(feature = "polling-client")]
+    pub(crate) fn has_ready_outbound(&self) -> bool {
+        !self.outbound.ready.is_empty()
+    }
+
+    /// Messages and commands that the core holds or has ready, a batch
+    /// counting each of its messages.
+    #[cfg(feature = "polling-client")]
+    pub(crate) fn outbound_depth(&self) -> u64 {
+        self.outbound.depth()
+    }
+
+    /// When the oldest staged message was queued.
+    #[cfg(feature = "polling-client")]
+    pub(crate) fn oldest_outbound(&self) -> Option<Instant> {
+        self.outbound
+            .ready
+            .iter()
+            .map(StagedOutbound::queued_at)
+            .chain(self.outbound.held.as_ref().map(|held| held.queued_at))
+            .min()
+    }
+
+    /// Drop everything staged: the connection ended. Returns how many
+    /// messages and commands were dropped.
+    pub(crate) fn abandon_outbound(&mut self) -> u64 {
+        let dropped = self.outbound.depth();
+        self.outbound = OutboundStage::default();
+        dropped
+    }
+
+    /// Whether `flush_game_data` has work: a send that batching may hold
+    /// was queued since the last flush request.
+    pub(crate) fn wants_game_data_flush(&self) -> bool {
+        self.outbound.unflushed
+    }
+
+    /// Record a command that the driver queued (see
+    /// [`CoreCommand::batch_note`]).
+    pub(crate) fn note_queued(&mut self, note: BatchNote) {
+        match note {
+            BatchNote::MayHold => {
+                self.outbound.unflushed = self.batching != GameDataBatching::Off;
+            }
+            BatchNote::Flushes => self.outbound.unflushed = false,
+        }
+    }
+
+    /// Flush the held batch when it is due at `now`: its oldest message
+    /// reached the window's `max_delay`, or batching no longer applies (the
+    /// connection ended or negotiated no codecs).
+    pub(crate) fn poll_game_data_batch(&mut self, now: Instant) {
+        if self
+            .next_game_data_batch_deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.flush_game_data_batch();
+        }
+    }
+
+    /// When [`poll_game_data_batch`](Self::poll_game_data_batch) next has
+    /// work: the window deadline of the held batch.
+    pub(crate) fn next_game_data_batch_deadline(&self) -> Option<Instant> {
+        let held = self.outbound.held.as_ref()?;
+        match self.batch_limits() {
+            Some((_, limits)) => held.queued_at.checked_add(limits.max_delay?),
+            None => Some(held.queued_at),
+        }
+    }
+
+    /// The polling driver drained its queue: the end of the application's
+    /// tick. In per-tick mode the held batch flushes. Returns whether
+    /// anything is ready to send.
+    #[cfg(feature = "polling-client")]
+    pub(crate) fn end_game_data_tick(&mut self) -> bool {
+        self.seal_game_data_tick();
+        self.has_ready_outbound()
+    }
+
+    /// A polling-driver `poll()` returns: in per-tick mode the held batch
+    /// flushes, also when the poll did not drain its queue (its send budget
+    /// ran out, or the transport has not taken the previous frame). No send
+    /// of a later tick joins the batch then. The sends that the poll did not
+    /// reach stay queued and go into the next poll's batch.
+    #[cfg(feature = "polling-client")]
+    pub(crate) fn seal_game_data_tick(&mut self) {
+        if self.batching == GameDataBatching::PerTick {
+            self.flush_game_data_batch();
+        }
+    }
+
+    /// Whether codec game data waits in the core: a held batch, or a send
+    /// that is not framed yet.
+    #[cfg(feature = "polling-client")]
+    pub(crate) fn has_codec_outbound(&self) -> bool {
+        self.outbound.held.is_some()
+            || self
+                .outbound
+                .ready
+                .iter()
+                .any(|staged| matches!(staged, StagedOutbound::Codec(_)))
+    }
+
+    /// A graceful close that flushes queued work: flush the held batch and
+    /// frame all staged codec game data now, while the connection's codec
+    /// state still exists (the disconnect that follows clears it). Inbound
+    /// frames are no longer processed, so the room view cannot change
+    /// before the transport takes the frames. Returns the messages dropped
+    /// because they could not be framed.
+    #[cfg(feature = "polling-client")]
+    pub(crate) fn frame_outbound_for_close(&mut self) -> u64 {
+        self.flush_game_data_batch();
+        let mut framed = VecDeque::with_capacity(self.outbound.ready.len());
+        let mut dropped = 0u64;
+        while let Some(staged) = self.outbound.ready.pop_front() {
+            let StagedOutbound::Codec(mut send) = staged else {
+                framed.push_back(staged);
+                continue;
+            };
+            // A batch that goes as single frames puts the rest first in the
+            // ready queue, where this loop frames them next.
+            match self.frame_codec_messages(&mut send) {
+                Ok((frame, _stream)) => framed.push_back(StagedOutbound::Frame {
+                    frame,
+                    messages: send.message_count(),
+                    queued_at: send.queued_at,
+                }),
+                Err(error) => {
+                    tracing::error!(%error, "failed to frame binary game data at close");
+                    dropped = dropped.saturating_add(send.message_count());
+                }
+            }
+        }
+        self.outbound.ready = framed;
+        dropped
+    }
+
+    /// Hold one codec-connection binary send in the batch, or make it ready
+    /// alone.
+    fn hold_codec_binary(&mut self, outbound: OutboundBinary, queued_at: Instant) {
+        let OutboundBinary {
+            payload,
+            delivery,
+            flush,
+        } = outbound;
+        let Some((format, limits)) = self.batch_limits() else {
+            self.flush_game_data_batch();
+            self.ready_codec_send(CodecMessages::One(payload), delivery, queued_at);
+            return;
+        };
+        let framed = framed_len(payload.len());
+        if self.codecs.select(format, delivery).is_none() || framed > limits.max_body {
+            // No batch can carry it now: the room selects no codec for its
+            // class (some member decodes none), or it is too large for any
+            // batch. It goes alone, after the held batch.
+            self.flush_game_data_batch();
+            self.ready_codec_send(CodecMessages::One(payload), delivery, queued_at);
+            return;
+        }
+        if self.outbound.held.as_ref().is_some_and(|held| {
+            held.delivery != delivery || held.body_len.saturating_add(framed) > limits.max_body
+        }) {
+            self.flush_game_data_batch();
+        }
+        let held = self.outbound.held.get_or_insert_with(|| HeldBatch {
+            delivery,
+            messages: Vec::new(),
+            body_len: 0,
+            queued_at,
+        });
+        held.messages.push(payload);
+        held.body_len = held.body_len.saturating_add(framed);
+        if flush || held.messages.len() >= limits.max_messages || held.body_len >= limits.max_body {
+            self.flush_game_data_batch();
+        }
+    }
+
+    /// Make the held batch ready. It is framed when it takes the driver's
+    /// pending slot: as one batch frame, or as single frames in order (see
+    /// [`frame_codec_messages`](Self::frame_codec_messages)).
+    fn flush_game_data_batch(&mut self) {
+        if let Some(held) = self.outbound.held.take() {
+            let messages = CodecMessages::from_held(held.messages);
+            self.ready_codec_send(messages, held.delivery, held.queued_at);
+        }
+    }
+
+    fn ready_codec_send(
+        &mut self,
+        messages: CodecMessages,
+        delivery: GameDataDelivery,
+        queued_at: Instant,
+    ) {
+        self.outbound
+            .ready
+            .push_back(StagedOutbound::Codec(CodecSend {
+                messages,
+                delivery,
+                queued_at,
+            }));
+    }
+
+    /// The batch frame of two or more `messages`, and whether its body
+    /// advanced the stream encoder; `None` to send them one by one.
+    ///
+    /// A `zstd_stream` batch is always kept. A `zstd` batch is kept only
+    /// when its WebSocket frame is smaller than the plain single frames
+    /// that it replaces: its body can still be discarded. A batch that
+    /// breaks a receiver's limit, or whose body a codec could expand past
+    /// the frame's codec body cap, never forms (see
+    /// [`GameDataCodecs::encode_batch`]); the core keeps its batches within
+    /// both, so this is a last guard.
+    fn frame_batch(
+        &mut self,
+        messages: &[Vec<u8>],
+        delivery: GameDataDelivery,
+    ) -> Option<(Vec<u8>, bool)> {
+        if !self.game_data_codecs() {
+            return None;
+        }
+        let format = self.effective_game_data_format()?;
+        let max_body = self.codec_decode_cap().min(self.codec_input_limit());
+        let encoded = match self
+            .codecs
+            .encode_batch(format, messages, delivery, max_body)
+        {
+            Ok(encoded) => encoded?,
+            Err(error) => {
+                tracing::warn!("game-data batch encoding failed, sending single frames: {error}");
+                return None;
+            }
+        };
+        let encoding = CompactEncoding::from(format);
+        let frame = CompactClientFrame::Broadcast {
+            encoding,
+            delivery,
+            codec: Some(encoded.section),
+            payload: &encoded.body,
+        };
+        let stream = encoded.section.codec.is_stateful();
+        if !stream {
+            let singles = messages.iter().fold(0usize, |total, message| {
+                let single = CompactClientFrame::Broadcast {
+                    encoding,
+                    delivery,
+                    codec: None,
+                    payload: message,
+                };
+                total.saturating_add(client_websocket_frame_len(single.encoded_len()))
+            });
+            if client_websocket_frame_len(frame.encoded_len()) >= singles {
+                return None;
+            }
+        }
+        let mut wire = Vec::new();
+        if let Err(error) = encode_compact_client_frame(&frame, &mut wire) {
+            if stream {
+                // The stream advanced past a body that will never be sent.
+                self.codecs.force_stream_reset();
+            }
+            tracing::warn!("failed to frame a game-data batch, sending single frames: {error}");
+            return None;
+        }
+        Some((wire, stream))
     }
 
     /// The next control message that the client sends on its own: a
@@ -1328,8 +1968,10 @@ impl ClientCore {
         Err(crate::SignalFishError::ProtocolUnsupported { mode })
     }
 
-    pub(crate) fn record_game_data_sent(&mut self) {
-        self.stats.game_data_sent = self.stats.game_data_sent.saturating_add(1);
+    /// The transport took a frame with `messages` game-data messages: one,
+    /// or each message of a batch.
+    pub(crate) fn record_game_data_sent(&mut self, messages: u64) {
+        self.stats.game_data_sent = self.stats.game_data_sent.saturating_add(messages);
     }
 
     #[cfg(feature = "tokio-runtime")]
@@ -1402,6 +2044,7 @@ impl ClientCore {
         self.snapshot.negotiated_protocol_version = None;
         self.snapshot.effective_game_data_format = None;
         self.snapshot.server_max_outbound_message_size = None;
+        self.game_data_payload_cap = None;
         self.snapshot.player_id = None;
         self.snapshot.room_id = None;
         self.snapshot.room_code = None;
@@ -3146,6 +3789,17 @@ impl ClientCore {
                         &payload.game_data_formats,
                     ));
                 self.snapshot.server_max_outbound_message_size = payload.max_outbound_message_size;
+                self.game_data_payload_cap = self
+                    .snapshot
+                    .effective_game_data_format
+                    .and_then(|format| {
+                        payload
+                            .game_data_limits
+                            .as_deref()?
+                            .iter()
+                            .find(|limit| limit.encoding == format)
+                    })
+                    .map(|limit| limit.max_bytes);
                 self.capabilities = if payload.protocol_version.is_some_and(|version| version >= 3)
                 {
                     CapabilitySet::from_tokens(&payload.capabilities)
@@ -4449,6 +5103,7 @@ mod tests {
             max_protocol_version: v3_fields,
             transports: v3_fields.map(|_| vec![MessageTransport::Websocket]),
             max_outbound_message_size: v3_fields.map(|_| 8 * 1024 * 1024),
+            game_data_limits: None,
             game_data_codecs: None,
         })
     }
@@ -11428,10 +12083,17 @@ mod tests {
             /// Prepare and frame one binary send as a driver does.
             fn send(core: &mut ClientCore, payload: &[u8], delivery: GameDataDelivery) -> Vec<u8> {
                 match core.prepare(ClientOperation::Binary(payload.to_vec(), delivery)) {
-                    Ok(CoreCommand::CodecBinary(outbound)) => core
-                        .stage_codec_binary(outbound)
-                        .map(|(frame, _staged)| frame)
-                        .expect("a codec send must frame"),
+                    Ok(command @ CoreCommand::CodecBinary(_)) => {
+                        core.push_outbound(command, Instant::now());
+                        match core.take_outbound() {
+                            Some(Ok(Outbound::Frame(ready))) => {
+                                assert_eq!(ready.messages, 1);
+                                assert!(core.take_outbound().is_none());
+                                ready.frame
+                            }
+                            _ => panic!("a codec send must frame"),
+                        }
+                    }
                     other => panic!("a codec connection must defer binary framing, got {other:?}"),
                 }
             }
@@ -12546,6 +13208,855 @@ mod tests {
                 assert!(core.snapshot.game_data_codecs.is_empty());
                 assert!(core.take_internal_message(Instant::now()).is_none());
                 assert_eq!(core.next_game_data_codec_deadline_for_tests(), None);
+            }
+
+            mod batching {
+                //! Outbound game-data batching in the shared core (server
+                //! issue #2050, client issue #319): holding, flushing, the
+                //! batch limits, and re-framing before transfer.
+
+                use super::*;
+                use crate::game_data_batching::{
+                    framed_len, GameDataBatchWindow, PORTABLE_MAX_FRAME,
+                };
+                use crate::protocol::compact::decode_compact_client_frame;
+                use crate::protocol::GameDataLimitPayload;
+                use signal_fish_codec::{decode_batch, decode_zstd_body};
+
+                fn batching_room(batching: GameDataBatching) -> ClientCore {
+                    let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                    core.set_game_data_batching(batching);
+                    core
+                }
+
+                fn window(
+                    delay_ms: u64,
+                    max_bytes: usize,
+                    max_messages: usize,
+                ) -> GameDataBatching {
+                    GameDataBatching::window(
+                        Duration::from_millis(delay_ms),
+                        max_bytes,
+                        max_messages,
+                    )
+                    .unwrap()
+                }
+
+                /// Admit one binary send and hand it to the core as a driver
+                /// does when it dequeues it.
+                fn push_at(
+                    core: &mut ClientCore,
+                    payload: &[u8],
+                    delivery: GameDataDelivery,
+                    at: Instant,
+                ) {
+                    let command = core
+                        .prepare(ClientOperation::Binary(payload.to_vec(), delivery))
+                        .expect("the send is admitted");
+                    core.note_queued(command.batch_note());
+                    core.push_outbound(command, at);
+                }
+
+                fn push(core: &mut ClientCore, payload: &[u8], delivery: GameDataDelivery) {
+                    push_at(core, payload, delivery, Instant::now());
+                }
+
+                /// Every frame that the core has ready, with its message
+                /// count; a text message is `None`.
+                fn take_all(core: &mut ClientCore) -> Vec<Option<(Vec<u8>, u64)>> {
+                    std::iter::from_fn(|| core.take_outbound())
+                        .map(|outbound| match outbound.expect("framing succeeds") {
+                            Outbound::Frame(ready) => Some((ready.frame, ready.messages)),
+                            Outbound::Message(..) => None,
+                        })
+                        .collect()
+                }
+
+                fn take_frames(core: &mut ClientCore) -> Vec<(Vec<u8>, u64)> {
+                    take_all(core)
+                        .into_iter()
+                        .map(|frame| frame.expect("only binary frames"))
+                        .collect()
+                }
+
+                /// What the server and a receiver read from the client's
+                /// frames: one stream decoder for the sender.
+                struct Receiver {
+                    stream: StreamDecoder,
+                }
+
+                /// One client frame as a receiver reads it.
+                struct Read {
+                    delivery: GameDataDelivery,
+                    codec: Option<CompactCodecSection>,
+                    /// The bytes after the compact header: the codec body,
+                    /// which the server's payload cap bounds.
+                    body_len: usize,
+                    /// The decoded body: the payload, or the batch body.
+                    decoded_len: usize,
+                    messages: Vec<Vec<u8>>,
+                }
+
+                impl Receiver {
+                    fn new() -> Self {
+                        Self {
+                            stream: StreamDecoder::new().unwrap(),
+                        }
+                    }
+
+                    fn read(&mut self, wire: &[u8]) -> Read {
+                        let CompactClientFrame::Broadcast {
+                            delivery,
+                            codec,
+                            payload,
+                            ..
+                        } = decode_compact_client_frame(wire).unwrap()
+                        else {
+                            panic!("client sends are broadcasts")
+                        };
+                        let decoded = match codec {
+                            None => payload.to_vec(),
+                            Some(section) if section.codec == GameDataCodec::ZstdStream => self
+                                .stream
+                                .decode(payload, section.reset_basis.is_some(), DEFAULT_DECODE_CAP)
+                                .unwrap(),
+                            Some(_) => decode_zstd_body(payload, DEFAULT_DECODE_CAP).unwrap(),
+                        };
+                        let messages = if codec.is_some_and(|section| section.batch) {
+                            decode_batch(&decoded, MAX_BATCH_MESSAGES)
+                                .unwrap()
+                                .into_iter()
+                                .map(<[u8]>::to_vec)
+                                .collect()
+                        } else {
+                            vec![decoded.clone()]
+                        };
+                        Read {
+                            delivery,
+                            codec,
+                            body_len: payload.len(),
+                            decoded_len: decoded.len(),
+                            messages,
+                        }
+                    }
+                }
+
+                fn numbered(index: u8, len: usize) -> Vec<u8> {
+                    let mut payload = repetitive(len);
+                    payload[0] = index;
+                    payload
+                }
+
+                #[test]
+                fn off_sends_every_message_alone() {
+                    let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                    for index in 0..3 {
+                        push(&mut core, &numbered(index, 100), GameDataDelivery::Reliable);
+                    }
+                    assert!(!core.wants_game_data_flush());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.len(), 3);
+                    let mut receiver = Receiver::new();
+                    for (index, (wire, messages)) in frames.iter().enumerate() {
+                        assert_eq!(*messages, 1);
+                        let read = receiver.read(wire);
+                        assert!(read.codec.is_some_and(|section| !section.batch));
+                        assert_eq!(read.messages, [numbered(index as u8, 100)]);
+                    }
+                }
+
+                /// Any other command flushes the held batch before it goes,
+                /// so after it an explicit flush has no work and queues
+                /// nothing.
+                #[test]
+                fn another_command_clears_the_flush_request() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    let at = Instant::now();
+                    push_at(&mut core, &numbered(0, 100), GameDataDelivery::Reliable, at);
+                    assert!(core.wants_game_data_flush());
+                    let ping = CoreCommand::Message(ClientMessage::Ping);
+                    core.note_queued(ping.batch_note());
+                    assert!(!core.wants_game_data_flush());
+                    assert_eq!(
+                        CoreCommand::Binary(vec![1]).batch_note(),
+                        BatchNote::Flushes
+                    );
+                    core.push_outbound(ping, at);
+                    // The held send goes first, then the Ping.
+                    let sent = take_all(&mut core);
+                    assert!(
+                        matches!(sent.as_slice(), [Some((_, 1)), None]),
+                        "the held send leaves before the Ping: {sent:?}"
+                    );
+                }
+
+                #[test]
+                fn per_tick_holds_sends_until_a_flush() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    let at = Instant::now();
+                    for index in 0..3 {
+                        push_at(
+                            &mut core,
+                            &numbered(index, 100),
+                            GameDataDelivery::Reliable,
+                            at,
+                        );
+                    }
+                    assert!(core.wants_game_data_flush());
+                    assert!(core.take_outbound().is_none());
+                    assert_eq!(core.outbound.depth(), 3);
+                    // Per tick has no timer: only a flush sends the batch.
+                    assert_eq!(core.next_game_data_batch_deadline(), None);
+                    core.poll_game_data_batch(at + Duration::from_secs(60));
+                    assert!(core.take_outbound().is_none());
+
+                    core.note_queued(CoreCommand::FlushGameData.batch_note());
+                    assert!(!core.wants_game_data_flush());
+                    core.push_outbound(CoreCommand::FlushGameData, at);
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.len(), 1);
+                    let (wire, messages) = &frames[0];
+                    assert_eq!(*messages, 3);
+                    // A reliable broadcast, stream reset (basis 2), batched.
+                    assert_eq!(wire[..3], [0x84, 0x38, 0x02]);
+                    let mut receiver = Receiver::new();
+                    let read = receiver.read(wire);
+                    assert_eq!(read.delivery, GameDataDelivery::Reliable);
+                    assert_eq!(
+                        read.messages,
+                        (0..3).map(|index| numbered(index, 100)).collect::<Vec<_>>()
+                    );
+                    // One frame for three messages, smaller than one message.
+                    assert!(wire.len() < 100, "{}", wire.len());
+
+                    // The next batch continues the stream.
+                    for index in 3..5 {
+                        push(&mut core, &numbered(index, 100), GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, at);
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.len(), 1);
+                    assert_eq!(frames[0].0[..2], [0x84, 0x28]);
+                    assert_eq!(
+                        receiver.read(&frames[0].0).messages,
+                        [numbered(3, 100), numbered(4, 100)]
+                    );
+                    // A flush without held messages is a no-op.
+                    core.push_outbound(CoreCommand::FlushGameData, at);
+                    assert!(core.take_outbound().is_none());
+                }
+
+                #[test]
+                fn another_class_key_or_command_flushes_the_held_batch_first() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    let latest_7 = GameDataDelivery::Latest { key: 7 };
+                    let sends = [
+                        (0, GameDataDelivery::Reliable),
+                        (1, GameDataDelivery::Reliable),
+                        (2, GameDataDelivery::Volatile),
+                        (3, latest_7),
+                        (4, latest_7),
+                        (5, GameDataDelivery::Latest { key: 8 }),
+                    ];
+                    for (index, delivery) in sends {
+                        push(&mut core, &numbered(index, 200), delivery);
+                    }
+                    let ping = core.prepare(ClientOperation::Ping).unwrap();
+                    core.push_outbound(ping, Instant::now());
+                    push(&mut core, &numbered(6, 200), GameDataDelivery::Reliable);
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+
+                    let taken = take_all(&mut core);
+                    let mut receiver = Receiver::new();
+                    let mut shape = Vec::new();
+                    let mut sent = Vec::new();
+                    for frame in taken {
+                        let Some((wire, messages)) = frame else {
+                            shape.push(("text", 0, false));
+                            continue;
+                        };
+                        let read = receiver.read(&wire);
+                        assert_eq!(read.messages.len() as u64, messages);
+                        let class = match read.delivery {
+                            GameDataDelivery::Reliable => "reliable",
+                            GameDataDelivery::Volatile => "volatile",
+                            GameDataDelivery::Latest { key: 7 } => "latest 7",
+                            GameDataDelivery::Latest { .. } => "latest 8",
+                        };
+                        shape.push((class, messages, read.codec.is_some_and(|s| s.batch)));
+                        sent.extend(read.messages);
+                    }
+                    assert_eq!(
+                        shape,
+                        [
+                            ("reliable", 2, true),
+                            ("volatile", 1, false),
+                            ("latest 7", 2, true),
+                            ("latest 8", 1, false),
+                            ("text", 0, false),
+                            ("reliable", 1, false),
+                        ]
+                    );
+                    // Every message once, in send order.
+                    assert_eq!(
+                        sent,
+                        (0..7).map(|index| numbered(index, 200)).collect::<Vec<_>>()
+                    );
+                }
+
+                #[test]
+                fn a_window_flushes_at_its_delay_or_its_limits() {
+                    let mut core = batching_room(window(20, 1000, 4));
+                    let at = Instant::now();
+                    // The message limit: the fourth send flushes.
+                    for index in 0..4 {
+                        push_at(
+                            &mut core,
+                            &numbered(index, 50),
+                            GameDataDelivery::Reliable,
+                            at,
+                        );
+                    }
+                    assert_eq!(
+                        take_frames(&mut core)
+                            .iter()
+                            .map(|(_, n)| *n)
+                            .collect::<Vec<_>>(),
+                        [4]
+                    );
+
+                    // The delay, from the oldest held message.
+                    push_at(&mut core, &numbered(4, 50), GameDataDelivery::Reliable, at);
+                    let later = at + Duration::from_millis(5);
+                    push_at(
+                        &mut core,
+                        &numbered(5, 50),
+                        GameDataDelivery::Reliable,
+                        later,
+                    );
+                    let due = at + Duration::from_millis(20);
+                    assert_eq!(core.next_game_data_batch_deadline(), Some(due));
+                    core.poll_game_data_batch(due - Duration::from_millis(1));
+                    assert!(core.take_outbound().is_none());
+                    core.poll_game_data_batch(due);
+                    assert_eq!(
+                        take_frames(&mut core)
+                            .iter()
+                            .map(|(_, n)| *n)
+                            .collect::<Vec<_>>(),
+                        [2]
+                    );
+                    assert_eq!(core.next_game_data_batch_deadline(), None);
+
+                    // The byte limit: three 300-byte messages fill 906 of
+                    // the 1000 bytes; the fourth starts the next batch.
+                    for index in 6..10 {
+                        push_at(
+                            &mut core,
+                            &numbered(index, 300),
+                            GameDataDelivery::Reliable,
+                            at,
+                        );
+                    }
+                    assert_eq!(
+                        take_frames(&mut core)
+                            .iter()
+                            .map(|(_, n)| *n)
+                            .collect::<Vec<_>>(),
+                        [3]
+                    );
+                    // A message too large for any batch goes alone, after
+                    // the held one.
+                    push_at(
+                        &mut core,
+                        &numbered(10, 999),
+                        GameDataDelivery::Reliable,
+                        at,
+                    );
+                    assert_eq!(
+                        take_frames(&mut core)
+                            .iter()
+                            .map(|(_, n)| *n)
+                            .collect::<Vec<_>>(),
+                        [1, 1]
+                    );
+                }
+
+                #[test]
+                fn a_send_that_asks_for_a_flush_sends_the_held_batch_at_once() {
+                    let mut core = batching_room(window(1000, 4096, 64));
+                    push(&mut core, &numbered(0, 100), GameDataDelivery::Reliable);
+                    push(&mut core, &numbered(1, 100), GameDataDelivery::Reliable);
+                    assert!(core.take_outbound().is_none());
+                    let mut command = core
+                        .prepare(ClientOperation::Binary(
+                            numbered(2, 100),
+                            GameDataDelivery::Reliable,
+                        ))
+                        .unwrap();
+                    command.request_flush();
+                    assert_eq!(command.batch_note(), BatchNote::Flushes);
+                    core.note_queued(command.batch_note());
+                    assert!(!core.wants_game_data_flush());
+                    core.push_outbound(command, Instant::now());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.len(), 1);
+                    assert_eq!(
+                        Receiver::new().read(&frames[0].0).messages,
+                        [numbered(0, 100), numbered(1, 100), numbered(2, 100)]
+                    );
+                }
+
+                #[test]
+                fn a_zstd_batch_goes_only_when_it_is_smaller_than_its_single_frames() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    for index in 0..3 {
+                        push(&mut core, &numbered(index, 100), GameDataDelivery::Volatile);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.len(), 1);
+                    assert_eq!(frames[0].0[..2], [0x86, 0x08]);
+                    assert_eq!(Receiver::new().read(&frames[0].0).messages.len(), 3);
+
+                    // Noise does not compress: the batch would not save a
+                    // byte, so the messages go one by one, in order.
+                    let mut state = 0x2545_f491_u32;
+                    let noise: Vec<Vec<u8>> = (0..3)
+                        .map(|_| {
+                            (0..40)
+                                .map(|_| {
+                                    state ^= state << 13;
+                                    state ^= state >> 17;
+                                    state ^= state << 5;
+                                    state.to_le_bytes()[1]
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    for payload in &noise {
+                        push(&mut core, payload, GameDataDelivery::Volatile);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.len(), 3);
+                    for ((wire, messages), payload) in frames.iter().zip(&noise) {
+                        assert_eq!(*messages, 1);
+                        let read = Receiver::new().read(wire);
+                        assert_eq!(read.codec, None);
+                        assert_eq!(read.messages, std::slice::from_ref(payload));
+                    }
+                }
+
+                #[test]
+                fn a_batch_never_decodes_past_the_decode_cap() {
+                    // The receivers' decoded-size cap is the server's
+                    // outbound frame cap, here far below its payload cap.
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    core.snapshot.server_max_outbound_message_size = Some(1000);
+                    // 248-byte messages take 250 bytes in a batch body: four
+                    // fill the cap exactly and flush.
+                    for index in 0..4 {
+                        push(&mut core, &numbered(index, 248), GameDataDelivery::Reliable);
+                    }
+                    let mut receiver = Receiver::new();
+                    let frames_at_cap = take_frames(&mut core);
+                    assert_eq!(frames_at_cap.len(), 1);
+                    let read = receiver.read(&frames_at_cap[0].0);
+                    assert_eq!(read.decoded_len, 1000);
+                    assert_eq!(read.messages.len(), 4);
+
+                    // 300-byte messages: three per batch.
+                    for index in 0..10 {
+                        push(&mut core, &numbered(index, 300), GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(
+                        frames.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+                        [3, 3, 3, 1]
+                    );
+                    for (wire, _) in &frames {
+                        let read = receiver.read(wire);
+                        assert!(read.decoded_len <= 1000, "{}", read.decoded_len);
+                    }
+                    // A message above the cap goes alone and plain.
+                    push(&mut core, &numbered(10, 1200), GameDataDelivery::Reliable);
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.len(), 1);
+                    assert_eq!(receiver.read(&frames[0].0).codec, None);
+                }
+
+                #[test]
+                fn a_batch_holds_at_most_4096_messages() {
+                    for batching in [
+                        GameDataBatching::PerTick,
+                        window(1000, GameDataBatchWindow::MAX_BYTES, 4096),
+                    ] {
+                        let mut core = batching_room(batching);
+                        for index in 0..5000u32 {
+                            push(
+                                &mut core,
+                                &[index.to_le_bytes()[0]],
+                                GameDataDelivery::Reliable,
+                            );
+                        }
+                        core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                        let frames = take_frames(&mut core);
+                        assert_eq!(
+                            frames.iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+                            [4096, 904]
+                        );
+                        let mut receiver = Receiver::new();
+                        let mut sent = Vec::new();
+                        for (wire, _) in &frames {
+                            // The receiver's own bound accepts both.
+                            sent.extend(receiver.read(wire).messages);
+                        }
+                        assert_eq!(sent.len(), 5000);
+                        assert!(sent.iter().enumerate().all(
+                            |(index, message)| message[..] == [(index as u32).to_le_bytes()[0]]
+                        ));
+                    }
+                }
+
+                #[test]
+                fn protocol_info_game_data_limits_bound_the_batch_body() {
+                    let mut core = ClientCore::new_with_capabilities(
+                        Some(GameDataEncoding::MessagePack),
+                        ProtocolViolationPolicy::Disconnect,
+                        true,
+                        codec_capabilities(),
+                    );
+                    let _ = process(&mut core, authenticated());
+                    let ServerMessage::ProtocolInfo(mut payload) = codec_protocol_info(&CODEC_IDS)
+                    else {
+                        unreachable!("codec_protocol_info returns ProtocolInfo")
+                    };
+                    payload.game_data_limits = Some(vec![
+                        GameDataLimitPayload {
+                            encoding: GameDataEncoding::Json,
+                            max_bytes: 100,
+                        },
+                        GameDataLimitPayload {
+                            encoding: GameDataEncoding::MessagePack,
+                            max_bytes: 2048,
+                        },
+                    ]);
+                    assert_clean(&process(&mut core, ServerMessage::ProtocolInfo(payload)));
+                    assert_eq!(core.game_data_payload_cap, Some(2048));
+                    core.set_game_data_batching(GameDataBatching::PerTick);
+                    // 2048 less the codec margin of 8 + 128 bytes.
+                    assert_eq!(core.batch_limits().map(|(_, l)| l.max_body), Some(1912));
+                    core.clear_session();
+                    assert_eq!(core.game_data_payload_cap, None);
+                }
+
+                #[test]
+                fn a_staged_batch_follows_room_changes_until_the_transport_takes_it() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    for index in 0..3 {
+                        push(&mut core, &numbered(index, 100), GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let Some(Ok(Outbound::Frame(ready))) = core.take_outbound() else {
+                        panic!("the batch is ready")
+                    };
+                    assert_eq!(ready.frame[..3], [0x84, 0x38, 0x02]);
+                    let mut staged = ready.staged.expect("a codec send is staged");
+                    assert_eq!(staged.messages(), 3);
+                    assert!(core.refresh_staged_codec_send(&mut staged).is_none());
+                    // A codec member joins: the batch resets with the new
+                    // basis and still carries all three messages.
+                    let joined = with_codecs(indexed(player(7), 3), Some(&CODEC_IDS));
+                    let _ = process(&mut core, ServerMessage::PlayerJoined { player: joined });
+                    let wire = core
+                        .refresh_staged_codec_send(&mut staged)
+                        .expect("the room changed")
+                        .unwrap();
+                    assert_eq!(wire[..3], [0x84, 0x38, 0x03]);
+                    assert_eq!(staged.messages(), 3);
+                    assert_eq!(Receiver::new().read(&wire).messages.len(), 3);
+
+                    // A member without codecs joins: no codec carries the
+                    // batch, so its messages go one by one, in order.
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    for index in 0..3 {
+                        push(&mut core, &numbered(index, 100), GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let ping = core.prepare(ClientOperation::Ping).unwrap();
+                    core.push_outbound(ping, Instant::now());
+                    let Some(Ok(Outbound::Frame(ready))) = core.take_outbound() else {
+                        panic!("the batch is ready")
+                    };
+                    let mut staged = ready.staged.expect("a codec send is staged");
+                    let plain = with_codecs(indexed(player(7), 3), None);
+                    assert_clean(&process(
+                        &mut core,
+                        ServerMessage::PlayerJoined { player: plain },
+                    ));
+                    let wire = core
+                        .refresh_staged_codec_send(&mut staged)
+                        .expect("the room changed")
+                        .unwrap();
+                    assert_eq!(staged.messages(), 1);
+                    let mut first = vec![0x04];
+                    first.extend_from_slice(&numbered(0, 100));
+                    assert_eq!(wire, first);
+                    let rest = take_all(&mut core);
+                    assert_eq!(rest.len(), 3, "two singles, then the ping");
+                    for (index, frame) in rest.iter().take(2).enumerate() {
+                        let (wire, messages) = frame.as_ref().expect("a binary frame");
+                        assert_eq!(*messages, 1);
+                        let mut expected = vec![0x04];
+                        expected.extend_from_slice(&numbered(index as u8 + 1, 100));
+                        assert_eq!(*wire, expected);
+                    }
+                    assert!(rest[2].is_none());
+                }
+
+                #[test]
+                fn a_reframed_batch_reset_keeps_the_resync_basis_it_served() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    let _ = process(
+                        &mut core,
+                        ServerMessage::GameDataCodecResyncRequested { by: 9 },
+                    );
+                    for index in 0..3 {
+                        push(&mut core, &numbered(index, 100), GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let Some(Ok(Outbound::Frame(ready))) = core.take_outbound() else {
+                        panic!("the batch is ready")
+                    };
+                    assert_eq!(ready.frame[..3], [0x84, 0x38, 0x09]);
+                    let mut staged = ready.staged.expect("a codec send is staged");
+                    // A member leaves before the transport takes the batch:
+                    // the re-framed reset still serves the request.
+                    let _ = process(
+                        &mut core,
+                        ServerMessage::PlayerLeft {
+                            player_id: PlayerId::from_u128(PEER),
+                            epoch: Some(1),
+                            final_seq: Some(0),
+                        },
+                    );
+                    let wire = core
+                        .refresh_staged_codec_send(&mut staged)
+                        .expect("the room changed")
+                        .unwrap();
+                    assert_eq!(wire[..3], [0x84, 0x38, 0x09]);
+                    assert_eq!(staged.messages(), 3);
+                    assert_eq!(Receiver::new().read(&wire).messages.len(), 3);
+                }
+
+                #[test]
+                fn a_room_without_a_codec_for_the_class_sends_at_once() {
+                    // The peer decodes no codec: nothing can carry a batch,
+                    // so batching adds no delay.
+                    let mut core =
+                        codec_room_with(ProtocolViolationPolicy::Disconnect, &CODEC_IDS, None);
+                    core.set_game_data_batching(GameDataBatching::PerTick);
+                    push(&mut core, &numbered(0, 100), GameDataDelivery::Reliable);
+                    push(&mut core, &numbered(1, 100), GameDataDelivery::Reliable);
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.len(), 2);
+                    assert!(frames.iter().all(|(wire, n)| *n == 1 && wire[0] == 0x04));
+                }
+
+                #[test]
+                fn a_failed_batch_framing_is_an_error_for_the_driver() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    for index in 0..3 {
+                        push(&mut core, &numbered(index, 100), GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    core.fail_next_codec_frame = true;
+                    assert!(matches!(core.take_outbound(), Some(Err(_))));
+                    assert!(core.take_outbound().is_none());
+                }
+
+                #[test]
+                fn held_game_data_ends_with_the_connection() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    let at = Instant::now();
+                    push_at(&mut core, &numbered(0, 100), GameDataDelivery::Reliable, at);
+                    push_at(&mut core, &numbered(1, 100), GameDataDelivery::Reliable, at);
+                    let ping = core.prepare(ClientOperation::Ping).unwrap();
+                    core.push_outbound(ping, at);
+                    push_at(&mut core, &numbered(2, 100), GameDataDelivery::Reliable, at);
+                    assert_eq!(core.outbound.depth(), 4);
+                    // Once batching no longer applies, a held batch is due.
+                    core.clear_session();
+                    assert_eq!(core.next_game_data_batch_deadline(), Some(at));
+                    assert_eq!(core.abandon_outbound(), 4);
+                    assert!(core.take_outbound().is_none());
+                    assert_eq!(core.next_game_data_batch_deadline(), None);
+                }
+
+                /// A single send, and a held batch of one message, stage
+                /// their message inline: only a batch allocates a list.
+                #[test]
+                fn a_single_send_stages_its_message_inline() {
+                    let staged_inline = |core: &ClientCore| {
+                        matches!(
+                            core.outbound.ready.front(),
+                            Some(StagedOutbound::Codec(CodecSend {
+                                messages: CodecMessages::One(_),
+                                ..
+                            }))
+                        )
+                    };
+                    let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                    push(&mut core, &numbered(0, 100), GameDataDelivery::Reliable);
+                    assert!(staged_inline(&core));
+                    assert_eq!(take_frames(&mut core).len(), 1);
+
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    push(&mut core, &numbered(1, 100), GameDataDelivery::Reliable);
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    assert!(staged_inline(&core));
+                    push(&mut core, &numbered(2, 100), GameDataDelivery::Reliable);
+                    push(&mut core, &numbered(3, 100), GameDataDelivery::Reliable);
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 2]);
+                }
+
+                /// `len` bytes that no codec shrinks.
+                fn noise(seed: u32, len: usize) -> Vec<u8> {
+                    let mut state = seed | 1;
+                    (0..len)
+                        .map(|_| {
+                            state ^= state << 13;
+                            state ^= state >> 17;
+                            state ^= state << 5;
+                            state.to_le_bytes()[0]
+                        })
+                        .collect()
+                }
+
+                /// Send one reliable payload with batching off and read its
+                /// frame.
+                fn send_one(core: &mut ClientCore, payload: &[u8]) -> (usize, Read) {
+                    push(core, payload, GameDataDelivery::Reliable);
+                    let frames = take_frames(core);
+                    assert_eq!(frames.len(), 1);
+                    let (wire, messages) = &frames[0];
+                    assert_eq!(*messages, 1);
+                    (wire.len(), Receiver::new().read(wire))
+                }
+
+                /// The stream body of an incompressible payload is larger
+                /// than the payload: a payload near the server's payload cap
+                /// does not use the stream, so its frame stays within the
+                /// cap, and the receivers' streams never see a body that the
+                /// server refuses.
+                #[test]
+                fn a_payload_near_the_cap_does_not_use_the_stream() {
+                    let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                    let payload = noise(1, 65_535);
+                    let (_, read) = send_one(&mut core, &payload);
+                    assert_eq!(read.codec, None, "noise goes plain, not as a stream");
+                    assert!(
+                        read.body_len <= DEFAULT_SERVER_PAYLOAD_CAP,
+                        "{}",
+                        read.body_len
+                    );
+                    assert_eq!(read.messages, [payload]);
+                    // The stream goes on with a reset.
+                    let (_, read) = send_one(&mut core, &repetitive(200));
+                    assert!(read
+                        .codec
+                        .is_some_and(|section| section.codec == GameDataCodec::ZstdStream
+                            && section.is_reset()));
+                }
+
+                /// A payload at the codec input limit still uses the stream,
+                /// and its frame fits the frame bound; one byte more does
+                /// not use it.
+                #[test]
+                fn a_payload_at_the_limit_still_uses_the_stream() {
+                    let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                    let limit = core.codec_input_limit();
+                    assert_eq!(limit, 65_123);
+                    let payload = noise(2, limit);
+                    let (wire_len, read) = send_one(&mut core, &payload);
+                    assert!(read
+                        .codec
+                        .is_some_and(|section| section.codec == GameDataCodec::ZstdStream));
+                    assert!(read.body_len > limit, "noise grows in the stream");
+                    assert!(read.body_len <= core.codec_body_cap(), "{}", read.body_len);
+                    assert!(wire_len <= PORTABLE_MAX_FRAME, "{wire_len}");
+                    assert_eq!(read.messages, [payload]);
+
+                    let (_, read) = send_one(&mut core, &noise(3, limit + 1));
+                    assert_eq!(read.codec, None);
+                }
+
+                /// A transport that declares a frame bound lowers the
+                /// limit for a stream payload and a batch to fit it.
+                #[test]
+                fn a_transport_frame_bound_lowers_the_codec_limit() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    core.set_max_inbound_frame(Some(4096));
+                    // 4096 - 28 bytes of frame overhead, less the margin.
+                    assert_eq!(core.codec_body_cap(), 4068);
+                    assert_eq!(core.codec_input_limit(), 3925);
+                    assert_eq!(core.batch_limits().map(|(_, l)| l.max_body), Some(3925));
+
+                    core.set_game_data_batching(GameDataBatching::Off);
+                    let (wire_len, read) = send_one(&mut core, &noise(4, 3925));
+                    assert!(read.codec.is_some(), "the stream at the limit");
+                    assert!(wire_len <= 4096, "{wire_len}");
+                    let (_, read) = send_one(&mut core, &noise(5, 3926));
+                    assert_eq!(read.codec, None);
+
+                    // Two messages that fill more than the limit go in two
+                    // frames, each within the bound.
+                    core.set_game_data_batching(GameDataBatching::PerTick);
+                    for seed in [6, 7] {
+                        push(&mut core, &noise(seed, 2000), GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 1]);
+                    assert!(frames.iter().all(|(wire, _)| wire.len() <= 4096));
+                }
+
+                /// A server that advertises a payload cap above 64 KiB does
+                /// not make batches larger than the portable frame: two
+                /// 40 KiB messages that do not compress go in two frames
+                /// that a 65,535-byte outbound buffer accepts.
+                #[test]
+                fn a_raised_server_cap_keeps_batches_within_the_portable_frame() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    core.game_data_payload_cap = Some(1 << 20);
+                    let payloads = [noise(8, 40 * 1024), noise(9, 40 * 1024)];
+                    for payload in &payloads {
+                        push(&mut core, payload, GameDataDelivery::Reliable);
+                    }
+                    core.push_outbound(CoreCommand::FlushGameData, Instant::now());
+                    let frames = take_frames(&mut core);
+                    assert_eq!(frames.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 1]);
+                    let mut receiver = Receiver::new();
+                    let mut sent = Vec::new();
+                    for (wire, _) in &frames {
+                        assert!(wire.len() <= PORTABLE_MAX_FRAME, "{}", wire.len());
+                        sent.extend(receiver.read(wire).messages);
+                    }
+                    assert_eq!(sent, payloads);
+                    assert_eq!(core.codec_body_cap(), 65_506);
+                }
+
+                #[test]
+                fn framed_lengths_match_the_codec_crate() {
+                    for len in [0usize, 1, 127, 128, 300, 16_383, 16_384] {
+                        let body = signal_fish_codec::encode_batch([vec![0u8; len]]).unwrap();
+                        assert_eq!(body.len(), framed_len(len), "{len}");
+                    }
+                }
             }
         }
     }

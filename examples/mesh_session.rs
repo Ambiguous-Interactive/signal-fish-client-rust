@@ -301,6 +301,7 @@ fn protocol_info() -> ServerMessage {
         max_protocol_version: Some(3),
         transports: Some(vec![MessageTransport::Websocket]),
         max_outbound_message_size: Some(8_388_608),
+        game_data_limits: None,
         game_data_codecs: None,
     })
 }

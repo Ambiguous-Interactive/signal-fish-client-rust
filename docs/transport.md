@@ -101,7 +101,8 @@ forwards to an inner transport should forward this call too.
 
 [Game-data codecs](client.md#game-data-codecs) change nothing here: a codec
 frame is a compact frame whose payload is compressed, the drivers compress
-before `poll_send`, and the compact tag covers the whole frame.
+before `poll_send`, and the compact tag covers the whole frame. A
+[game-data batch](client.md#game-data-batching) is one such frame too.
 
 ## Datagram and raw-stream scope
 

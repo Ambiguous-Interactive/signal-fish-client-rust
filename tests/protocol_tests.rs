@@ -496,6 +496,7 @@ fn server_message_protocol_info_round_trip() {
         max_protocol_version: None,
         transports: None,
         max_outbound_message_size: None,
+        game_data_limits: None,
         game_data_codecs: None,
     });
     let deser = round_trip(&msg);
@@ -1805,6 +1806,7 @@ fn protocol_info_v2_negotiation_omits_version_fields() {
         max_protocol_version: None,
         transports: None,
         max_outbound_message_size: None,
+        game_data_limits: None,
         game_data_codecs: None,
     };
     let json = serde_json::to_string(&payload).expect("ser");
@@ -1854,6 +1856,7 @@ fn protocol_info_advertised_outbound_limit_round_trips_on_v3_only() {
         max_protocol_version: None,
         transports: None,
         max_outbound_message_size: Some(EIGHT_MIB),
+        game_data_limits: None,
         game_data_codecs: None,
     };
     let json = serde_json::to_string(&advertised).expect("ser");
@@ -1861,6 +1864,38 @@ fn protocol_info_advertised_outbound_limit_round_trips_on_v3_only() {
         json.contains(r#""max_outbound_message_size":8388608"#),
         "{json}"
     );
+}
+
+/// `game_data_limits` (server #634) names a per-encoding payload cap; it
+/// is absent unless the deployment configures one.
+#[test]
+fn protocol_info_game_data_limits_round_trip() {
+    let json = r#"{"capabilities":[],"game_data_formats":["json","message_pack"],"protocol_version":3,"game_data_limits":[{"encoding":"json","max_bytes":4096},{"encoding":"message_pack","max_bytes":2048}]}"#;
+    let payload: ProtocolInfoPayload = serde_json::from_str(json).expect("deser");
+    assert_eq!(
+        payload.game_data_limits,
+        Some(vec![
+            signal_fish_client::GameDataLimitPayload {
+                encoding: GameDataEncoding::Json,
+                max_bytes: 4096,
+            },
+            signal_fish_client::GameDataLimitPayload {
+                encoding: GameDataEncoding::MessagePack,
+                max_bytes: 2048,
+            },
+        ])
+    );
+    let reserialized = serde_json::to_string(&payload).expect("ser");
+    assert!(
+        reserialized.contains(r#""game_data_limits":[{"encoding":"json","max_bytes":4096},{"encoding":"message_pack","max_bytes":2048}]"#),
+        "{reserialized}"
+    );
+    let absent: ProtocolInfoPayload =
+        serde_json::from_str(r#"{"capabilities":[],"game_data_formats":[]}"#).expect("deser");
+    assert_eq!(absent.game_data_limits, None);
+    assert!(!serde_json::to_string(&absent)
+        .expect("ser")
+        .contains("game_data_limits"));
 }
 
 #[test]
@@ -1871,6 +1906,7 @@ fn protocol_info_rejects_explicit_null_optional_negotiation_fields() {
         "max_protocol_version",
         "transports",
         "max_outbound_message_size",
+        "game_data_limits",
     ] {
         let json = format!(r#"{{"capabilities":[],"game_data_formats":[],"{field}":null}}"#);
         assert!(
@@ -2990,6 +3026,7 @@ fn protocol_info_payload_round_trip_minimal() {
         max_protocol_version: None,
         transports: None,
         max_outbound_message_size: None,
+        game_data_limits: None,
         game_data_codecs: None,
     };
     let deser = round_trip(&payload);

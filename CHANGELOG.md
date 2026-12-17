@@ -62,7 +62,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server's `max_outbound_message_size`) is sent uncompressed, an inbound
   batch holds at most 4096 messages, and a codec frame that the transport
   has not taken yet is re-framed when the room changes. A codec send that
-  cannot be framed ends the connection like a transport send failure. (#319)
+  cannot be framed ends the connection like a transport send failure. A
+  reliable payload uses `zstd_stream` only when its stream body is sure to
+  fit the frame: the server's payload cap for the format (64 KiB when
+  `ProtocolInfo` names none), a 65,534-byte frame (the default outbound
+  buffer of Godot's `WebSocketPeer`), and the transport's
+  `max_frame_hint`, each less the margin for the worst-case codec
+  expansion. A larger payload goes as `zstd` when that saves a byte, else
+  uncompressed, so the stream of an incompressible payload near the cap
+  never makes a frame that the server refuses or that the transport cannot
+  send. (#319)
 - The `game-data-codecs` cargo feature (default) builds the codecs in through
   `signal-fish-codec`, which compiles the bundled C zstd. The Godot adapter
   gains a `game-data-codecs` feature (default) that enables it, so Godot
@@ -70,6 +79,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SignalFishEvent::GameDataCodecResyncRequested { by }` reports that the
   member with room index `by` asked this client to reset its compression
   stream; the client resets on its own. (#319)
+- Opt-in game-data batching (server #2050).
+  `SignalFishConfig::with_game_data_batching` selects
+  `GameDataBatching::Off` (the default), `PerTick`, or
+  `Window(GameDataBatchWindow)`. On a codec connection the client holds
+  binary sends of one class and key and sends them as one compressed batch
+  frame, which receivers split back into one event per message. A send of
+  another class or key, or any other command, flushes the batch first, so
+  the wire keeps the call order. `send_binary_game_data_and_flush` and
+  `flush_game_data` on both drivers and the `SignalFishClientApi` trait
+  (defaulted for other implementations) flush on demand. The polling client
+  flushes and seals a per-tick batch in every `poll()`, also in a poll whose
+  send budget runs out; the async client needs `flush_game_data()`. A
+  graceful async `shutdown()` sends the held batch and the other work that
+  the loop took from the command queue before the close, framed for the
+  closing connection, as a flushing polling `close()` does. A batch stays
+  within the same codec limit as a `zstd_stream` payload (the server's payload cap, a 65,534-byte frame,
+  and the transport's `max_frame_hint`, less a codec margin), within the
+  receivers' decoded-size cap, and at 4096 messages or fewer, so a batch
+  never stalls Godot's 65,535-byte outbound buffer, even when the server
+  advertises a larger cap. A `zstd` batch that is not smaller than its
+  messages sent one by one goes as single frames. `ClientStats::game_data_sent` and the polling
+  queue diagnostics count each message of a batch. (#319)
+- `ProtocolInfoPayload::game_data_limits` reads the per-encoding game-data
+  payload caps of server #634 as `GameDataLimitPayload` entries; batching
+  keeps each batch within the cap of the effective format. (#319)
 
 ### Changed
 
@@ -125,6 +159,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ServerMessage` and `SignalFishEvent` add
   `GameDataCodecResyncRequested { by }`. Exhaustive matches must add arms.
   (#319)
+- **Breaking:** `SignalFishConfig` adds the public
+  `game_data_batching: GameDataBatching` field (default `Off`), and
+  `ProtocolInfoPayload` adds
+  `game_data_limits: Option<Vec<GameDataLimitPayload>>`. Struct literals must
+  add them, as `GameDataBatching::Off` and `None`, or build the config with
+  `SignalFishConfig::new`. (#319)
 
 ### Fixed
 

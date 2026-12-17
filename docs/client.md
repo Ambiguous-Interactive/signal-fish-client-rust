@@ -49,6 +49,7 @@ let config = SignalFishConfig::new("mb_app_abc123");
 | `reconnect_policy` | `Option<ReconnectPolicy>` | `None` | Opt the async client into automatic reconnection with backoff (`None` keeps recovery fully manual). See [Automatic reconnection](#automatic-reconnection-opt-in). |
 | `compact_game_data` | `bool` | `false` | Request compact game-data frames on a protocol-v3 configuration. Has no effect without v3 or when the server does not offer the capability. See [Compact game data](#compact-game-data). |
 | `game_data_codecs` | `bool` | `true` | Request automatic game-data codecs along with compact game data. Has no effect without `compact_game_data`, without the `game-data-codecs` cargo feature, or when the server does not offer the capability. See [Game-data codecs](#game-data-codecs). |
+| `game_data_batching` | `GameDataBatching` | `Off` | Send several binary game-data messages in one codec frame: `Off`, `PerTick`, or `Window`. Takes effect only on a connection that negotiated game-data codecs. See [Game-data batching](#game-data-batching). |
 
 ### Builder Methods
 
@@ -69,6 +70,7 @@ All builder methods are `#[must_use]` — you must chain or assign the return va
 | `.with_connect_token(token)` | `impl Into<String>` | Present a control-plane-minted tenant token on `Authenticate`. Secret: redacted from `Debug`/tracing; rotate by issuing a fresh token and starting a new client. |
 | `.enable_compact_game_data()` | — | Request compact game-data frames (with `enable_v3()`). See [Compact game data](#compact-game-data). |
 | `.disable_game_data_codecs()` | — | Keep compact frames uncompressed: do not request `game_data_codecs`. See [Game-data codecs](#game-data-codecs). |
+| `.with_game_data_batching(mode)` | `GameDataBatching` | Batch binary game data per tick or in a time window. See [Game-data batching](#game-data-batching). |
 
 ### Full Example
 
@@ -550,6 +552,13 @@ application code:
   resumes with a reset once the last such member leaves. A payload above
   the server's outbound frame cap (`server_max_outbound_message_size`) also
   goes uncompressed. JSON sends stay text `GameData`.
+- The stream body of a payload that does not compress is larger than the
+  payload, and a stream body must reach the wire once encoded. So a
+  reliable payload uses `zstd_stream` only up to the
+  [codec input limit](#codec-input-limit) (65,123 bytes by default). A
+  larger payload uses `zstd` when that saves a byte, else goes
+  uncompressed, and the stream resumes with a reset. No codec frame is
+  then larger than the server accepts or the transport can send.
 - Received codec frames arrive as the usual `GameData` and `GameDataBinary`
   events. A batch frame delivers one event for each message.
 - A compressed body that does not decode surfaces as `DecodeFailed`. If it
@@ -571,6 +580,123 @@ let config = SignalFishConfig::new("mb_app_abc123")
 
 See [Protocol: Game-data codecs](protocol.md#game-data-codecs-negotiated-v3)
 for the selection, reset, and recovery rules.
+
+#### Game-data batching
+
+A codec connection can also send several binary game-data messages in one
+frame (server issue #2050). The messages share one header, one compressed
+body, and one WebSocket frame, so they compress against each other, and the
+server charges the frame once against its rate limits and gives it one
+`seq`. Receivers get each message as its own `GameDataBinary` event, in
+order. A held message waits, so batching is off by default. Choose a mode
+with `with_game_data_batching`:
+
+| Mode | A held batch flushes |
+|---|---|
+| `GameDataBatching::Off` (default) | Never held: each message is its own frame. |
+| `GameDataBatching::PerTick` | At the end of the application's tick: in every `poll()` of the polling client, or at `flush_game_data()` on the async client. |
+| `GameDataBatching::window(max_delay, max_bytes, max_messages)` | When the oldest held message has waited `max_delay` (1 ms to 1 s), or the decoded batch reaches `max_bytes` (64 B to 1 MiB) or `max_messages` (2 to 4096). |
+
+```rust,ignore
+use signal_fish_client::{GameDataBatching, SignalFishConfig};
+use std::time::Duration;
+
+// Godot or any game loop that polls once per frame.
+let config = SignalFishConfig::new("mb_app_abc123")
+    .enable_v3()
+    .enable_compact_game_data()
+    .with_game_data_batching(GameDataBatching::PerTick);
+
+// At most 20 ms of added delay.
+let window = GameDataBatching::window(Duration::from_millis(20), 16 * 1024, 64)?;
+```
+
+What the client batches, and when a batch flushes early:
+
+- Only binary game data on a connection that negotiated
+  [game-data codecs](#game-data-codecs): a frame without a codec cannot
+  carry a batch. JSON game data, control messages, and the binary sends of
+  a connection without codecs go out at once, as before.
+- A batch holds messages of one delivery class and, for `latest`, one key.
+  A send of another class or key flushes the held batch first, and so does
+  any other command (a text message, a room operation, a signal), so the
+  order on the wire is the order of the calls. A send for which the room
+  selects no codec (a member without codecs) also goes at once.
+- The server treats a batch as one frame of its class: a `latest` batch is
+  one value of its key, which a newer frame on the key supersedes whole,
+  and a dropped `volatile` batch loses all of its messages. Receivers that
+  get a `latest` batch see each of its values in order.
+- `send_binary_game_data_and_flush(payload, delivery)` adds a message and
+  flushes the batch with it, for a message that must not wait.
+  `flush_game_data()` flushes the batch; it queues a flush behind the sends
+  before it, and does nothing when no send was held since the last flush.
+- The polling client sends only in `poll()`: a `PerTick` batch adds no
+  delay there, and a window's batch leaves at the first poll at or after its
+  deadline. Every `poll()` seals the `PerTick` batch that it holds, so no
+  later send joins it. A poll does not always reach every queued command:
+  its send budget can run out, or the transport can still hold the
+  previous frame. The commands that it does not reach stay queued, a flush
+  request included, and the next poll that reaches the sends batches them
+  with the sends queued since. The async client times a window itself (on
+  the tokio clock) and needs `flush_game_data()` for `PerTick`.
+
+A flushed batch is framed when it takes the driver's send slot, like a
+single send, and is framed again if the room changes before the transport
+takes it. Two or more messages go as one `zstd_stream` frame for reliable
+sends that every other member decodes, otherwise as one `zstd` frame. A
+`zstd` batch that would not be smaller on the wire than its messages sent one
+by one goes as single frames instead, and so does a batch whose room no
+longer selects a codec. A batch stays within three limits:
+
+- the codec input limit (see below), so the server never refuses the frame
+  as too large and every transport can send it;
+- the receivers' decoded-size cap, `server_max_outbound_message_size`
+  (8 MiB when absent): no batch decodes past what its receivers accept;
+- 4096 messages, the most a receiver splits out of one batch.
+
+A message that fills a batch flushes it; a message too large for any batch
+goes alone, after the held batch.
+
+**Stats.** `ClientStats::game_data_sent` counts each message of a batch
+when the transport takes the frame. On a transport that publishes
+diagnostics, such as the Godot adapter, `TransportDiagnostics::accepted_frames`
+counts frames, so the two show how well batching packs (the built-in native
+WebSocket and Emscripten transports report `0`). The polling
+client's `PollingStats::current_queue_depth` and queue age include the held
+messages, one by one.
+
+**Disconnects and room changes.** Held messages behave like queued
+commands. A room operation flushes the batch before it, so the messages
+sent before `leave_room()` go before `LeaveRoom`. A connection that ends
+drops the held and framed messages with the queued commands: the polling
+client counts them in `PollingStats::abandoned_commands`, and an async
+reconnection round discards them. `close()` with
+`PollingClosePolicy::Flush` sends the held batch, framed for the closing
+connection. The async `shutdown()` does the same for the work that its loop
+took from the command queue: the frame that the transport has not taken,
+the held batch, and the other staged work, within `shutdown_timeout`.
+Commands still in the command queue are not sent. Dropping the async
+client, or cancelling its task, sends nothing more.
+
+##### Codec input limit
+
+A `zstd_stream` payload and a decoded batch body can grow in the codec, so
+the client keeps them within one limit. The frame's codec body cap is the
+smallest of:
+
+- the server's payload cap for the format, from
+  `ProtocolInfo.game_data_limits` (64 KiB when absent);
+- 65,534 bytes less 28 bytes of frame overhead: Godot's `WebSocketPeer`
+  keeps a 65,535-byte outbound buffer by default and never sends a larger
+  frame, so such a frame would wait in the send slot and stall the queue
+  behind it, even when the server allows more;
+- the transport's declared frame bound, `Transport::max_frame_hint`, less
+  the same 28 bytes, when the transport declares one.
+
+The codec input limit is that cap less `cap/256 + 128` bytes for the
+worst-case codec expansion: 65,123 bytes with the default cap. `zstd` never
+makes a body larger than its payload (a body that does not shrink goes
+uncompressed), so a single `zstd` send needs no limit.
 
 ---
 
@@ -602,7 +728,8 @@ policy before logical decoding are outside the counter. Once decoded,
 `game_data_received` includes stale and quarantined messages;
 those explain differences between receipt and application events rather than a
 sent-versus-received deficit. Malformed frames are excluded from it. A
-[game-data codec](#game-data-codecs) batch counts each of its messages, and a
+[game-data codec](#game-data-codecs) batch counts each of its messages, in
+both directions (see [Game-data batching](#game-data-batching)), and a
 stream frame dropped while the client waits for its sender's reset counts in
 neither counter. Cross-peer
 counter equality is not guaranteed: transport acceptance is not server receipt,
@@ -955,9 +1082,13 @@ client.shutdown().await;
 Shutdown proceeds in four stages:
 
 1. Sends a oneshot signal to the background transport loop.
-2. The loop finishes a backend-owned send and drives `Transport::poll_close`
-   within the configurable deadline (default **1 second**, set via
-   [`SignalFishConfig::shutdown_timeout`](#signalfishconfig)).
+2. The loop finishes a backend-owned send, sends the work that it took from
+   the command queue (a frame that the transport has not taken, and the
+   held [game-data batch](#game-data-batching) and other staged work,
+   framed for the closing connection), and drives `Transport::poll_close`,
+   all within the configurable deadline (default **1 second**, set via
+   [`SignalFishConfig::shutdown_timeout`](#signalfishconfig)). Commands
+   still in the command queue are not sent.
 3. If the deadline expires, the transport's required `abort` fallback releases
    or safely detaches backend resources and the loop normally returns. A later
    watchdog cancels the task only if it still does not stop. The `Disconnected`
@@ -977,7 +1108,8 @@ Shutdown proceeds in four stages:
 !!! warning "Drop fallback"
     If `shutdown()` is never called, the `Drop` implementation **aborts** the
     background task immediately; the task's ownership guard invokes
-    `Transport::abort` as it is cancelled. Always prefer an explicit
+    `Transport::abort` as it is cancelled. Nothing more is sent: held
+    game data and staged work are dropped. Always prefer an explicit
     `shutdown().await` for a clean disconnect.
 
 ---
@@ -1110,6 +1242,8 @@ configured capacity.
 | `send_game_data_with_delivery(data, delivery)` | Select a protocol-v3 JSON delivery class. |
 | `send_binary_game_data(payload: Vec<u8>)` | Send a protocol-v3 binary game-data frame. |
 | `send_binary_game_data_with_delivery(payload, delivery)` | Send binary game data with a delivery class; `Latest` and `Volatile` need compact game data. |
+| `send_binary_game_data_and_flush(payload, delivery)` | Send binary game data and flush the held [game-data batch](#game-data-batching) with it in the first `poll()` that reaches the send. |
+| `flush_game_data()` | Queue a flush of the held game-data batch behind the earlier commands. The batch leaves in the first `poll()` that reaches the flush: the next one, unless that poll's send budget runs out, or the transport has not taken the previous frame, before it gets there. A `PerTick` batch flushes in every `poll()` anyway. |
 | `request_authority(become_authority: bool)` | Request or release room authority. |
 | `provide_connection_info(info: ConnectionInfo)` | Provide P2P connection information. |
 | `reconnect(player_id, room_id, auth_token)` | Reconnect to a previous session. |

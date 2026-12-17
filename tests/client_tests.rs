@@ -2217,6 +2217,7 @@ async fn protocol_info_event() {
             max_protocol_version: None,
             transports: None,
             max_outbound_message_size: None,
+            game_data_limits: None,
             game_data_codecs: None,
         },
     ))

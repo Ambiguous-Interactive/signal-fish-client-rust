@@ -187,3 +187,22 @@ same growth had left 0.21% headroom (observed 7552, ceiling 7568); the two
 `json/out` burst `bytes_allocated` columns joined the refresh for the same
 reason — they had sat exactly at the rule and the growth left them at 5.3%
 and 8.6%. The observed-values table above reflects the post-change live run.
+
+The per-encoding game-data caps of server #634
+(`ProtocolInfoPayload::game_data_limits`, client issue #319) then grew
+`ProtocolInfoPayload`, the largest variant of both `ServerMessage` and
+`SignalFishEvent`, by 24 bytes: each event value went from 296 to 320 bytes.
+Every inbound cell moves its events through a `Vec`, so the growth adds 192
+bytes per eight-event buffer (+192 in the single and lobby cells, +384 in
+`classified/authorized-gap`, +288/+192 in the reconnect cells) and
++7,680/+7,776 allocated and +1,440/+1,152 reallocated bytes in the 64-event
+in-bursts; every operation count, protocol digest, and semantic invariant is
+unchanged, and the outbound cells (including the game-data batching stage
+that the same change adds to the polling driver) are byte-identical. The
+`bytes_reallocated` columns of `json/in/256/burst64` and
+`json/in/4096/burst64` moved past their ceilings, so the enlarged byte
+columns that sat below the standard rule (the lobby, single, in-burst and
+authorized-gap cells; 28 columns in 12 cells) were refreshed to observed plus
+10% on Rust 1.96.1 in both profiles. Boxing the `ProtocolInfo` payload in
+both enums would shrink every event instead, at the cost of a breaking
+pattern change.

@@ -430,6 +430,7 @@ pub fn protocol_info_payload(protocol_version: Option<u16>) -> ProtocolInfoPaylo
         transports: v3_fields
             .map(|_| vec![signal_fish_client::protocol::MessageTransport::Websocket]),
         max_outbound_message_size: v3_fields.map(|_| 8 * 1024 * 1024),
+        game_data_limits: None,
         game_data_codecs: None,
     }
 }

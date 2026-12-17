@@ -150,6 +150,7 @@ mod client_core;
 pub mod error;
 pub mod error_codes;
 pub mod event;
+mod game_data_batching;
 #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
 mod game_data_codecs;
 pub mod protocol;
@@ -183,11 +184,12 @@ pub use error_codes::ErrorCode;
 pub use event::{
     ProtocolViolationKind, ServerErrorInfo, SignalFishEvent, DECODE_FAILED_RAW_PREFIX_MAX,
 };
+pub use game_data_batching::{GameDataBatchWindow, GameDataBatching};
 pub use protocol::{
     decode_v3_binary_game_data, ClientMessage, ConnectionInfo, DeliveryClass,
     DeliveryCountersByClass, DeliveryGap, DeliveryGapReason, DeliveryReportPayload, DirectEndpoint,
-    GameDataCodecSet, GameDataEncoding, IceServer, LatestDeliveryCounters, LobbyState,
-    MessageTransport, PeerConnectionInfo, PlayerId, PlayerInfo, PlayerNameRulesPayload,
+    GameDataCodecSet, GameDataEncoding, GameDataLimitPayload, IceServer, LatestDeliveryCounters,
+    LobbyState, MessageTransport, PeerConnectionInfo, PlayerId, PlayerInfo, PlayerNameRulesPayload,
     ProtocolInfoPayload, RateLimitInfo, RelayTransport, ReliableDeliveryCounters, ReplayStatus,
     RoomId, RoomOperationId, RoomOperationRequest, RoomOperationResult, SenderWatermark,
     ServerMessage, SessionGeneration, SessionPeer, SessionPlanPayload, SpectatorInfo,

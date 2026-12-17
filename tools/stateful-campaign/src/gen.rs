@@ -200,6 +200,7 @@ fn protocol_info(
             transports: v3_fields
                 .map(|_| vec![signal_fish_client::protocol::MessageTransport::Websocket]),
             max_outbound_message_size: max_outbound,
+            game_data_limits: None,
             game_data_codecs: None,
         }),
         FrameMeta {
@@ -2064,6 +2065,7 @@ pub fn canary_protocol_info() -> (ServerMessage, FrameMeta) {
                 signal_fish_client::protocol::MessageTransport::Websocket,
             ]),
             max_outbound_message_size: Some(8 * 1024 * 1024),
+            game_data_limits: None,
             game_data_codecs: None,
         }),
         FrameMeta::default(),
