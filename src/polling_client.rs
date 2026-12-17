@@ -1317,6 +1317,7 @@ impl<T: Transport> SignalFishPollingClient<T> {
         let budget = self.options.work_budget;
         let mut sent_frames = 0usize;
         let mut sent_bytes = 0usize;
+        let mut dequeued = false;
         loop {
             if self.pending_frame.is_none() {
                 // A control message that the core sends on its own (a codec
@@ -1344,12 +1345,19 @@ impl<T: Transport> SignalFishPollingClient<T> {
                 let Some(next) = self.core.take_outbound() else {
                     if let Some(queued) = self.cmd_queue.pop_front() {
                         self.core.push_outbound(queued.command, queued.enqueued_at);
+                        dequeued = true;
                         continue;
                     }
                     // The queue is drained: the end of the application's
                     // tick, where a per-tick batch flushes.
                     if self.core.end_game_data_tick() {
                         continue;
+                    }
+                    // A dequeued command can make no frame (a flush request
+                    // with nothing to flush): the depth and age must not
+                    // keep it.
+                    if dequeued {
+                        self.refresh_queue_diagnostics_at(now);
                     }
                     break;
                 };

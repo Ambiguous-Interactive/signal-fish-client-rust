@@ -8207,6 +8207,32 @@ fn held_messages_are_client_owned_polling_work() {
     assert!(binary_frames(&mock.sent).is_empty());
 }
 
+/// A flush request that finds no held message leaves no queued work: the
+/// poll that takes it reports a queue depth of zero.
+#[cfg(feature = "game-data-codecs")]
+#[test]
+fn a_flush_request_with_nothing_to_flush_leaves_no_queue_depth() {
+    let (mut client, mock) = polling_codec_room_with(
+        batching_config(signal_fish_client::GameDataBatching::PerTick),
+        PollingClientOptions::default(),
+    );
+    client
+        .send_binary_game_data(numbered_msgpack(0, 256))
+        .unwrap();
+    let _ = client.poll();
+    assert_eq!(binary_frames(&mock.sent).len(), 1);
+    // The poll sent the batch, so this request has nothing to flush.
+    client.flush_game_data().unwrap();
+    assert_eq!(client.polling_stats().current_queue_depth, 1);
+    let _ = client.poll();
+    assert_eq!(binary_frames(&mock.sent).len(), 1);
+    assert_eq!(client.polling_stats().current_queue_depth, 0);
+    assert_eq!(
+        client.queue_age_stats().current_oldest_queue_age,
+        std::time::Duration::ZERO
+    );
+}
+
 /// A poll seals its per-tick batch also when its send budget runs out
 /// before it drains the queue: a send of a later tick never joins that
 /// batch. The sends that the poll did not reach go into the next poll's
