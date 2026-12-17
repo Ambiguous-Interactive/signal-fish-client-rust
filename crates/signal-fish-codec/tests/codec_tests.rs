@@ -305,18 +305,18 @@ fn batches_ride_inside_both_codecs() {
         .collect();
     let batch = encode_batch(&messages).unwrap();
     let decoded = decode_zstd_body(&encode_zstd_body(&batch).unwrap(), 4096).unwrap();
-    assert_eq!(decode_batch(&decoded).unwrap(), messages);
+    assert_eq!(decode_batch(&decoded, 10).unwrap(), messages);
     let mut encoder = StreamEncoder::new().unwrap();
     let mut decoder = StreamDecoder::new().unwrap();
     let body = encoder.encode(&batch, true).unwrap();
     let decoded = decoder.decode(&body, true, 4096).unwrap();
-    assert_eq!(decode_batch(&decoded).unwrap(), messages);
+    assert_eq!(decode_batch(&decoded, 10).unwrap(), messages);
     // A batch of 64 KiB messages near a cap.
     let large: Vec<Vec<u8>> = (0..3).map(|index| game_payload(index, 64 * 1024)).collect();
     let batch = encode_batch(&large).unwrap();
     let body = encoder.encode(&batch, false).unwrap();
     let decoded = decoder.decode(&body, false, batch.len()).unwrap();
-    assert_eq!(decode_batch(&decoded).unwrap(), large);
+    assert_eq!(decode_batch(&decoded, 10).unwrap(), large);
 }
 
 #[test]

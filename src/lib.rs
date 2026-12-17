@@ -186,13 +186,14 @@ pub use event::{
 pub use protocol::{
     decode_v3_binary_game_data, ClientMessage, ConnectionInfo, DeliveryClass,
     DeliveryCountersByClass, DeliveryGap, DeliveryGapReason, DeliveryReportPayload, DirectEndpoint,
-    GameDataEncoding, IceServer, LatestDeliveryCounters, LobbyState, MessageTransport,
-    PeerConnectionInfo, PlayerId, PlayerInfo, PlayerNameRulesPayload, ProtocolInfoPayload,
-    RateLimitInfo, RelayTransport, ReliableDeliveryCounters, ReplayStatus, RoomId, RoomOperationId,
-    RoomOperationRequest, RoomOperationResult, SenderWatermark, ServerMessage, SessionGeneration,
-    SessionPeer, SessionPlanPayload, SpectatorInfo, SpectatorStateChangeReason, Topology,
-    TransportKind, V3BinaryGameDataFrame, VolatileDeliveryCounters, COMPACT_GAME_DATA_CAPABILITY,
-    GAME_DATA_CODECS_CAPABILITY, ROOM_OPERATION_IDS_CAPABILITY,
+    GameDataCodecSet, GameDataEncoding, IceServer, LatestDeliveryCounters, LobbyState,
+    MessageTransport, PeerConnectionInfo, PlayerId, PlayerInfo, PlayerNameRulesPayload,
+    ProtocolInfoPayload, RateLimitInfo, RelayTransport, ReliableDeliveryCounters, ReplayStatus,
+    RoomId, RoomOperationId, RoomOperationRequest, RoomOperationResult, SenderWatermark,
+    ServerMessage, SessionGeneration, SessionPeer, SessionPlanPayload, SpectatorInfo,
+    SpectatorStateChangeReason, Topology, TransportKind, V3BinaryGameDataFrame,
+    VolatileDeliveryCounters, COMPACT_GAME_DATA_CAPABILITY, GAME_DATA_CODECS_CAPABILITY,
+    ROOM_OPERATION_IDS_CAPABILITY,
 };
 pub use signal::PeerSignal;
 #[cfg(feature = "transport-websocket")]

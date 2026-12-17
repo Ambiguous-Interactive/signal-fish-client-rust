@@ -130,10 +130,10 @@ pub(crate) enum CoreCommand {
     Message(ClientMessage),
     Binary(Vec<u8>),
     /// A binary game-data send on a codec connection. The driver frames it
-    /// with [`ClientCore::finish_codec_binary`] when it hands the frame to
-    /// the transport, not when it queues it: a `zstd_stream` body commits
-    /// the recipients' decoders, so it is encoded only once it is sure to be
-    /// sent, and with the room view of that moment.
+    /// with [`ClientCore::stage_codec_binary`] when it takes the pending
+    /// slot, not when it queues it, and re-frames it while the transport has
+    /// not taken it: the frame that the transport takes uses the room view
+    /// of that moment.
     CodecBinary(OutboundBinary),
 }
 
@@ -141,6 +141,17 @@ pub(crate) enum CoreCommand {
 pub(crate) struct OutboundBinary {
     payload: Vec<u8>,
     delivery: GameDataDelivery,
+}
+
+/// A framed codec-connection send in a driver's pending slot: what the
+/// driver needs to re-frame it while the transport has not taken it (see
+/// [`ClientCore::refresh_staged_codec_send`]).
+pub(crate) struct StagedCodecSend {
+    outbound: OutboundBinary,
+    /// The codec revision that the frame was framed under.
+    revision: u64,
+    /// The frame's body advanced the stream encoder.
+    stream: bool,
 }
 
 const GAME_DATA_JSON_ENVELOPE_CAPACITY: usize = 128;
@@ -337,6 +348,10 @@ pub(crate) struct ClientCore {
     // Game-data codec state (inert unless `game_data_codecs` was
     // negotiated): the room view, encoders, decoders and recoveries.
     codecs: GameDataCodecs,
+    /// Test hook: the next codec framing fails, as an allocation failure
+    /// would.
+    #[cfg(test)]
+    pub(crate) fail_next_codec_frame: bool,
     // Player-slot capacity advertised by the latest authoritative baseline
     // (`RoomJoined`/`Reconnected`). Spectator baselines omit the field on the
     // wire, leaving the absolute [`ABSOLUTE_ROSTER_CAPACITY`] fallback as the
@@ -493,7 +508,7 @@ impl ClientCore {
             game_data_codecs: config
                 .requested_capabilities()
                 .contains(Capability::GameDataCodecs)
-                .then(|| REQUESTED_CODEC_IDS.to_vec()),
+                .then(|| CodecSet::from_ids(&REQUESTED_CODEC_IDS)),
             connect_token: config.connect_token.clone(),
         }
     }
@@ -560,6 +575,8 @@ impl ClientCore {
             room_players: HashSet::new(),
             sender_indexes: SenderIndexTable::default(),
             codecs: GameDataCodecs::default(),
+            #[cfg(test)]
+            fail_next_codec_frame: false,
             room_max_players: None,
             session_plan_seen: false,
             session_peers: HashSet::new(),
@@ -1146,26 +1163,89 @@ impl ClientCore {
         Ok(wire)
     }
 
-    /// Frame one queued codec-connection binary send for the transport.
+    /// Frame one queued codec-connection binary send for the transport's
+    /// pending slot.
     ///
-    /// The driver calls this when it hands the frame to the transport. The
-    /// codec choice uses the room view of that moment, and a `zstd_stream`
-    /// body is produced only for a frame that is sure to reach the wire. A
-    /// send whose connection ended meanwhile is framed for the current one.
-    pub(crate) fn finish_codec_binary(
+    /// The driver calls this when the send takes its pending slot, and keeps
+    /// the returned [`StagedCodecSend`] with the frame until the transport
+    /// takes it (see [`refresh_staged_codec_send`](Self::refresh_staged_codec_send)).
+    /// The codec choice uses the room view of that moment. A send whose
+    /// connection ended meanwhile is framed for the current one.
+    ///
+    /// # Errors
+    ///
+    /// A send that cannot be framed: the drivers end the connection as on a
+    /// transport send failure, since the send was already admitted.
+    pub(crate) fn stage_codec_binary(
         &mut self,
         outbound: OutboundBinary,
-    ) -> crate::error::Result<Vec<u8>> {
+    ) -> crate::error::Result<(Vec<u8>, StagedCodecSend)> {
+        let (frame, stream) = self.finish_codec_binary(&outbound)?;
+        Ok((
+            frame,
+            StagedCodecSend {
+                outbound,
+                revision: self.codecs.revision(),
+                stream,
+            },
+        ))
+    }
+
+    /// Re-frame a staged send that the transport has not taken yet, when
+    /// the codec choice changed since it was framed: a member joined or
+    /// left, the room or connection changed, or the stream must reset. The
+    /// frame that the transport takes then matches the room at transfer.
+    ///
+    /// A discarded `zstd_stream` body never reached the wire, so the stream
+    /// resets: no body is encoded twice into one stream. Returns `None`
+    /// while the staged frame is current.
+    pub(crate) fn refresh_staged_codec_send(
+        &mut self,
+        staged: &mut StagedCodecSend,
+    ) -> Option<crate::error::Result<Vec<u8>>> {
+        if staged.revision == self.codecs.revision() {
+            return None;
+        }
+        if staged.stream {
+            self.codecs.force_stream_reset();
+        }
+        Some(
+            self.finish_codec_binary(&staged.outbound)
+                .map(|(frame, stream)| {
+                    staged.revision = self.codecs.revision();
+                    staged.stream = stream;
+                    frame
+                }),
+        )
+    }
+
+    /// Frame one codec-connection binary send, and say whether its body
+    /// advanced the stream encoder.
+    fn finish_codec_binary(
+        &mut self,
+        outbound: &OutboundBinary,
+    ) -> crate::error::Result<(Vec<u8>, bool)> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_codec_frame) {
+            return Err(crate::SignalFishError::Io(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "test: codec framing failed",
+            )));
+        }
         let OutboundBinary { payload, delivery } = outbound;
+        let delivery = *delivery;
         if !self.game_data_codecs() {
-            return self.frame_binary_game_data(payload, delivery);
+            return self
+                .frame_binary_game_data(payload.clone(), delivery)
+                .map(|frame| (frame, false));
         }
         let Some(format) = self.effective_game_data_format() else {
             return Err(crate::SignalFishError::BinaryFormatNotNegotiated);
         };
+        let cap = self.codec_decode_cap();
         let encoded = self
             .codecs
-            .encode(format, &payload, delivery)
+            .encode(format, payload, delivery, cap)
             .unwrap_or_else(|error| {
                 // Nothing reached the wire through the failed encoder; the
                 // payload goes without a codec and the stream resets.
@@ -1182,9 +1262,10 @@ impl ClientCore {
             codec,
             payload: body,
         };
+        let stream = codec.is_some_and(|section| section.codec.is_stateful());
         let mut wire = Vec::new();
         if let Err(error) = encode_compact_client_frame(&frame, &mut wire) {
-            if codec.is_some_and(|section| section.codec.is_stateful()) {
+            if stream {
                 // The stream encoder advanced past a body that will never
                 // be sent.
                 self.codecs.force_stream_reset();
@@ -1194,7 +1275,7 @@ impl ClientCore {
                 error.to_string(),
             )));
         }
-        Ok(wire)
+        Ok((wire, stream))
     }
 
     /// The next control message that the client sends on its own: a
@@ -1333,7 +1414,7 @@ impl ClientCore {
         self.capabilities = CapabilitySet::EMPTY;
         self.snapshot.compact_game_data = false;
         self.codecs.clear_connection();
-        self.snapshot.game_data_codecs.clear();
+        self.snapshot.game_data_codecs = CodecSet::EMPTY;
         self.snapshot.room_role = None;
         self.authority_player = None;
         self.room_finalized = false;
@@ -2146,6 +2227,19 @@ impl ClientCore {
                     return outcome;
                 }
             },
+            // A replayed stream frame (a `seq` this connection already
+            // accepted from the incarnation) never reaches the decoder: it
+            // would corrupt the stream or start a recovery. The stamp check
+            // below reports it.
+            Some(section)
+                if section.codec.is_stateful()
+                    && sender.epoch.is_some_and(|epoch| {
+                        self.accountability
+                            .is_replayed_game_data(sender.player_id, epoch, seq)
+                    }) =>
+            {
+                Err(None)
+            }
             Some(section) => self.decode_codec_body(sender_index, seq, section, payload, message),
         };
         let frame_messages = match &decoded {
@@ -3061,12 +3155,9 @@ impl ClientCore {
                 };
                 self.snapshot.compact_game_data = self.compact_game_data();
                 if self.capabilities.contains(Capability::GameDataCodecs) {
-                    let accepted = payload
-                        .game_data_codecs
-                        .as_deref()
-                        .map_or(CodecSet::EMPTY, CodecSet::from_ids);
+                    let accepted = payload.game_data_codecs.unwrap_or_default();
                     self.codecs.negotiate(accepted);
-                    self.snapshot.game_data_codecs = accepted.ids();
+                    self.snapshot.game_data_codecs = accepted;
                 }
                 self.protocol_info_seen = true;
             }
@@ -3755,8 +3846,8 @@ fn validate_protocol_info_formats(
 /// Check the codec fields of a `ProtocolInfo` whose capability echo passed
 /// the unrequested-token check. The server echoes `game_data_codecs` only
 /// together with `compact_game_data`, and then lists the accepted ids: a
-/// nonempty subset of the ids this client requested. Without the echo the
-/// list is absent.
+/// nonempty subset of the ids this client requested (unknown ids are dropped
+/// when the payload decodes). Without the echo the list is absent.
 fn validate_protocol_info_codecs(
     payload: &crate::protocol::ProtocolInfoPayload,
     echoed: CapabilitySet,
@@ -3764,8 +3855,9 @@ fn validate_protocol_info_codecs(
     let codecs_echoed = echoed.contains(Capability::GameDataCodecs);
     match (&payload.game_data_codecs, codecs_echoed) {
         (None, false) => Ok(()),
-        (Some(ids), false) => Err(format!(
-            "lifecycle violation: ProtocolInfo listed game_data_codecs {ids:?} without the game_data_codecs capability"
+        (Some(accepted), false) => Err(format!(
+            "lifecycle violation: ProtocolInfo listed game_data_codecs {:?} without the game_data_codecs capability",
+            accepted.ids().collect::<Vec<_>>()
         )),
         (_, true) if !echoed.contains(Capability::CompactGameData) => Err(
             "lifecycle violation: ProtocolInfo enabled game_data_codecs without compact_game_data"
@@ -3775,10 +3867,14 @@ fn validate_protocol_info_codecs(
             "lifecycle violation: ProtocolInfo enabled game_data_codecs without listing the accepted codec ids"
                 .into(),
         ),
-        (Some(ids), true) => {
-            if ids.is_empty() || ids.iter().any(|id| !REQUESTED_CODEC_IDS.contains(id)) {
+        (Some(accepted), true) => {
+            // Deserialization already dropped the ids that this client does
+            // not know, and it requests every codec that it knows: the
+            // accepted set is a subset of the request, and must not be
+            // empty.
+            if accepted.is_empty() {
                 return Err(format!(
-                    "lifecycle violation: ProtocolInfo accepted game_data_codecs {ids:?}, which is not a nonempty subset of the requested {REQUESTED_CODEC_IDS:?}"
+                    "lifecycle violation: ProtocolInfo accepted no codec among the requested {REQUESTED_CODEC_IDS:?}"
                 ));
             }
             Ok(())
@@ -4042,6 +4138,71 @@ fn parse_ipv4_number(part: &str) -> Option<u32> {
         value = value.checked_mul(radix)?.checked_add(digit)?;
     }
     Some(value)
+}
+
+/// Handshake frames of a codec connection for the drivers' unit tests.
+#[cfg(all(test, feature = "game-data-codecs"))]
+#[allow(clippy::expect_used)]
+pub(crate) mod codec_driver_fixtures {
+    use crate::protocol::{
+        GameDataCodecSet, GameDataEncoding, LobbyState, PlayerId, PlayerInfo, RoomJoinedPayload,
+        ServerMessage,
+    };
+    use crate::SignalFishConfig;
+
+    /// A v3 compact MessagePack configuration; codecs are on by default.
+    pub(crate) fn config() -> SignalFishConfig {
+        let mut config = SignalFishConfig::new("codec-driver")
+            .enable_v3()
+            .enable_compact_game_data();
+        config.game_data_format = Some(GameDataEncoding::MessagePack);
+        config
+    }
+
+    pub(crate) fn authenticated_json() -> String {
+        r#"{"type":"Authenticated","data":{"app_name":"test","rate_limits":{"per_minute":60,"per_hour":1000,"per_day":10000}}}"#.into()
+    }
+
+    /// `ProtocolInfo` accepting both codecs.
+    pub(crate) fn protocol_info_json() -> String {
+        r#"{"type":"ProtocolInfo","data":{"capabilities":["compact_game_data","game_data_codecs"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"],"game_data_codecs":[0,1]}}"#.into()
+    }
+
+    /// `RoomJoined` with the local player (index 0) and a peer (index 1),
+    /// both with both codecs in MessagePack.
+    pub(crate) fn room_joined_json() -> String {
+        let player = |id: u128, index: u32| PlayerInfo {
+            id: PlayerId::from_u128(id),
+            name: format!("player-{id}"),
+            is_authority: index == 0,
+            is_ready: false,
+            connected_at: "2026-01-01T00:00:00Z".into(),
+            connection_info: None,
+            epoch: Some(1),
+            seq: Some(0),
+            sender_index: Some(index),
+            game_data_codecs: Some(GameDataCodecSet::from_ids(&[0, 1])),
+            game_data_format: Some(GameDataEncoding::MessagePack),
+        };
+        let payload = RoomJoinedPayload {
+            room_id: PlayerId::from_u128(0x5100),
+            room_code: "CODEC".into(),
+            player_id: PlayerId::from_u128(0x5101),
+            game_name: "test-game".into(),
+            max_players: 4,
+            supports_authority: true,
+            current_players: vec![player(0x5101, 0), player(0x5102, 1)],
+            is_authority: true,
+            lobby_state: LobbyState::Lobby,
+            ready_players: vec![],
+            relay_type: "websocket".into(),
+            current_spectators: vec![],
+            ice_servers: vec![],
+            reconnection_token: None,
+        };
+        serde_json::to_string(&ServerMessage::RoomJoined(Box::new(payload)))
+            .expect("RoomJoined serializes")
+    }
 }
 
 #[cfg(test)]
@@ -11113,6 +11274,7 @@ mod tests {
             //! inbound decoding and recovery, and outbound framing.
 
             use super::*;
+            use crate::game_data_codecs::MAX_BATCH_MESSAGES;
             use crate::protocol::SpectatorInfo;
             use signal_fish_codec::{encode_batch, encode_zstd_body, StreamDecoder, StreamEncoder};
             use std::time::Duration;
@@ -11125,13 +11287,13 @@ mod tests {
 
             fn codec_protocol_info_with(
                 capabilities: &[&str],
-                accepted: Option<Vec<u8>>,
+                accepted: Option<&[u8]>,
             ) -> ServerMessage {
                 let ServerMessage::ProtocolInfo(mut payload) = v3_protocol_info_with(capabilities)
                 else {
                     unreachable!("v3_protocol_info_with always returns ProtocolInfo")
                 };
-                payload.game_data_codecs = accepted;
+                payload.game_data_codecs = accepted.map(CodecSet::from_ids);
                 ServerMessage::ProtocolInfo(payload)
             }
 
@@ -11142,7 +11304,7 @@ mod tests {
                         COMPACT_GAME_DATA_CAPABILITY,
                         GAME_DATA_CODECS_CAPABILITY,
                     ],
-                    Some(accepted.to_vec()),
+                    Some(accepted),
                 )
             }
 
@@ -11161,7 +11323,7 @@ mod tests {
 
             fn with_codecs(player: PlayerInfo, codecs: Option<&[u8]>) -> PlayerInfo {
                 PlayerInfo {
-                    game_data_codecs: codecs.map(<[u8]>::to_vec),
+                    game_data_codecs: codecs.map(CodecSet::from_ids),
                     game_data_format: codecs.map(|_| GameDataEncoding::MessagePack),
                     ..player
                 }
@@ -11258,7 +11420,8 @@ mod tests {
             fn send(core: &mut ClientCore, payload: &[u8], delivery: GameDataDelivery) -> Vec<u8> {
                 match core.prepare(ClientOperation::Binary(payload.to_vec(), delivery)) {
                     Ok(CoreCommand::CodecBinary(outbound)) => core
-                        .finish_codec_binary(outbound)
+                        .stage_codec_binary(outbound)
+                        .map(|(frame, _staged)| frame)
                         .expect("a codec send must frame"),
                     other => panic!("a codec connection must defer binary framing, got {other:?}"),
                 }
@@ -11270,7 +11433,10 @@ mod tests {
                         requested_capabilities,
                         game_data_codecs,
                         ..
-                    } => (requested_capabilities, game_data_codecs),
+                    } => (
+                        requested_capabilities,
+                        game_data_codecs.map(|codecs| codecs.ids().collect()),
+                    ),
                     other => panic!("authenticate_message must build Authenticate, got {other:?}"),
                 }
             }
@@ -11317,10 +11483,17 @@ mod tests {
             fn protocol_info_accepts_only_a_requested_codec_echo_with_its_ids() {
                 // An accepted subset is used as is.
                 let core = codec_outside(ProtocolViolationPolicy::Quarantine, &[1]);
-                assert_eq!(core.snapshot.game_data_codecs, [1]);
-                assert_eq!(core.codecs.accepted().ids(), [1]);
+                assert_eq!(core.snapshot.game_data_codecs, CodecSet::from_ids(&[1]));
+                assert_eq!(core.codecs.accepted(), CodecSet::from_ids(&[1]));
                 let core = codec_outside(ProtocolViolationPolicy::Quarantine, &[0, 1]);
-                assert_eq!(core.snapshot.game_data_codecs, [0, 1]);
+                assert_eq!(core.snapshot.game_data_codecs, CodecSet::from_ids(&[0, 1]));
+                // An id that this client does not know is dropped when the
+                // payload decodes, like the server does.
+                let core = codec_outside(ProtocolViolationPolicy::Quarantine, &[0, 2]);
+                assert_eq!(
+                    core.snapshot.game_data_codecs.ids().collect::<Vec<_>>(),
+                    [0]
+                );
 
                 let codecs = GAME_DATA_CODECS_CAPABILITY;
                 let compact = COMPACT_GAME_DATA_CAPABILITY;
@@ -11333,7 +11506,7 @@ mod tests {
                     ),
                     (
                         codec_capabilities(),
-                        codec_protocol_info_with(&[rooms, codecs], Some(vec![0, 1])),
+                        codec_protocol_info_with(&[rooms, codecs], Some(&[0, 1])),
                         "without compact_game_data",
                     ),
                     (
@@ -11344,16 +11517,16 @@ mod tests {
                     (
                         codec_capabilities(),
                         codec_protocol_info(&[]),
-                        "not a nonempty subset",
+                        "accepted no codec",
                     ),
                     (
                         codec_capabilities(),
-                        codec_protocol_info(&[0, 2]),
-                        "not a nonempty subset",
+                        codec_protocol_info(&[2, 7]),
+                        "accepted no codec",
                     ),
                     (
                         codec_capabilities(),
-                        codec_protocol_info_with(&[rooms, compact], Some(vec![0])),
+                        codec_protocol_info_with(&[rooms, compact], Some(&[0])),
                         "without the game_data_codecs capability",
                     ),
                 ];
@@ -11808,7 +11981,7 @@ mod tests {
                     name: "watcher".into(),
                     connected_at: "2026-01-01T00:00:00Z".into(),
                     sender_index: Some(4),
-                    game_data_codecs: Some(CODEC_IDS.to_vec()),
+                    game_data_codecs: Some(CodecSet::from_ids(&CODEC_IDS)),
                     game_data_format: Some(GameDataEncoding::MessagePack),
                 };
                 let _ = process(
@@ -11842,7 +12015,7 @@ mod tests {
                     name: "watcher".into(),
                     connected_at: String::new(),
                     sender_index: None,
-                    game_data_codecs: Some(Vec::new()),
+                    game_data_codecs: Some(CodecSet::EMPTY),
                     game_data_format: None,
                 };
                 let _ = process(
@@ -11901,6 +12074,266 @@ mod tests {
                     ProtocolViolationKind::Lifecycle,
                     "without negotiated game_data_codecs",
                 );
+            }
+
+            #[test]
+            fn a_payload_above_the_decoded_cap_goes_without_a_codec() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                // Every recipient caps a decoded body at the server's
+                // outbound frame cap: never compress past it.
+                core.snapshot.server_max_outbound_message_size = Some(200);
+                let at_cap = repetitive(200);
+                let wire = send(&mut core, &at_cap, GameDataDelivery::Reliable);
+                assert_eq!(&wire[..3], [0x84, 0x30, 0x02]);
+                let above = repetitive(201);
+                let mut expected = vec![0x04];
+                expected.extend_from_slice(&above);
+                assert_eq!(
+                    send(&mut core, &above, GameDataDelivery::Reliable),
+                    expected
+                );
+                let mut expected = vec![0x05, 0x07];
+                expected.extend_from_slice(&above);
+                assert_eq!(
+                    send(&mut core, &above, GameDataDelivery::Latest { key: 7 }),
+                    expected
+                );
+                // The plain frame does not touch the stream: the next one
+                // continues it.
+                let wire = send(&mut core, &at_cap, GameDataDelivery::Reliable);
+                assert_eq!(&wire[..2], [0x84, 0x20]);
+            }
+
+            #[test]
+            fn trailing_frames_of_an_ended_incarnation_still_decode() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let mut encoder = StreamEncoder::new().unwrap();
+                let reset = encoder.encode(&repetitive(100), true).unwrap();
+                assert_clean(&core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    1,
+                    stream_section(Some(2)),
+                    &reset,
+                )));
+                // The priority lane overtakes two trailing frames.
+                let left = process(
+                    &mut core,
+                    ServerMessage::PlayerLeft {
+                        player_id: PlayerId::from_u128(PEER),
+                        epoch: Some(1),
+                        final_seq: Some(3),
+                    },
+                );
+                assert_clean(&left);
+                let received = core.stats.game_data_received;
+                let continuation = encoder.encode(&repetitive(80), false).unwrap();
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    2,
+                    stream_section(None),
+                    &continuation,
+                ));
+                assert_clean(&outcome);
+                // Decoded (and counted), then dropped as stale like a plain
+                // trailing frame.
+                assert_eq!(core.stats.game_data_received, received + 1);
+                assert_eq!(decode_failures(&outcome), 0);
+                // A failed trailing body starts no recovery.
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    3,
+                    stream_section(None),
+                    &[0xff, 0xff, 0xff, 0xff],
+                ));
+                assert_eq!(decode_failures(&outcome), 1);
+                assert!(core.take_internal_message(Instant::now()).is_none());
+                assert_eq!(core.next_game_data_codec_deadline_for_tests(), None);
+            }
+
+            #[test]
+            fn a_replayed_stream_frame_never_reaches_the_decoder() {
+                let mut core = codec_room(ProtocolViolationPolicy::Observe);
+                let mut encoder = StreamEncoder::new().unwrap();
+                let first = encoder.encode(&repetitive(100), true).unwrap();
+                let second = encoder.encode(&repetitive(90), false).unwrap();
+                let third = encoder.encode(&repetitive(80), false).unwrap();
+                for (seq, section, body) in [
+                    (1, stream_section(Some(2)), &first),
+                    (2, stream_section(None), &second),
+                ] {
+                    assert_clean(&core.process_frame(codec_frame(
+                        GameDataDelivery::Reliable,
+                        PEER_INDEX,
+                        seq,
+                        section,
+                        body,
+                    )));
+                }
+                // A duplicate of seq 2, then a corrupt replay of seq 1: each
+                // is a stamp violation, and neither feeds the decoder nor
+                // starts a recovery.
+                for (seq, body) in [(2, &second[..]), (1, &[0xff, 0xff, 0xff, 0xff][..])] {
+                    let outcome = core.process_frame(codec_frame(
+                        GameDataDelivery::Reliable,
+                        PEER_INDEX,
+                        seq,
+                        stream_section(None),
+                        body,
+                    ));
+                    assert!(
+                        matches!(
+                            outcome.events.as_slice(),
+                            [SignalFishEvent::ProtocolViolation { diagnostic, .. }]
+                                if diagnostic.contains("duplicate/backward")
+                        ),
+                        "{:?}",
+                        outcome.events
+                    );
+                }
+                assert!(core.take_internal_message(Instant::now()).is_none());
+                // The stream continues intact.
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    3,
+                    stream_section(None),
+                    &third,
+                ));
+                assert_eq!(binary_payloads(&outcome), [(repetitive(80), Some(3))]);
+            }
+
+            #[test]
+            fn a_batch_above_the_message_bound_is_undecodable() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let at_bound = vec![0x00; MAX_BATCH_MESSAGES];
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    1,
+                    CompactCodecSection::new(GameDataCodec::Zstd).batched(),
+                    &encode_zstd_body(&at_bound).unwrap(),
+                ));
+                assert_clean(&outcome);
+                assert_eq!(binary_payloads(&outcome).len(), MAX_BATCH_MESSAGES);
+                // One more empty message: refused before the messages are
+                // split out.
+                let undecodable = core.stats.messages_undecodable;
+                let above = vec![0x00; MAX_BATCH_MESSAGES + 1];
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    2,
+                    CompactCodecSection::new(GameDataCodec::Zstd).batched(),
+                    &encode_zstd_body(&above).unwrap(),
+                ));
+                assert_clean(&outcome);
+                assert!(
+                    matches!(
+                        outcome.events.as_slice(),
+                        [SignalFishEvent::DecodeFailed { error, .. }]
+                            if error.contains("more than 4096 messages")
+                    ),
+                    "{:?}",
+                    outcome.events
+                );
+                assert_eq!(core.stats.messages_undecodable, undecodable + 1);
+            }
+
+            /// Stage one binary send as a driver does.
+            fn stage(
+                core: &mut ClientCore,
+                payload: &[u8],
+                delivery: GameDataDelivery,
+            ) -> (Vec<u8>, StagedCodecSend) {
+                match core.prepare(ClientOperation::Binary(payload.to_vec(), delivery)) {
+                    Ok(CoreCommand::CodecBinary(outbound)) => core
+                        .stage_codec_binary(outbound)
+                        .expect("a codec send must frame"),
+                    other => panic!("a codec connection must defer binary framing, got {other:?}"),
+                }
+            }
+
+            #[test]
+            fn a_staged_frame_follows_room_changes_until_the_transport_takes_it() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let payload = repetitive(300);
+                let (wire, mut staged) = stage(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(&wire[..3], [0x84, 0x30, 0x02]);
+                assert!(core.refresh_staged_codec_send(&mut staged).is_none());
+                // A codec member joins before the transport takes the frame:
+                // the stream body is discarded and the frame resets with the
+                // new basis.
+                let joined = with_codecs(indexed(player(7), 3), Some(&CODEC_IDS));
+                let _ = process(&mut core, ServerMessage::PlayerJoined { player: joined });
+                let wire = core
+                    .refresh_staged_codec_send(&mut staged)
+                    .expect("the room changed")
+                    .unwrap();
+                assert_eq!(&wire[..3], [0x84, 0x30, 0x03]);
+                let mut decoder = StreamDecoder::new().unwrap();
+                assert_eq!(decoder.decode(&wire[3..], true, 4096).unwrap(), payload);
+                assert!(core.refresh_staged_codec_send(&mut staged).is_none());
+                // The transport took it: the next frame continues the stream.
+                let wire = send(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(&wire[..2], [0x84, 0x20]);
+                assert_eq!(decoder.decode(&wire[2..], false, 4096).unwrap(), payload);
+
+                // A staged zstd frame goes plain once a member without
+                // codecs joins.
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let (wire, mut staged) =
+                    stage(&mut core, &payload, GameDataDelivery::Latest { key: 7 });
+                assert_eq!(&wire[..3], [0x85, 0x07, 0x00]);
+                let plain = with_codecs(indexed(player(7), 3), None);
+                assert_clean(&process(
+                    &mut core,
+                    ServerMessage::PlayerJoined { player: plain },
+                ));
+                let wire = core
+                    .refresh_staged_codec_send(&mut staged)
+                    .expect("the room changed")
+                    .unwrap();
+                let mut expected = vec![0x05, 0x07];
+                expected.extend_from_slice(&payload);
+                assert_eq!(wire, expected);
+
+                // A server error ends the stream at the server: a staged
+                // continuation becomes a reset.
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let _ = send(&mut core, &payload, GameDataDelivery::Reliable);
+                let (wire, mut staged) = stage(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(&wire[..2], [0x84, 0x20]);
+                let _ = process(
+                    &mut core,
+                    ServerMessage::Error {
+                        message: "refused".into(),
+                        error_code: Some(crate::ErrorCode::InvalidInput),
+                    },
+                );
+                let wire = core
+                    .refresh_staged_codec_send(&mut staged)
+                    .expect("the stream must reset")
+                    .unwrap();
+                assert_eq!(&wire[..3], [0x84, 0x30, 0x02]);
+            }
+
+            #[test]
+            fn a_failed_codec_framing_is_an_error_for_the_driver() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                core.fail_next_codec_frame = true;
+                let Ok(CoreCommand::CodecBinary(outbound)) = core.prepare(ClientOperation::Binary(
+                    repetitive(300),
+                    GameDataDelivery::Reliable,
+                )) else {
+                    panic!("a codec connection must defer binary framing");
+                };
+                assert!(core.stage_codec_binary(outbound).is_err());
+                // The stream is untouched: the next frame is its reset.
+                let wire = send(&mut core, &repetitive(300), GameDataDelivery::Reliable);
+                assert_eq!(&wire[..3], [0x84, 0x30, 0x02]);
             }
 
             #[test]

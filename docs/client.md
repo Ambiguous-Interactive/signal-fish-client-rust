@@ -547,8 +547,9 @@ application code:
   player or spectator without codecs (the server would withhold codec frames
   from it), a room without other members, or a small payload (below 16 bytes
   for the stream, 64 for `zstd`) sends the payload uncompressed; the stream
-  resumes with a reset once the last such member leaves. JSON sends stay
-  text `GameData`.
+  resumes with a reset once the last such member leaves. A payload above
+  the server's outbound frame cap (`server_max_outbound_message_size`) also
+  goes uncompressed. JSON sends stay text `GameData`.
 - Received codec frames arrive as the usual `GameData` and `GameDataBinary`
   events. A batch frame delivers one event for each message.
 - A compressed body that does not decode surfaces as `DecodeFailed`. If it

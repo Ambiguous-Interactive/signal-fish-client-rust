@@ -284,7 +284,7 @@ pub struct PlayerInfo {
     pub epoch: Option<u32>,
     pub seq: Option<u64>,
     pub sender_index: Option<u32>,
-    pub game_data_codecs: Option<Vec<u8>>,
+    pub game_data_codecs: Option<GameDataCodecSet>,
     pub game_data_format: Option<GameDataEncoding>,
 }
 ```
@@ -300,7 +300,7 @@ pub struct PlayerInfo {
 | `epoch` | `Option<u32>` | Protocol v3 only: the player's current incarnation epoch. |
 | `seq` | `Option<u64>` | Protocol v3 only: the player's exact relay baseline; delivery obligations start at `seq + 1`. |
 | `sender_index` | `Option<u32>` | Compact game data only: the room index that [compact frames](#compact-game-data-negotiated-v3) use to name this incarnation. Absent on every connection that did not negotiate `compact_game_data`. |
-| `game_data_codecs` | `Option<Vec<u8>>` | Game-data codecs only: the [codec](#game-data-codecs-negotiated-v3) ids this member negotiated. An empty list means that the member has no codec. Absent on every connection that did not negotiate `game_data_codecs`. |
+| `game_data_codecs` | `Option<GameDataCodecSet>` | Game-data codecs only: the [codec](#game-data-codecs-negotiated-v3) ids this member negotiated, a JSON array of ids on the wire. An empty set means that the member has no codec; ids this client does not know are skipped. Absent on every connection that did not negotiate `game_data_codecs`. |
 | `game_data_format` | `Option<GameDataEncoding>` | Game-data codecs only: the member's negotiated game-data format. A member decodes a codec frame only in its own format. |
 
 ---
@@ -315,7 +315,7 @@ pub struct SpectatorInfo {
     pub name: String,
     pub connected_at: String,
     pub sender_index: Option<u32>,
-    pub game_data_codecs: Option<Vec<u8>>,
+    pub game_data_codecs: Option<GameDataCodecSet>,
     pub game_data_format: Option<GameDataEncoding>,
 }
 ```
@@ -326,7 +326,7 @@ pub struct SpectatorInfo {
 | `name` | `String` | Display name. |
 | `connected_at` | `String` | ISO 8601 timestamp of when the spectator joined. Empty when the server omits the field: protocol-v3 spectator snapshots trim it for privacy (see `PlayerInfo`; signal-fish-server #539). |
 | `sender_index` | `Option<u32>` | Game-data codecs only: a spectator that negotiated codecs takes a room index when it joins. It never sends, but its index orders its join against each sender's codec stream resets. |
-| `game_data_codecs` | `Option<Vec<u8>>` | Game-data codecs only: the codec ids this spectator negotiated, as on `PlayerInfo`. |
+| `game_data_codecs` | `Option<GameDataCodecSet>` | Game-data codecs only: the codec ids this spectator negotiated, as on `PlayerInfo`. |
 | `game_data_format` | `Option<GameDataEncoding>` | Game-data codecs only: the spectator's negotiated game-data format. |
 
 ---
@@ -396,7 +396,7 @@ pub struct ProtocolInfoPayload {
     pub max_protocol_version: Option<u16>,
     pub transports: Option<Vec<MessageTransport>>,
     pub max_outbound_message_size: Option<usize>,
-    pub game_data_codecs: Option<Vec<u8>>,
+    pub game_data_codecs: Option<GameDataCodecSet>,
 }
 ```
 
@@ -415,7 +415,7 @@ pub struct ProtocolInfoPayload {
 | `max_protocol_version` | `Option<u16>` | **Protocol v3+.** Highest version this deployment speaks. |
 | `transports` | `Option<Vec<MessageTransport>>` | **Protocol v3+.** Server message transports available to this connection. The only defined value is `websocket` (RFC 6455 text/binary frames). The field must be present on every v3 `ProtocolInfo` (the client rejects a v3 negotiation without it) and every entry must be the `websocket` variant; the client advertises `["relay"]` support for signaling metadata but does not accept a server-side `relay` entry. |
 | `max_outbound_message_size` | `Option<usize>` | **Protocol v3+.** Maximum complete encoded application payload, in bytes, this deployment sends in one WebSocket message. A delivery over this limit is rejected whole and closes that connection with WebSocket close code 1009. Also mirrored into `ClientSnapshot::server_max_outbound_message_size`, and the decoded-size cap of each [codec body](#game-data-codecs-negotiated-v3). |
-| `game_data_codecs` | `Option<Vec<u8>>` | **Game-data codecs.** The accepted codec ids, present exactly when `capabilities` echoes `game_data_codecs`. A nonempty subset of the ids that `Authenticate.game_data_codecs` requested; anything else is a protocol violation. Mirrored into `ClientSnapshot::game_data_codecs`. |
+| `game_data_codecs` | `Option<GameDataCodecSet>` | **Game-data codecs.** The accepted codec ids, present exactly when `capabilities` echoes `game_data_codecs`. Ids this client does not know are skipped; the rest must be a nonempty subset of the ids that `Authenticate.game_data_codecs` requested, or it is a protocol violation. Mirrored into `ClientSnapshot::game_data_codecs`. |
 
 !!! warning "Optional means omitted, not `null`"
     Every `Option<...>` field of `ProtocolInfo` uses
@@ -797,9 +797,10 @@ requests the `game_data_codecs` token, with `Authenticate.game_data_codecs =
 without the feature, keeps the plain compact wire. The client uses codecs
 only after `ProtocolInfo.capabilities` echoes the token, and only the ids
 that `ProtocolInfo.game_data_codecs` lists; `ClientSnapshot::game_data_codecs`
-reports them. An echo that the client did not request, an echo without
-`compact_game_data` or without the id list, or an id list that is not a
-nonempty subset of `[0, 1]`, is a protocol violation.
+reports them. The id lists deserialize into `GameDataCodecSet`, a bit set
+that skips ids the client does not know. An echo that the client did not
+request, an echo without `compact_game_data` or without the id list, or an
+id list with no id of `[0, 1]`, is a protocol violation.
 
 | Id | Name | Body |
 |----|------|------|
@@ -812,7 +813,7 @@ the compact envelope fields. JSON sends stay text `GameData`; only binary
 sends use codecs.
 
 **Outbound.** The client chooses a codec for each binary send when the
-driver hands the frame to the transport, from its view of the room: every
+send takes the driver's pending slot, from its view of the room: every
 other player and every spectator, with their codec ids and formats from
 `PlayerInfo` and `SpectatorInfo`. Spectators count like players, because the
 server relays game data to them and withholds a codec frame from a recipient
@@ -830,6 +831,21 @@ and the deltas: `PlayerJoined`, `PlayerReconnected`, `PlayerLeft`,
   codec. The client decides this before encoding, because a body that passed
   through the stream encoder must reach the wire. A `zstd` body that saves
   nothing is sent uncompressed instead.
+- A payload above the decoded-size cap of the recipients
+  (`ProtocolInfo.max_outbound_message_size`, 8 MiB when absent; see
+  **Inbound**) goes without a codec. Compressed, it could fit the server's
+  inbound limit and still decode past every recipient's cap; plain, the
+  server applies its own size limit as it does without codecs.
+
+While the transport has not taken a framed codec send (it keeps refusing it
+under backpressure), a change of the codec choice re-frames it: a member
+joins or leaves, the room or connection changes, or the stream must reset
+(see below). The frame that the transport takes then matches the room of
+that moment. A discarded `zstd_stream` body never reached the wire, so the
+new frame is a reset; no body is encoded twice into one stream. A codec send
+that cannot be framed at all (an allocation failure) was already admitted,
+so the driver ends the connection as on a transport send failure
+(`Disconnected`, reason `failed to frame binary game data: ...`).
 
 The next stream frame is a reset after this client's own join, reconnect,
 or room change; after `PlayerJoined`, `PlayerReconnected`, or
@@ -849,7 +865,14 @@ decoded size of each body is capped at `ProtocolInfo.max_outbound_message_size`
 (8 MiB when absent), the largest payload the server relays. A batch frame
 (B = 1) delivers each message in order as its own `GameData` or
 `GameDataBinary` event, with the frame's sender, `seq`, class, and key;
-accountability counts the frame once, and `ClientStats` counts each message. These are
+accountability counts the frame once, and `ClientStats` counts each message.
+A batch holds at most 4096 messages: a larger one is an undecodable frame,
+refused before its messages are split out (a body of empty messages holds
+one message per byte). Senders keep their batches at or below that bound.
+A `zstd_stream` frame whose `seq` repeats or precedes one already accepted
+from its sender incarnation never reaches the decoder, so a replay cannot
+corrupt the stream or start a recovery; the stamp check reports it as a
+delivery violation. These are
 representation violations: X = 1 without negotiated codecs, a codec id that
 `ProtocolInfo` did not accept, a reserved bit or codec id, a reset of
 `zstd`, and `zstd_stream` on a `latest`, `volatile`, or addressed frame.
@@ -865,9 +888,13 @@ drops that sender's decoder, ignores its stream frames until its next reset
 frame, and sends `GameDataCodecResync { sender_index }`. The request repeats
 every second until a reset frame arrives (the server relays at most one per
 second). A sender incarnation has at most one recovery, and the recovery ends
-at the sender's next reset frame or with its incarnation. Both drivers use
-the same timer: the async driver sleeps until the next retry, and the polling
-driver checks it on each `poll()`.
+at the sender's next reset frame or with its incarnation. The trailing
+frames of an ended incarnation (after its `PlayerLeft` or a superseding
+`PlayerReconnected`) still decode with a healthy decoder, and are then
+dropped as stale like plain trailing frames; a failure among them starts no
+recovery. Both drivers use the same timer: the async driver sleeps on the
+tokio clock until the next retry, and the polling driver checks it on each
+`poll()`.
 
 **Token binding.** A codec frame is still a compact frame: on a token-bound
 connection its 16-byte compact tag covers the codec section and the body.

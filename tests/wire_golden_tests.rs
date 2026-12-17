@@ -613,7 +613,7 @@ fn codec_frames_through_the_polling_driver_match_the_server_goldens() {
             epoch: Some(1),
             seq: Some(seq),
             sender_index: Some(sender_index),
-            game_data_codecs: Some(vec![0, 1]),
+            game_data_codecs: Some(signal_fish_client::GameDataCodecSet::from_ids(&[0, 1])),
             game_data_format: Some(GameDataEncoding::MessagePack),
         }
     }
@@ -632,7 +632,10 @@ fn codec_frames_through_the_polling_driver_match_the_server_goldens() {
         let _ = client.poll();
     }
     assert!(client.is_authenticated());
-    assert_eq!(client.snapshot().game_data_codecs, [0, 1]);
+    assert_eq!(
+        client.snapshot().game_data_codecs,
+        signal_fish_client::GameDataCodecSet::from_ids(&[0, 1])
+    );
 
     let first_sent = script.sent.lock().unwrap()[0].clone();
     let TransportFrame::Text(authenticate) = first_sent else {

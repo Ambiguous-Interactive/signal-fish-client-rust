@@ -60,6 +60,7 @@ and should map its errors to these kinds:
 | `window_too_large` | A `zstd_stream` frame window above 1 MiB |
 | `empty_batch` | A batch body with no message |
 | `truncated_message` | A batch message runs past the end of the body |
+| `too_many_messages` | A batch with more messages than the decoder's count cap (an SDK limit: no vector) |
 | `zstd` | Anything zstd itself refuses: not a zstd frame, corrupt, truncated |
 
 ## Decoder rules the vectors pin

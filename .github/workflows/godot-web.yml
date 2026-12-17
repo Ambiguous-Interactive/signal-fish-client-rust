@@ -320,6 +320,10 @@ jobs:
 
       - name: Build Godot GDExtension for web
         env:
+          # The default game-data codecs compile zstd's C sources through the
+          # cc crate, which builds wasm objects without -fPIC; a SIDE_MODULE
+          # link needs position-independent objects.
+          CFLAGS_wasm32_unknown_emscripten: -fPIC
           RUSTFLAGS: >-
             -Z unstable-options
             -C panic=immediate-abort

@@ -78,10 +78,16 @@ fn exercise_stream(data: &[u8]) {
 /// A batch has exactly one wire form: whatever decodes must re-encode to the
 /// same bytes.
 fn exercise_batch(body: &[u8]) {
-    let Ok(messages) = decode_batch(body) else {
+    let Ok(messages) = decode_batch(body, usize::MAX) else {
         return;
     };
     assert!(!messages.is_empty(), "a decoded batch has no message");
+    let fewer = messages.len() - 1;
+    assert_eq!(
+        decode_batch(body, fewer),
+        Err(CodecError::TooManyMessages { limit: fewer }),
+        "the batch message cap let one message too many through"
+    );
     assert_eq!(
         encode_batch(&messages).as_deref(),
         Ok(body),
@@ -117,7 +123,7 @@ fn exercise_round_trip(data: &[u8]) {
     let messages: Vec<&[u8]> = payloads.iter().map(|(_, payload)| *payload).collect();
     if let Ok(batch) = encode_batch(&messages) {
         assert_eq!(
-            decode_batch(&batch).ok(),
+            decode_batch(&batch, messages.len()).ok(),
             Some(messages),
             "batch encode/decode round trip broken"
         );

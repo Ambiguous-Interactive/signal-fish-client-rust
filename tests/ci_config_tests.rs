@@ -625,6 +625,28 @@ mod performance_contract_policy {
 mod godot_issue_61_policy {
     use super::*;
 
+    /// The default `game-data-codecs` feature compiles zstd's C sources, and
+    /// the `cc` crate builds wasm objects without `-fPIC`: a `SIDE_MODULE`
+    /// link refuses them (`R_WASM_MEMORY_ADDR_SLEB cannot be used against
+    /// symbol`). The web GDExtension build and its documented recipe must
+    /// pass `-fPIC` for the emscripten target.
+    #[test]
+    fn godot_web_side_module_build_compiles_c_sources_position_independent() {
+        let workflow = read_project_file(".github/workflows/godot-web.yml");
+        let step = workflow
+            .split("- name: Build Godot GDExtension for web")
+            .nth(1)
+            .expect("godot-web.yml must build the GDExtension for web");
+        let step = step.split("\n      - name:").next().unwrap_or(step);
+        assert!(step.contains("-sSIDE_MODULE=2"), "{step}");
+        assert!(
+            step.contains("CFLAGS_wasm32_unknown_emscripten: -fPIC"),
+            "the side-module build must compile C sources with -fPIC: {step}"
+        );
+        let docs = read_project_file("docs/wasm.md");
+        assert!(docs.contains("export CFLAGS_wasm32_unknown_emscripten=-fPIC"));
+    }
+
     #[test]
     fn fixture_and_workflow_pin_the_fortress_system_scenario() {
         let workflow = read_project_file(".github/workflows/godot-web.yml");

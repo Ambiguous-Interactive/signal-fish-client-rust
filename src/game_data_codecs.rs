@@ -28,6 +28,9 @@
 //!   before any encoding: once a payload passed through the stream encoder,
 //!   its body must reach the wire, or the recipients' decoders diverge. A
 //!   `zstd` body that is not smaller than the payload is discarded instead.
+//!   A payload above the recipients' decoded-size cap goes without a codec
+//!   too: compressed, it could pass the server and still decode past every
+//!   recipient's cap.
 //! - **Resets.** The next stream frame is a reset after this client's own
 //!   join, reconnect or room change; after a `PlayerJoined`,
 //!   `PlayerReconnected` or `NewSpectatorJoined` of a codec member; after a
@@ -45,7 +48,11 @@
 //!   sender's stream frames are ignored until its next reset frame, and a
 //!   `GameDataCodecResync` names it. The request repeats every
 //!   [`RESYNC_RETRY`] until a reset frame arrives or the incarnation ends.
-//!   A sender incarnation has at most one recovery at a time.
+//!   A sender incarnation has at most one recovery at a time. An ended
+//!   incarnation starts no recovery, while a healthy decoder still decodes
+//!   its trailing frames.
+//! - **Batches.** An inbound batch holds at most `MAX_BATCH_MESSAGES`
+//!   messages; a larger one does not decode.
 //!
 //! Without the `game-data-codecs` cargo feature the client never requests
 //! the capability, so the state stays inert; its encode and decode paths
@@ -59,7 +66,7 @@ use signal_fish_codec::{decode_batch, StreamDecoder, StreamEncoder, ZstdDecoder,
 
 use crate::client::GameDataDelivery;
 use crate::protocol::compact::{CompactCodecSection, GameDataCodec};
-use crate::protocol::{GameDataEncoding, PlayerId, PlayerInfo, SpectatorInfo};
+use crate::protocol::{GameDataCodecSet, GameDataEncoding, PlayerId, PlayerInfo, SpectatorInfo};
 
 /// How long a stream recovery waits for the sender's reset frame before it
 /// sends `GameDataCodecResync` again. The server relays at most one request
@@ -80,52 +87,19 @@ pub(crate) const MIN_ZSTD_PAYLOAD: usize = 64;
 /// `max_outbound_message_size`: the server's default outbound frame cap.
 pub(crate) const DEFAULT_DECODE_CAP: usize = 8 * 1024 * 1024;
 
+/// The most messages that one inbound batch may hold. A larger batch is an
+/// undecodable frame (`DecodeFailed`), refused before its messages are
+/// split out: a body of empty messages holds one message per byte. Senders
+/// keep their batches at or below it.
+#[cfg(feature = "game-data-codecs")]
+pub(crate) const MAX_BATCH_MESSAGES: usize = 4096;
+
 /// The codec ids that this client requests in `Authenticate`.
 pub(crate) const REQUESTED_CODEC_IDS: [u8; 2] = [0, 1];
 
-/// A set of the game-data codecs that this client knows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CodecSet(u8);
-
-impl CodecSet {
-    pub(crate) const EMPTY: Self = Self(0);
-
-    const fn bit(codec: GameDataCodec) -> u8 {
-        match codec {
-            GameDataCodec::Zstd => 0b01,
-            GameDataCodec::ZstdStream => 0b10,
-        }
-    }
-
-    /// The known codecs among `ids`. Unknown and reserved ids are ignored.
-    pub(crate) fn from_ids(ids: &[u8]) -> Self {
-        ids.iter()
-            .filter_map(|id| GameDataCodec::from_id(*id))
-            .fold(Self::EMPTY, Self::with)
-    }
-
-    #[must_use]
-    pub(crate) const fn with(self, codec: GameDataCodec) -> Self {
-        Self(self.0 | Self::bit(codec))
-    }
-
-    pub(crate) const fn contains(self, codec: GameDataCodec) -> bool {
-        self.0 & Self::bit(codec) != 0
-    }
-
-    pub(crate) const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    /// The ids of the set, in id order.
-    pub(crate) fn ids(self) -> Vec<u8> {
-        [GameDataCodec::Zstd, GameDataCodec::ZstdStream]
-            .into_iter()
-            .filter(|codec| self.contains(*codec))
-            .map(GameDataCodec::id)
-            .collect()
-    }
-}
+/// The codecs that this client knows, as a set (the public
+/// [`GameDataCodecSet`]).
+pub(crate) type CodecSet = GameDataCodecSet;
 
 /// One other room member, player or spectator, as the codec selection sees
 /// it. A member without the codec fields has no codec.
@@ -140,10 +114,7 @@ impl Member {
     fn player(player: &PlayerInfo) -> Self {
         Self {
             index: player.sender_index,
-            codecs: player
-                .game_data_codecs
-                .as_deref()
-                .map_or(CodecSet::EMPTY, CodecSet::from_ids),
+            codecs: player.game_data_codecs.unwrap_or_default(),
             format: player.game_data_format,
         }
     }
@@ -151,10 +122,7 @@ impl Member {
     fn spectator(spectator: &SpectatorInfo) -> Self {
         Self {
             index: spectator.sender_index,
-            codecs: spectator
-                .game_data_codecs
-                .as_deref()
-                .map_or(CodecSet::EMPTY, CodecSet::from_ids),
+            codecs: spectator.game_data_codecs.unwrap_or_default(),
             format: spectator.game_data_format,
         }
     }
@@ -234,7 +202,8 @@ struct SenderStream {
     reset_seq: u64,
     /// The running recovery, if any.
     recovery: Option<Recovery>,
-    /// The incarnation ended (left or superseded): no new recovery.
+    /// The incarnation ended (left or superseded): no new recovery starts,
+    /// while a healthy decoder still decodes its trailing frames.
     ended: bool,
 }
 
@@ -271,8 +240,9 @@ struct Recovery {
 pub(crate) enum DecodedBody {
     /// The decoded messages, in order: one, or a batch's messages.
     Messages(Vec<Vec<u8>>),
-    /// A `zstd_stream` frame during a recovery or after its incarnation
-    /// ended: dropped without an event until the sender's next reset frame.
+    /// A `zstd_stream` frame during a recovery, or of an ended incarnation
+    /// whose stream this client no longer holds: dropped without an event
+    /// until the sender's next reset frame.
     Ignored,
     /// The body did not decode. `recovery` is set when it started a stream
     /// recovery.
@@ -306,6 +276,10 @@ pub(crate) struct GameDataCodecs {
     senders: BTreeMap<u32, SenderStream>,
     /// Sender indexes whose `GameDataCodecResync` waits for the driver.
     outbox: VecDeque<u32>,
+    /// Counts every change that can alter the codec choice or demand a
+    /// stream reset: a frame framed under an older revision may no longer
+    /// match the room (see [`revision`](Self::revision)).
+    revision: u64,
 }
 
 impl std::fmt::Debug for GameDataCodecs {
@@ -335,11 +309,27 @@ impl GameDataCodecs {
     pub(crate) fn negotiate(&mut self, accepted: CodecSet) {
         self.accepted = accepted;
         self.stream_needs_reset = true;
+        self.touch();
     }
 
     /// Forget everything at the end of a connection.
     pub(crate) fn clear_connection(&mut self) {
+        let revision = self.revision;
         *self = Self::default();
+        self.revision = revision;
+        self.touch();
+    }
+
+    /// The revision of the codec choice: it changes with the room view, the
+    /// connection, and each demand for a stream reset. A driver re-frames a
+    /// staged frame that the transport has not taken when the revision
+    /// moved since the frame was framed.
+    pub(crate) const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// A room snapshot (`RoomJoined`, `Reconnected`, `SpectatorJoined`)
@@ -351,11 +341,16 @@ impl GameDataCodecs {
         players: &[PlayerInfo],
         spectators: &[SpectatorInfo],
     ) {
+        if !self.negotiated() {
+            // No view without codecs: the lobby path stays allocation-free.
+            return;
+        }
         self.view.replace(own_id, players, spectators);
         self.senders.clear();
         self.outbox.clear();
         self.stream_needs_reset = true;
         self.resync_basis = None;
+        self.touch();
     }
 
     /// A room or spectator exit clears the room state.
@@ -365,13 +360,18 @@ impl GameDataCodecs {
         self.outbox.clear();
         self.stream_needs_reset = true;
         self.resync_basis = None;
+        self.touch();
     }
 
     /// `PlayerJoined`: a codec member makes the next stream frame a reset.
     pub(crate) fn player_joined(&mut self, player: &PlayerInfo) {
+        if !self.negotiated() {
+            return;
+        }
         if self.view.upsert(player.id, Member::player(player)) {
             self.stream_needs_reset = true;
         }
+        self.touch();
     }
 
     /// `PlayerReconnected`: the new incarnation replaces the old one, whose
@@ -385,6 +385,9 @@ impl GameDataCodecs {
         player: Option<&PlayerInfo>,
         old_index: Option<u32>,
     ) {
+        if !self.negotiated() {
+            return;
+        }
         if let Some(index) = old_index.filter(|old| Some(*old) != sender_index) {
             self.end_incarnation(index);
         }
@@ -399,6 +402,7 @@ impl GameDataCodecs {
         if self.view.upsert(player_id, member) {
             self.stream_needs_reset = true;
         }
+        self.touch();
     }
 
     /// `PlayerLeft`: the member no longer counts in the selection, and its
@@ -409,14 +413,19 @@ impl GameDataCodecs {
         if let Some(index) = index {
             self.end_incarnation(index);
         }
+        self.touch();
     }
 
     /// `NewSpectatorJoined`: every spectator counts in the selection, and a
     /// codec spectator makes the next stream frame a reset.
     pub(crate) fn spectator_joined(&mut self, spectator: &SpectatorInfo) {
+        if !self.negotiated() {
+            return;
+        }
         if self.view.upsert(spectator.id, Member::spectator(spectator)) {
             self.stream_needs_reset = true;
         }
+        self.touch();
     }
 
     /// `SpectatorDisconnected`: the spectator no longer counts. When it was
@@ -424,6 +433,7 @@ impl GameDataCodecs {
     /// resets (see [`encode`](Self::encode)).
     pub(crate) fn spectator_left(&mut self, spectator_id: PlayerId) {
         self.view.remove(spectator_id);
+        self.touch();
     }
 
     /// `GameDataCodecResyncRequested { by }`: the next stream frame is a
@@ -431,6 +441,7 @@ impl GameDataCodecs {
     pub(crate) fn resync_requested(&mut self, by: u32) {
         self.stream_needs_reset = true;
         self.resync_basis = Some(self.resync_basis.map_or(by, |basis| basis.max(by)));
+        self.touch();
     }
 
     /// A server `Error`. The server ends this client's stream at each
@@ -439,6 +450,7 @@ impl GameDataCodecs {
     pub(crate) fn server_error(&mut self) {
         if self.negotiated() {
             self.stream_needs_reset = true;
+            self.touch();
         }
     }
 
@@ -446,6 +458,7 @@ impl GameDataCodecs {
     /// never reach the wire.
     pub(crate) fn force_stream_reset(&mut self) {
         self.stream_needs_reset = true;
+        self.touch();
     }
 
     /// The reset basis: the highest room index known, at least every
@@ -461,13 +474,20 @@ impl GameDataCodecs {
     /// `Ok(None)` sends the payload without a codec. Once this returns a
     /// `zstd_stream` body, the caller must send it: the stream encoder has
     /// already advanced.
+    ///
+    /// A payload above `decoded_cap` (the recipients' decoded-size cap, the
+    /// server's outbound frame cap) goes without a codec: compressed, it
+    /// could fit the server's inbound limit and still decode past the cap
+    /// of every recipient. Sent plain, the server applies its own size
+    /// limit as it does without codecs.
     pub(crate) fn encode(
         &mut self,
         format: GameDataEncoding,
         payload: &[u8],
         delivery: GameDataDelivery,
+        decoded_cap: usize,
     ) -> Result<Option<EncodedBody>, String> {
-        if !self.negotiated() {
+        if !self.negotiated() || payload.len() > decoded_cap {
             return Ok(None);
         }
         let reliable = delivery == GameDataDelivery::Reliable;
@@ -602,7 +622,10 @@ impl GameDataCodecs {
             // A reset frame ends any recovery of this incarnation.
             sender.recovery = None;
             sender.reset_seq = seq;
-        } else if sender.recovery.is_some() || sender.ended {
+        } else if sender.recovery.is_some() || (sender.ended && !sender.holds_stream()) {
+            // A recovery drops the stream until the sender's next reset. An
+            // ended incarnation still decodes its trailing frames with a
+            // healthy decoder; without one, nothing can restore its stream.
             return DecodedBody::Ignored;
         }
         match decode_stream_body(sender, body, reset, cap)
@@ -775,7 +798,7 @@ fn split_batch(payload: Vec<u8>, batch: bool) -> Result<Vec<Vec<u8>>, String> {
     if !batch {
         return Ok(vec![payload]);
     }
-    decode_batch(&payload)
+    decode_batch(&payload, MAX_BATCH_MESSAGES)
         .map(|messages| messages.into_iter().map(<[u8]>::to_vec).collect())
         .map_err(|error| format!("batch: {error}"))
 }
@@ -816,7 +839,7 @@ mod tests {
             epoch: Some(1),
             seq: Some(0),
             sender_index: Some(index),
-            game_data_codecs: codecs.map(<[u8]>::to_vec),
+            game_data_codecs: codecs.map(CodecSet::from_ids),
             game_data_format: codecs.map(|_| MSGPACK),
         }
     }
@@ -827,7 +850,7 @@ mod tests {
             name: format!("spectator-{n}"),
             connected_at: "2026-01-01T00:00:00Z".into(),
             sender_index: index,
-            game_data_codecs: codecs.map(<[u8]>::to_vec),
+            game_data_codecs: codecs.map(CodecSet::from_ids),
             game_data_format: codecs.map(|_| MSGPACK),
         }
     }
@@ -867,7 +890,7 @@ mod tests {
         delivery: GameDataDelivery,
     ) -> Option<CompactCodecSection> {
         codecs
-            .encode(MSGPACK, payload, delivery)
+            .encode(MSGPACK, payload, delivery, DEFAULT_DECODE_CAP)
             .expect("encode must not fail")
             .map(|encoded| encoded.section)
     }
@@ -889,8 +912,14 @@ mod tests {
 
     #[test]
     fn codec_set_reads_known_ids_and_ignores_reserved_ones() {
-        assert_eq!(CodecSet::from_ids(&[0, 1]).ids(), [0, 1]);
-        assert_eq!(CodecSet::from_ids(&[1, 1, 2, 7]).ids(), [1]);
+        assert_eq!(
+            CodecSet::from_ids(&[0, 1]).ids().collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(
+            CodecSet::from_ids(&[1, 1, 2, 7]).ids().collect::<Vec<_>>(),
+            [1]
+        );
         assert!(CodecSet::from_ids(&[2, 3]).is_empty());
         assert!(CodecSet::from_ids(&[]).is_empty());
     }
@@ -1371,7 +1400,7 @@ mod tests {
         for (seq, len) in (1_u64..).zip([100_usize, 300, 17, 1000, 64]) {
             let payload = repetitive(len);
             let encoded = sender
-                .encode(MSGPACK, &payload, RELIABLE)
+                .encode(MSGPACK, &payload, RELIABLE, DEFAULT_DECODE_CAP)
                 .unwrap()
                 .expect("a stream frame");
             assert_eq!(

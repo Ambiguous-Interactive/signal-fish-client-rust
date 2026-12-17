@@ -158,9 +158,17 @@ produce distinct `Gd` types and must be aligned in the lockfile before use.
 export GODOT4_BIN=/path/to/Godot_v4.5-stable_linux.x86_64
 export BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten="--target=wasm32-unknown-emscripten --sysroot=${EMSDK}/upstream/emscripten/cache/sysroot -D__EMSCRIPTEN__"
 export RUSTFLAGS="-Z unstable-options -C panic=immediate-abort -C link-arg=-sSIDE_MODULE=2 -C llvm-args=-enable-emscripten-cxx-exceptions=0 -Z default-visibility=hidden -Z link-native-libraries=no"
+export CFLAGS_wasm32_unknown_emscripten=-fPIC
 cargo +nightly-2026-03-01 build -Zbuild-std=std \
     --target wasm32-unknown-emscripten --release
 ```
+
+`CFLAGS_wasm32_unknown_emscripten=-fPIC` is needed while the adapter's
+default `game-data-codecs` feature is on: it compiles zstd's C sources, and
+the `cc` crate builds wasm objects without `-fPIC`, which a `SIDE_MODULE`
+link refuses (`relocation R_WASM_MEMORY_ADDR_SLEB cannot be used against
+symbol`). A build with `default-features = false` and without
+`game-data-codecs` needs no C compiler flags.
 
 Substitute `transport-websocket-emscripten` only for the custom-host path.
 

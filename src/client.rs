@@ -94,7 +94,7 @@ use tracing::{debug, error, warn};
 #[cfg(feature = "tokio-runtime")]
 use crate::client_core::{
     serialize_client_message, ClientCore, ClientOperation, CoreCommand as ClientCommand,
-    SignalGeneration,
+    SignalGeneration, StagedCodecSend,
 };
 #[cfg(feature = "tokio-runtime")]
 use crate::error::{Result, SignalFishError};
@@ -1420,14 +1420,14 @@ pub struct ClientSnapshot {
     /// before negotiation, when the server does not offer it, and after the
     /// connection ends.
     pub compact_game_data: bool,
-    /// The game-data codec ids that this connection negotiated (server issue
-    /// #2057): 0 `zstd`, 1 `zstd_stream`, in id order.
+    /// The game-data codecs that this connection negotiated (server issue
+    /// #2057).
     ///
-    /// The ids that `ProtocolInfo.game_data_codecs` accepted once the server
-    /// echoed the `game_data_codecs` capability (see
+    /// The codecs that `ProtocolInfo.game_data_codecs` accepted once the
+    /// server echoed the `game_data_codecs` capability (see
     /// [`SignalFishConfig::game_data_codecs`]). Empty before negotiation,
     /// when codecs are off or not offered, and after the connection ends.
-    pub game_data_codecs: Vec<u8>,
+    pub game_data_codecs: crate::protocol::GameDataCodecSet,
 }
 
 impl std::fmt::Debug for ClientSnapshot {
@@ -2963,6 +2963,65 @@ struct PendingSend {
     frame: Option<TransportFrame>,
     /// `true` only until the transport first takes ownership of this game-data frame.
     is_game_data: bool,
+    /// The codec send framed into `frame`, kept until the transport takes
+    /// the frame: the frame is re-framed when the codec choice changes
+    /// before then (see [`refresh_pending_codec_send`]).
+    codec: Option<StagedCodecSend>,
+    /// An admitted send that could not be framed: the next poll reports it
+    /// as a send failure, which ends the connection.
+    failure: Option<SignalFishError>,
+}
+
+#[cfg(feature = "tokio-runtime")]
+impl PendingSend {
+    const fn frame(frame: TransportFrame, is_game_data: bool) -> Self {
+        Self {
+            frame: Some(frame),
+            is_game_data,
+            codec: None,
+            failure: None,
+        }
+    }
+
+    fn framing_failed(error: &SignalFishError) -> Self {
+        error!(%error, "failed to frame binary game data");
+        Self {
+            frame: None,
+            is_game_data: false,
+            codec: None,
+            failure: Some(SignalFishError::TransportSend(
+                format!("failed to frame binary game data: {error}").into(),
+            )),
+        }
+    }
+}
+
+/// Re-frame a staged codec send that the transport has not taken, when the
+/// codec choice changed since it was framed (a member joined or left, or
+/// the stream must reset): the frame that the transport takes matches the
+/// room of that moment. Only the round loop calls this, between inbound
+/// frames; teardown sends the staged frame as it is.
+#[cfg(feature = "tokio-runtime")]
+fn refresh_pending_codec_send(
+    pending_send: &mut Option<PendingSend>,
+    state: &Arc<Mutex<ClientCore>>,
+) {
+    let Some(pending) = pending_send.as_mut() else {
+        return;
+    };
+    let Some(staged) = pending.codec.as_mut() else {
+        return;
+    };
+    if pending.frame.is_none() {
+        // The transport took the frame.
+        pending.codec = None;
+        return;
+    }
+    match lock_core(state).refresh_staged_codec_send(staged) {
+        None => {}
+        Some(Ok(frame)) => pending.frame = Some(TransportFrame::Binary(frame)),
+        Some(Err(error)) => *pending = PendingSend::framing_failed(&error),
+    }
 }
 
 #[cfg(feature = "tokio-runtime")]
@@ -2972,8 +3031,14 @@ fn poll_pending_send(
     state: &Arc<Mutex<ClientCore>>,
     cx: &mut std::task::Context<'_>,
 ) -> std::task::Poll<std::result::Result<(), SignalFishError>> {
+    if let Some(error) = pending.failure.take() {
+        return std::task::Poll::Ready(Err(error));
+    }
     let was_client_owned = pending.frame.is_some();
     let result = transport.poll_send(cx, &mut pending.frame);
+    if pending.frame.is_none() {
+        pending.codec = None;
+    }
     // Resample after every send poll, not only at loop-cycle start: a
     // watermark or capacity hit increments inside `poll_send` and then parks
     // here until the backend wakes the task. Without this refresh, callers
@@ -3399,10 +3464,7 @@ async fn transport_loop(
             core.begin_connection_round();
         }
         transport = AbortOnDropTransport::new(created);
-        seed = Some(PendingSend {
-            frame: Some(TransportFrame::Text(json)),
-            is_game_data: false,
-        });
+        seed = Some(PendingSend::frame(TransportFrame::Text(json), false));
     }
     debug!("transport loop exited");
 }
@@ -3482,7 +3544,9 @@ async fn connection_round(
         // past never re-arms the timer arm below while a send is pending.
         let (internal, codec_deadline) = {
             let mut core = lock_core(state);
-            let now = std::time::Instant::now();
+            // The tokio clock, so that the retry timer below and the core
+            // agree under paused (test) time too.
+            let now = tokio::time::Instant::now().into_std();
             core.poll_game_data_codecs(now);
             let internal = if pending_send.is_none() {
                 core.take_internal_message(now)
@@ -3498,6 +3562,9 @@ async fn connection_round(
         if let Some(message) = internal {
             stage_command(ClientCommand::Message(message), &mut pending_send, state);
         }
+        // A staged codec frame that the transport refused so far follows the
+        // room changes of the inbound frames processed since.
+        refresh_pending_codec_send(&mut pending_send, state);
         // Arm selection among simultaneously-ready arms is deliberately
         // nondeterministic. When a transport send failure and an
         // already-fired shutdown signal become ready in the same
@@ -3796,34 +3863,36 @@ fn stage_command(
     pending_send: &mut Option<PendingSend>,
     state: &Arc<Mutex<ClientCore>>,
 ) {
-    let (frame, is_game_data) = match command {
+    let pending = match command {
         ClientCommand::Message(message) => match serialize_client_message(&message) {
-            Ok(json) => (
-                Some(TransportFrame::Text(json)),
+            Ok(json) => Some(PendingSend::frame(
+                TransportFrame::Text(json),
                 matches!(message, ClientMessage::GameData { .. }),
-            ),
+            )),
             Err(error) => {
                 error!("failed to serialize ClientMessage: {error}");
                 lock_core(state).dequeue_serialization_failed(&message);
-                (None, false)
+                None
             }
         },
-        ClientCommand::Binary(payload) => (Some(TransportFrame::Binary(payload)), true),
+        ClientCommand::Binary(payload) => {
+            Some(PendingSend::frame(TransportFrame::Binary(payload), true))
+        }
+        // Framed (and, on a codec connection, compressed) only now that the
+        // send takes the pending slot. A send that cannot be framed was
+        // already admitted: it ends the connection as a send failure.
         ClientCommand::CodecBinary(outbound) => {
-            match lock_core(state).finish_codec_binary(outbound) {
-                Ok(frame) => (Some(TransportFrame::Binary(frame)), true),
-                Err(error) => {
-                    error!("failed to frame binary game data: {error}");
-                    (None, false)
-                }
-            }
+            Some(match lock_core(state).stage_codec_binary(outbound) {
+                Ok((frame, staged)) => PendingSend {
+                    codec: Some(staged),
+                    ..PendingSend::frame(TransportFrame::Binary(frame), true)
+                },
+                Err(error) => PendingSend::framing_failed(&error),
+            })
         }
     };
-    if let Some(frame) = frame {
-        *pending_send = Some(PendingSend {
-            frame: Some(frame),
-            is_game_data,
-        });
+    if pending.is_some() {
+        *pending_send = pending;
     }
 }
 
@@ -5114,10 +5183,7 @@ mod tests {
                 ProtocolViolationPolicy::Quarantine,
                 false,
             )));
-            let mut pending = PendingSend {
-                frame: Some(frame),
-                is_game_data: true,
-            };
+            let mut pending = PendingSend::frame(frame, true);
             let mut transport = LyingTransport;
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -5204,6 +5270,47 @@ mod tests {
             );
             client.shutdown().await;
         }
+    }
+
+    /// An admitted codec send that cannot be framed ends the connection as
+    /// a transport send failure does: it never vanishes behind a log line.
+    #[cfg(feature = "game-data-codecs")]
+    #[tokio::test]
+    async fn a_codec_send_that_cannot_be_framed_ends_the_connection() {
+        use crate::client_core::codec_driver_fixtures as fixtures;
+
+        let (transport, _sent, sent_binary, _closed) = MockTransport::new_binary_recording(vec![
+            Some(Ok(fixtures::authenticated_json())),
+            Some(Ok(fixtures::protocol_info_json())),
+            Some(Ok(fixtures::room_joined_json())),
+        ]);
+        let (mut client, mut events) = SignalFishClient::start(transport, fixtures::config());
+        enter_scripted_player_room(&mut client, &mut events).await;
+        assert!(lock_core(&client.state).game_data_codecs());
+
+        lock_core(&client.state).fail_next_codec_frame = true;
+        client
+            .send_binary_game_data(vec![0x5a; 256])
+            .expect("the send is admitted before it is framed");
+        let reason = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Some(SignalFishEvent::Disconnected { reason, .. }) => break reason,
+                    Some(_) => {}
+                    None => panic!("the event stream ended without Disconnected"),
+                }
+            }
+        })
+        .await
+        .expect("the framing failure must end the connection");
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("failed to frame binary game data")),
+            "{reason:?}"
+        );
+        assert!(sent_binary.lock().unwrap().is_empty());
+        client.shutdown().await;
     }
 
     #[tokio::test]
@@ -7636,6 +7743,8 @@ mod tests {
             let mut pending_send = hang_accepted_send.then_some(PendingSend {
                 frame: None,
                 is_game_data: false,
+                codec: None,
+                failure: None,
             });
             let state = Arc::new(Mutex::new(ClientCore::new(
                 None,

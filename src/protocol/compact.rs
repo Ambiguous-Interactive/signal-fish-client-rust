@@ -167,6 +167,9 @@ pub enum GameDataCodec {
 }
 
 impl GameDataCodec {
+    /// Every codec, in id order.
+    pub const ALL: [Self; 2] = [Self::Zstd, Self::ZstdStream];
+
     /// The codec id on the wire.
     #[must_use]
     pub const fn id(self) -> u8 {

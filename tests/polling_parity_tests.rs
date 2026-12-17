@@ -7284,7 +7284,7 @@ fn codec_accountability_prefix(sender: PlayerId) -> Vec<TransportFrame> {
         unreachable!("the prefix's third frame is RoomJoined")
     };
     for player in &mut payload.current_players {
-        player.game_data_codecs = Some(vec![0, 1]);
+        player.game_data_codecs = Some(signal_fish_client::GameDataCodecSet::from_ids(&[0, 1]));
         player.game_data_format = Some(GameDataEncoding::MessagePack);
     }
     frames[2] = text_server_frame(ServerMessage::RoomJoined(payload));
@@ -7412,6 +7412,18 @@ fn resyncs(sent: &Mutex<Vec<TransportFrame>>) -> usize {
 }
 
 #[cfg(feature = "game-data-codecs")]
+fn binary_frames(sent: &Mutex<Vec<TransportFrame>>) -> Vec<Vec<u8>> {
+    sent.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|frame| match frame {
+            TransportFrame::Binary(bytes) => Some(bytes.clone()),
+            TransportFrame::Text(_) => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "game-data-codecs")]
 fn codec_sends(client: &mut dyn SignalFishClientApi) {
     let payload = repetitive_msgpack(256);
     for delivery in [
@@ -7465,37 +7477,38 @@ async fn codec_outbound_frames_and_resync_retries_have_driver_parity() {
     let first_polling_resync = std::time::Instant::now();
     assert_eq!(
         SignalFishClientApi::snapshot(&polling_client).game_data_codecs,
-        [0, 1]
+        signal_fish_client::GameDataCodecSet::from_ids(&[0, 1])
     );
 
-    // Each driver frames the same codec bytes.
+    // Each driver frames the same codec bytes. A resync retry is a text
+    // frame that can land among them: compare the five binary frames, and
+    // count resyncs on their own.
     async_sent.lock().unwrap().clear();
     polling_sent.lock().unwrap().clear();
     codec_sends(&mut async_client);
     codec_sends(&mut polling_client);
     let _ = polling_client.poll();
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while async_sent.lock().unwrap().len() < 5 {
+        while binary_frames(&async_sent).len() < 5 {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("async frames timed out");
-    let async_frames = async_sent.lock().unwrap().clone();
-    let polling_frames = polling_sent.lock().unwrap().clone();
+    let async_frames = binary_frames(&async_sent);
+    let polling_frames = binary_frames(&polling_sent);
     assert_eq!(async_frames, polling_frames);
-    let binary = |index: usize| match &polling_frames[index] {
-        TransportFrame::Binary(bytes) => bytes.clone(),
-        TransportFrame::Text(json) => panic!("unexpected text frame {json}"),
-    };
+    assert_eq!(polling_frames.len(), 5);
     // A stream reset with basis 2 (the highest index), a continuation,
     // zstd for latest (key 7) and volatile, and the small payload plain.
-    assert_eq!(binary(0)[..3], [0x84, 0x30, 0x02]);
-    assert_eq!(binary(1)[..2], [0x84, 0x20]);
-    assert_eq!(binary(2)[..3], [0x85, 0x07, 0x00]);
-    assert_eq!(binary(3)[..2], [0x86, 0x00]);
-    assert_eq!(binary(4), [0x04, 0x81, 0xa1, 0x78, 0x01]);
-    assert_eq!(polling_frames.len(), 5);
+    assert_eq!(polling_frames[0][..3], [0x84, 0x30, 0x02]);
+    assert_eq!(polling_frames[1][..2], [0x84, 0x20]);
+    assert_eq!(polling_frames[2][..3], [0x85, 0x07, 0x00]);
+    assert_eq!(polling_frames[3][..2], [0x86, 0x00]);
+    assert_eq!(polling_frames[4], [0x04, 0x81, 0xa1, 0x78, 0x01]);
+    // The polling driver retries only on a poll a second after its first
+    // request; no poll came that late yet.
+    assert_eq!(resyncs(&polling_sent), 0);
 
     // No reset frame arrives: each driver asks again one second later.
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -7512,4 +7525,338 @@ async fn codec_outbound_frames_and_resync_retries_have_driver_parity() {
     let _ = polling_client.poll();
     assert_eq!(resyncs(&polling_sent), 1);
     async_client.shutdown().await;
+}
+
+/// The async driver times its codec resync retries on the tokio clock, so
+/// they follow paused (test) time instead of the wall clock.
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test(start_paused = true)]
+async fn async_codec_resync_retries_follow_the_tokio_clock() {
+    let mock = codec_recovery_mock();
+    let sent = Arc::clone(&mock.sent);
+    let (mut client, _events) =
+        SignalFishClient::start(mock, compact_config(ProtocolViolationPolicy::Quarantine));
+    common::wait_for_authentication(&client).await;
+    admit_initial_room_operation(&mut client, Some(InitialRoomOperation::JoinPlayer));
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while resyncs(&sent) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the first resync timed out");
+    let virtual_start = tokio::time::Instant::now();
+    let real_start = std::time::Instant::now();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while resyncs(&sent) < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the resync retry timed out");
+    assert!(virtual_start.elapsed() >= std::time::Duration::from_millis(900));
+    // On the wall clock the retry would wait a real second.
+    assert!(
+        real_start.elapsed() < std::time::Duration::from_millis(500),
+        "the retry waited {:?} of wall-clock time",
+        real_start.elapsed()
+    );
+    client.shutdown().await;
+}
+
+/// A transport whose sends can be held: while blocked, `poll_send` leaves
+/// the caller's frame in its slot. Frames arrive as the test pushes them.
+#[cfg(feature = "game-data-codecs")]
+#[derive(Clone)]
+struct GatedCodecMock {
+    incoming: Arc<Mutex<VecDeque<TransportFrame>>>,
+    sent: Arc<Mutex<Vec<TransportFrame>>>,
+    blocked: Arc<AtomicBool>,
+    refused: Arc<std::sync::atomic::AtomicUsize>,
+    waker: Arc<Mutex<Option<std::task::Waker>>>,
+}
+
+#[cfg(feature = "game-data-codecs")]
+impl GatedCodecMock {
+    fn new(frames: &[TransportFrame]) -> Self {
+        Self {
+            incoming: Arc::new(Mutex::new(frames.iter().cloned().collect())),
+            sent: Arc::new(Mutex::new(Vec::new())),
+            blocked: Arc::new(AtomicBool::new(false)),
+            refused: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            waker: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    fn push(&self, frame: TransportFrame) {
+        self.incoming.lock().unwrap().push_back(frame);
+        self.wake();
+    }
+
+    fn block(&self) {
+        self.blocked.store(true, Ordering::Release);
+    }
+
+    fn release(&self) {
+        self.blocked.store(false, Ordering::Release);
+        self.wake();
+    }
+
+    fn refused(&self) -> usize {
+        self.refused.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(feature = "game-data-codecs")]
+impl Transport for GatedCodecMock {
+    fn abort(&mut self) {
+        let _ = self.waker.lock().unwrap().take();
+    }
+
+    fn poll_send(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        frame: &mut Option<TransportFrame>,
+    ) -> std::task::Poll<Result<(), SignalFishError>> {
+        if frame.is_none() {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if self.blocked.load(Ordering::Acquire) {
+            self.refused.fetch_add(1, Ordering::AcqRel);
+            *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            return std::task::Poll::Pending;
+        }
+        if let Some(frame) = frame.take() {
+            self.sent.lock().unwrap().push(frame);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<TransportFrame, SignalFishError>>> {
+        match self.incoming.lock().unwrap().pop_front() {
+            Some(frame) => std::task::Poll::Ready(Some(Ok(frame))),
+            None => {
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    fn poll_close(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), SignalFishError>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// A `PlayerJoined` of a codec member with room index 3.
+#[cfg(feature = "game-data-codecs")]
+fn codec_member_joined() -> TransportFrame {
+    text_server_frame(ServerMessage::PlayerJoined {
+        player: PlayerInfo {
+            id: uuid::Uuid::from_u128(390),
+            name: "joined".into(),
+            is_authority: false,
+            is_ready: false,
+            connected_at: "2026-01-01T00:00:00Z".into(),
+            connection_info: None,
+            epoch: Some(1),
+            seq: Some(0),
+            sender_index: Some(3),
+            game_data_codecs: Some(signal_fish_client::GameDataCodecSet::from_ids(&[0, 1])),
+            game_data_format: Some(GameDataEncoding::MessagePack),
+        },
+    })
+}
+
+/// Poll a polling client until `done` holds (at most 64 polls).
+#[cfg(feature = "game-data-codecs")]
+fn poll_until<T: Transport>(
+    client: &mut SignalFishPollingClient<T>,
+    mut done: impl FnMut(&SignalFishPollingClient<T>) -> bool,
+) {
+    for _ in 0..64 {
+        if done(client) {
+            return;
+        }
+        let _ = client.poll();
+    }
+    assert!(done(client), "the polling client never reached the state");
+}
+
+/// A polling client in the codec room of `codec_accountability_prefix`.
+#[cfg(feature = "game-data-codecs")]
+fn polling_codec_room(
+    options: PollingClientOptions,
+) -> (SignalFishPollingClient<GatedCodecMock>, GatedCodecMock) {
+    let prefix = codec_accountability_prefix(uuid::Uuid::from_u128(391));
+    let mock = GatedCodecMock::new(&prefix[..2]);
+    let mut client = SignalFishPollingClient::new_with_options(
+        mock.clone(),
+        compact_config(ProtocolViolationPolicy::Quarantine),
+        options,
+    );
+    poll_until(&mut client, SignalFishPollingClient::is_authenticated);
+    admit_initial_room_operation(&mut client, Some(InitialRoomOperation::JoinPlayer));
+    mock.push(prefix[2].clone());
+    poll_until(&mut client, |client| client.current_room_id().is_some());
+    (client, mock)
+}
+
+/// Wait for the next event of `kind` (its `Debug` name), skipping others.
+#[cfg(feature = "game-data-codecs")]
+async fn next_event_of(events: &mut tokio::sync::mpsc::Receiver<SignalFishEvent>, kind: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let event = events.recv().await.expect("the client is running");
+            if format!("{event:?}") == kind {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {kind} event"));
+}
+
+/// A codec frame that the transport refused is framed again when a join
+/// changes the recipients before the transport takes it: the frame on the
+/// wire resets the stream for the new member. Both drivers.
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test]
+async fn a_refused_codec_frame_follows_a_join_before_transfer() {
+    use signal_fish_codec::StreamDecoder;
+
+    let payload = repetitive_msgpack(256);
+    let check = |frames: &[Vec<u8>]| {
+        assert_eq!(frames.len(), 1, "{frames:02x?}");
+        assert_eq!(
+            frames[0][..3],
+            [0x84, 0x30, 0x03],
+            "basis 3 covers the joiner"
+        );
+        let decoded = StreamDecoder::new()
+            .unwrap()
+            .decode(&frames[0][3..], true, 4096)
+            .unwrap();
+        assert_eq!(decoded, payload);
+    };
+
+    // Polling.
+    let (mut client, mock) = polling_codec_room(PollingClientOptions::default());
+    mock.block();
+    client
+        .send_binary_game_data(payload.clone())
+        .expect("the send is admitted");
+    let _ = client.poll();
+    assert!(mock.refused() > 0, "the transport refused the frame");
+    mock.push(codec_member_joined());
+    let _ = client.poll();
+    mock.release();
+    poll_until(&mut client, |_| !binary_frames(&mock.sent).is_empty());
+    check(&binary_frames(&mock.sent));
+
+    // Async.
+    let prefix = codec_accountability_prefix(uuid::Uuid::from_u128(391));
+    let mock = GatedCodecMock::new(&prefix[..2]);
+    let (mut client, mut events) = SignalFishClient::start(
+        mock.clone(),
+        compact_config(ProtocolViolationPolicy::Quarantine),
+    );
+    common::wait_for_authentication(&client).await;
+    admit_initial_room_operation(&mut client, Some(InitialRoomOperation::JoinPlayer));
+    mock.push(prefix[2].clone());
+    next_event_of(&mut events, "RoomJoined").await;
+    mock.block();
+    client
+        .send_binary_game_data(payload.clone())
+        .expect("the send is admitted");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while mock.refused() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the transport never saw the frame");
+    mock.push(codec_member_joined());
+    next_event_of(&mut events, "PlayerJoined").await;
+    mock.release();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while binary_frames(&mock.sent).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the frame never reached the transport");
+    check(&binary_frames(&mock.sent));
+    client.shutdown().await;
+}
+
+/// `close()` with the flush policy keeps the connection's codec framing for
+/// the queued sends: the transport gets compact codec frames, never raw
+/// payloads.
+#[cfg(feature = "game-data-codecs")]
+#[test]
+fn a_flushing_close_sends_codec_frames() {
+    use signal_fish_client::polling_client::PollingClosePolicy;
+    use signal_fish_codec::StreamDecoder;
+
+    let (mut client, mock) = polling_codec_room(PollingClientOptions {
+        close_policy: PollingClosePolicy::Flush,
+        ..PollingClientOptions::default()
+    });
+    mock.block();
+    let first = repetitive_msgpack(256);
+    let second = repetitive_msgpack(200);
+    client.send_binary_game_data(first.clone()).unwrap();
+    client.send_binary_game_data(second.clone()).unwrap();
+    let _ = client.poll();
+    client.close();
+    mock.release();
+    poll_until(&mut client, |_| binary_frames(&mock.sent).len() == 2);
+    let frames = binary_frames(&mock.sent);
+    assert_eq!(frames[0][..3], [0x84, 0x30, 0x02]);
+    assert_eq!(frames[1][..2], [0x84, 0x20]);
+    let mut decoder = StreamDecoder::new().unwrap();
+    assert_eq!(decoder.decode(&frames[0][3..], true, 4096).unwrap(), first);
+    assert_eq!(
+        decoder.decode(&frames[1][2..], false, 4096).unwrap(),
+        second
+    );
+}
+
+/// A resync request that takes the free pending slot is younger than the
+/// command waiting at the queue front: the queue age follows the older.
+#[cfg(feature = "game-data-codecs")]
+#[test]
+fn a_resync_request_does_not_hide_an_older_queued_command() {
+    let (mut client, mock) = polling_codec_room(PollingClientOptions::default());
+    mock.block();
+    // A corrupt stream continuation from index 1 starts a recovery.
+    mock.push(codec_frame(
+        &[0x84, 0x01, 0x01, 0x20],
+        &[0xff, 0xff, 0xff, 0xff],
+    ));
+    let _ = client.poll();
+    client
+        .send_binary_game_data(COMPACT_MSGPACK.to_vec())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    // This poll stages the resync request ahead of the older send.
+    let _ = client.poll();
+    assert!(mock.refused() > 0);
+    assert!(
+        client.queue_age_stats().current_oldest_queue_age >= std::time::Duration::from_millis(40),
+        "{:?}",
+        client.queue_age_stats()
+    );
 }

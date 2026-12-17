@@ -39,7 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token-bound connections. (#318)
 - The new `signal-fish-codec` crate implements the game-data codecs of
   server #2051 (`zstd`, `zstd_stream`, and batch framing) with bounded
-  decoders and language-neutral decode goldens for the other SDKs. (#319)
+  decoders and language-neutral decode goldens for the other SDKs.
+  `decode_batch(body, max_messages)` also bounds the message count and
+  refuses a larger batch with `CodecError::TooManyMessages` before the list
+  grows. (#319)
 - Automatic game-data codecs (server #2051 and #2057). With compact game
   data negotiated, the client also requests the `game_data_codecs`
   capability (exported as `GAME_DATA_CODECS_CAPABILITY`) with
@@ -53,7 +56,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GameDataCodecResync` requests, repeated every second until the sender
   resets. `SignalFishConfig::disable_game_data_codecs()` keeps compact
   frames uncompressed, and `ClientSnapshot::game_data_codecs` reports the
-  accepted codec ids. (#319)
+  accepted codec ids. A payload above the recipients' decoded-size cap (the
+  server's `max_outbound_message_size`) is sent uncompressed, an inbound
+  batch holds at most 4096 messages, and a codec frame that the transport
+  has not taken yet is re-framed when the room changes. A codec send that
+  cannot be framed ends the connection like a transport send failure. (#319)
 - The `game-data-codecs` cargo feature (default) builds the codecs in through
   `signal-fish-codec`, which compiles the bundled C zstd. The Godot adapter
   gains a `game-data-codecs` feature (default) that enables it, so Godot
@@ -91,21 +98,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** a default build now includes the game-data codecs feature,
   so it compiles the bundled C zstd and needs a C compiler for the target,
   and a configuration that calls `enable_compact_game_data()` now also
-  requests codecs. To keep the previous build, depend with
+  requests codecs. A `wasm32-unknown-emscripten` side module (the Godot web
+  GDExtension) must compile that C code position-independent: set
+  `CFLAGS_wasm32_unknown_emscripten=-fPIC` (see `docs/wasm.md`). To keep the
+  previous build, depend with
   `default-features = false, features = ["transport-websocket"]`; to keep the
   previous wire, call `disable_game_data_codecs()`. (#319)
 - **Breaking:** `SignalFishConfig` adds the public `game_data_codecs: bool`
   field (default `true`). Struct literals must add it, or build the config
   with `SignalFishConfig::new`. (#319)
-- **Breaking:** `ClientSnapshot` adds the public `game_data_codecs: Vec<u8>`
-  field. Exhaustive struct literals must add it, or use
+- **Breaking:** `ClientSnapshot` adds the public
+  `game_data_codecs: GameDataCodecSet` field, a copyable bit set of codec
+  ids. Exhaustive struct literals must add it, or use
   `..Default::default()`. (#319)
-- **Breaking:** `PlayerInfo` adds `game_data_codecs: Option<Vec<u8>>` and
-  `game_data_format: Option<GameDataEncoding>`; `SpectatorInfo` adds
+- **Breaking:** `PlayerInfo` adds `game_data_codecs: Option<GameDataCodecSet>`
+  and `game_data_format: Option<GameDataEncoding>`; `SpectatorInfo` adds
   `sender_index: Option<u32>`, `game_data_codecs` and `game_data_format`;
   `ProtocolInfoPayload` and `ClientMessage::Authenticate` add
-  `game_data_codecs: Option<Vec<u8>>`. Struct literals must add the fields as
-  `None`, and exhaustive patterns must add them or `..`. (#319)
+  `game_data_codecs: Option<GameDataCodecSet>`. The set serializes as the
+  wire's JSON array of ids and skips unknown ids when it deserializes. Struct
+  literals must add the fields as `None`, and exhaustive patterns must add
+  them or `..`. (#319)
 - **Breaking:** `ClientMessage` adds `GameDataCodecResync { sender_index }`,
   and `ServerMessage` and `SignalFishEvent` add
   `GameDataCodecResyncRequested { by }`. Exhaustive matches must add arms.

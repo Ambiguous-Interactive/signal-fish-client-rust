@@ -159,6 +159,102 @@ pub enum RelayTransport {
     Auto,
 }
 
+/// A set of game-data codec ids (server issue #2057): 0 `zstd`, 1
+/// `zstd_stream`.
+///
+/// It serializes as a JSON array of codec ids in ascending order, as the
+/// server does. Deserialization ignores ids that this version does not
+/// know, so a newer server's codec never fails a frame. The set is a bit
+/// mask: it never allocates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct GameDataCodecSet(u8);
+
+impl GameDataCodecSet {
+    /// The set with no codec.
+    pub const EMPTY: Self = Self(0);
+
+    /// The known codecs among `ids`. Unknown, reserved and repeated ids are
+    /// ignored.
+    #[must_use]
+    pub fn from_ids(ids: &[u8]) -> Self {
+        ids.iter()
+            .filter_map(|id| compact::GameDataCodec::from_id(*id))
+            .fold(Self::EMPTY, Self::with)
+    }
+
+    /// The codec ids of the set, in ascending order.
+    pub fn ids(self) -> impl Iterator<Item = u8> {
+        compact::GameDataCodec::ALL
+            .into_iter()
+            .filter(move |codec| self.contains(*codec))
+            .map(compact::GameDataCodec::id)
+    }
+
+    /// Whether the set holds the codec with this id.
+    #[must_use]
+    pub fn contains_id(self, id: u8) -> bool {
+        compact::GameDataCodec::from_id(id).is_some_and(|codec| self.contains(codec))
+    }
+
+    /// Whether the set holds no codec.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    const fn bit(codec: compact::GameDataCodec) -> u8 {
+        1 << codec.id()
+    }
+
+    /// This set with `codec` added.
+    #[must_use]
+    pub(crate) const fn with(self, codec: compact::GameDataCodec) -> Self {
+        Self(self.0 | Self::bit(codec))
+    }
+
+    /// Whether the set holds `codec`.
+    pub(crate) const fn contains(self, codec: compact::GameDataCodec) -> bool {
+        self.0 & Self::bit(codec) != 0
+    }
+}
+
+impl Serialize for GameDataCodecSet {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.ids())
+    }
+}
+
+impl<'de> Deserialize<'de> for GameDataCodecSet {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Ids;
+
+        impl<'de> serde::de::Visitor<'de> for Ids {
+            type Value = GameDataCodecSet;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of codec ids")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                // Read the ids one by one: no allocation, and an id that
+                // this version does not know is skipped.
+                let mut set = GameDataCodecSet::EMPTY;
+                while let Some(id) = seq.next_element::<u8>()? {
+                    if let Some(codec) = compact::GameDataCodec::from_id(id) {
+                        set = set.with(codec);
+                    }
+                }
+                Ok(set)
+            }
+        }
+
+        deserializer.deserialize_seq(Ids)
+    }
+}
+
 /// Encoding format for sequenced game data payloads.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -459,16 +555,15 @@ pub struct PlayerInfo {
     /// player. `None`, and absent from the wire, on every other connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_index: Option<u32>,
-    /// The codec ids that this member negotiated (server issue #2057): 0
-    /// `zstd`, 1 `zstd_stream`. An empty list means that the member decodes
-    /// no codec.
+    /// The codecs that this member negotiated (server issue #2057). An
+    /// empty set means that the member decodes no codec.
     ///
     /// The server sends it only on a connection that negotiated
     /// [`GAME_DATA_CODECS_CAPABILITY`], beside `game_data_format`. A sender
     /// uses a codec only when every other member lists it. `None`, and
     /// absent from the wire, on every other connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_data_codecs: Option<Vec<u8>>,
+    pub game_data_codecs: Option<GameDataCodecSet>,
     /// This member's negotiated game-data format (server issue #2057). Sent
     /// only with `game_data_codecs`: the server cannot convert a codec
     /// payload, so a sender uses a codec only when every other member
@@ -495,10 +590,10 @@ pub struct SpectatorInfo {
     /// that negotiated [`GAME_DATA_CODECS_CAPABILITY`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_index: Option<u32>,
-    /// The codec ids that this spectator negotiated, as on
+    /// The codecs that this spectator negotiated, as on
     /// [`PlayerInfo::game_data_codecs`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_data_codecs: Option<Vec<u8>>,
+    pub game_data_codecs: Option<GameDataCodecSet>,
     /// The spectator's negotiated game-data format, as on
     /// [`PlayerInfo::game_data_format`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -607,11 +702,11 @@ pub struct ProtocolInfoPayload {
         deserialize_with = "deserialize_present_optional"
     )]
     pub max_outbound_message_size: Option<usize>,
-    /// The codec ids that the server accepts from this connection (server
+    /// The codecs that the server accepts from this connection (server
     /// issue #2057). Present only when `capabilities` echoes
-    /// [`GAME_DATA_CODECS_CAPABILITY`]; the client uses only these ids.
+    /// [`GAME_DATA_CODECS_CAPABILITY`]; the client uses only these codecs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_data_codecs: Option<Vec<u8>>,
+    pub game_data_codecs: Option<GameDataCodecSet>,
 }
 
 /// Describes the characters a deployment allows inside `player_name`.
@@ -891,12 +986,12 @@ pub enum ClientMessage {
         /// ignored by the server for forward compatibility.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_capabilities: Option<Vec<String>>,
-        /// Codec ids that the client encodes and decodes (server issue
-        /// #2057): 0 `zstd`, 1 `zstd_stream`. Sent only together with a
+        /// Codecs that the client encodes and decodes (server issue
+        /// #2057), sent as their ids. Sent only together with a
         /// [`GAME_DATA_CODECS_CAPABILITY`] request; the server ignores
         /// unknown ids.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        game_data_codecs: Option<Vec<u8>>,
+        game_data_codecs: Option<GameDataCodecSet>,
         /// Optional tenant credential (upstream issue #517): a control-plane
         /// minted `sfct_v1.` Ed25519 token.
         ///
