@@ -158,10 +158,13 @@ impl CoreCommand {
     pub(crate) fn batch_note(&self) -> BatchNote {
         match self {
             Self::CodecBinary(OutboundBinary { flush: false, .. }) => BatchNote::MayHold,
-            Self::CodecBinary(OutboundBinary { flush: true, .. }) | Self::FlushGameData => {
-                BatchNote::Flushes
-            }
-            Self::Message(_) | Self::Binary(_) => BatchNote::Neutral,
+            // Any other command flushes the held batch before it goes, so
+            // the wire keeps the call order: after it, an explicit flush has
+            // no work.
+            Self::CodecBinary(OutboundBinary { flush: true, .. })
+            | Self::FlushGameData
+            | Self::Message(_)
+            | Self::Binary(_) => BatchNote::Flushes,
         }
     }
 }
@@ -171,10 +174,9 @@ impl CoreCommand {
 pub(crate) enum BatchNote {
     /// A send that batching may hold.
     MayHold,
-    /// A command that flushes the held batch.
+    /// A command that flushes the held batch: an explicit flush, a send
+    /// that asks for one, and every command that is not a held send.
     Flushes,
-    /// Anything else.
-    Neutral,
 }
 
 /// One queued binary game-data send whose framing waits for the driver.
@@ -1635,7 +1637,6 @@ impl ClientCore {
                 self.outbound.unflushed = self.batching != GameDataBatching::Off;
             }
             BatchNote::Flushes => self.outbound.unflushed = false,
-            BatchNote::Neutral => {}
         }
     }
 
@@ -13280,6 +13281,31 @@ mod tests {
                         assert!(read.codec.is_some_and(|section| !section.batch));
                         assert_eq!(read.messages, [numbered(index as u8, 100)]);
                     }
+                }
+
+                /// Any other command flushes the held batch before it goes,
+                /// so after it an explicit flush has no work and queues
+                /// nothing.
+                #[test]
+                fn another_command_clears_the_flush_request() {
+                    let mut core = batching_room(GameDataBatching::PerTick);
+                    let at = Instant::now();
+                    push_at(&mut core, &numbered(0, 100), GameDataDelivery::Reliable, at);
+                    assert!(core.wants_game_data_flush());
+                    let ping = CoreCommand::Message(ClientMessage::Ping);
+                    core.note_queued(ping.batch_note());
+                    assert!(!core.wants_game_data_flush());
+                    assert_eq!(
+                        CoreCommand::Binary(vec![1]).batch_note(),
+                        BatchNote::Flushes
+                    );
+                    core.push_outbound(ping, at);
+                    // The held send goes first, then the Ping.
+                    let sent = take_all(&mut core);
+                    assert!(
+                        matches!(sent.as_slice(), [Some((_, 1)), None]),
+                        "the held send leaves before the Ping: {sent:?}"
+                    );
                 }
 
                 #[test]
