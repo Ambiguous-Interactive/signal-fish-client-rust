@@ -168,6 +168,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Under `ProtocolViolationPolicy::Observe`, a `PlayerJoined`,
+  `PlayerReconnected` or `PlayerLeft` that delivery accountability refuses no
+  longer changes the compact sender-index table or the game-data codec state.
+  Before, a stale or invalid roster message could end or replace a live
+  member's sender index or codecs, and the next valid frame from that member
+  then failed sender resolution. The message and its `ProtocolViolation`
+  still surface, and its roster, authority and session-peer effects apply as
+  before. (#325)
 - Reject protocol-v3 `GameData` whose sequence a retained `DeliveryReport`
   already reports dropped, including after an explained prefix. The rejected
   frame leaves every retained range and sender progress unchanged. (#296)
