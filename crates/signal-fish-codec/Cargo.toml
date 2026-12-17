@@ -1,0 +1,52 @@
+[package]
+name = "signal-fish-codec"
+version.workspace = true
+publish = ["crates-io"]
+edition = "2021"
+license = "MIT"
+authors = ["Ambiguous Interactive <eli@theambiguous.co>"]
+description = "Game-data codecs (zstd, zstd_stream, and batches) of the Signal Fish multiplayer protocol"
+repository = "https://github.com/Ambiguous-Interactive/signal-fish-client-rust"
+homepage = "https://Ambiguous-Interactive.github.io/signal-fish-client-rust/"
+documentation = "https://docs.rs/signal-fish-codec"
+keywords = ["gamedev", "multiplayer", "networking", "zstd", "compression"]
+categories = ["game-engines", "network-programming", "compression"]
+rust-version = "1.87.0"
+readme = "README.md"
+include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[dependencies]
+# The safe low-level zstd bindings (the `zstd` crate's own layer): the codecs
+# need `ZSTD_e_flush`, `ZSTD_d_windowLogMax`, and zstd's error codes. No
+# default features: no legacy-format decoders and no dictionary builder.
+zstd-safe = { version = "8.4.0", default-features = false, features = ["std"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+# Parses the language-neutral decode goldens in tests/vectors/.
+serde_json = "1.0.68"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+# Kept in lockstep with the core crate; see its arithmetic_side_effects
+# rationale (runtime-invariant overflow discipline on hostile input).
+arithmetic_side_effects = "deny"
+# Kept in lockstep with the core crate's stable restriction lints; `unsafe_code`
+# is forbidden here, so the unsafe-documentation lint is moot.
+dbg_macro = "deny"
+exit = "deny"
+mem_forget = "deny"
+
+[lints.rust]
+# The C library is reached only through zstd-safe's safe API.
+unsafe_code = "forbid"

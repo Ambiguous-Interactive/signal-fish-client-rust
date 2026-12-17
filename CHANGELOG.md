@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   drivers call once compact game data is negotiated. The built-in WebSocket
   transport uses it to bind compact frames with the 16-byte compact tag on
   token-bound connections. (#318)
+- The new `signal-fish-codec` crate implements the game-data codecs of
+  server #2051 (`zstd`, `zstd_stream`, and batch framing) with bounded
+  decoders and language-neutral decode goldens for the other SDKs; the
+  client does not use it yet. (#319)
 
 ### Changed
 

@@ -320,6 +320,59 @@ class PreparationTests(unittest.TestCase):
         gitmain = (self.root / "docs/gitmain.md").read_text(encoding="utf-8")
         self.assertNotIn("1.3.0", gitmain)
 
+    def add_codec_member(self) -> None:
+        """Add a publishable codec crate that the Godot fixtures do not reach."""
+        cargo = self.root / "Cargo.toml"
+        cargo.write_text(
+            cargo.read_text(encoding="utf-8").replace(
+                'members = ["crates/signal-fish-client-godot"]',
+                'members = ["crates/signal-fish-client-godot", "crates/signal-fish-codec"]',
+            ),
+            encoding="utf-8",
+        )
+        codec = self.root / "crates/signal-fish-codec/Cargo.toml"
+        codec.parent.mkdir(parents=True, exist_ok=True)
+        codec.write_text(
+            '[package]\nname = "signal-fish-codec"\nversion.workspace = true\n'
+            'publish = ["crates-io"]\nedition = "2021"\n',
+            encoding="utf-8",
+        )
+        (codec.parent / "src").mkdir()
+        (codec.parent / "src/lib.rs").write_text("", encoding="utf-8")
+        root_lock = self.root / "Cargo.lock"
+        root_lock.write_text(
+            root_lock.read_text(encoding="utf-8")
+            + '\n[[package]]\nname = "signal-fish-codec"\nversion = "1.2.3"\n',
+            encoding="utf-8",
+        )
+
+    def test_godot_fixture_locks_may_omit_the_codec_crate(self) -> None:
+        self.assertTrue(
+            set(release.LOCKSTEP_ABSENT_MEMBERS) <= set(release.LOCKSTEP_LOCKFILES)
+        )
+        self.add_codec_member()
+        release.prepare(self.root, "minor", "2026-07-13", allow_dirty=True)
+        root_lock = (self.root / "Cargo.lock").read_text(encoding="utf-8")
+        self.assertEqual(root_lock.count('version = "1.3.0"'), 3)
+        for relative in release.LOCKSTEP_ABSENT_MEMBERS:
+            lock = (self.root / relative).read_text(encoding="utf-8")
+            self.assertEqual(lock.count('version = "1.3.0"'), 2)
+            self.assertNotIn("signal-fish-codec", lock)
+
+    def test_an_exempt_member_at_another_version_fails_closed(self) -> None:
+        self.add_codec_member()
+        relative = next(iter(release.LOCKSTEP_ABSENT_MEMBERS))
+        lock = self.root / relative
+        lock.write_text(
+            lock.read_text(encoding="utf-8")
+            + '\n[[package]]\nname = "signal-fish-codec"\nversion = "1.2.2"\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(release.ReleaseError, "signal-fish-codec"):
+            release.prepare(self.root, "minor", "2026-07-13", allow_dirty=True)
+        # Validation runs before any write.
+        self.assertIn('version = "1.2.3"', (self.root / "Cargo.lock").read_text(encoding="utf-8"))
+
     def test_release_version_files_appends_discovered_docs_without_duplicates(
         self,
     ) -> None:

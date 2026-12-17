@@ -3,10 +3,10 @@
 ## Identity
 
 - **Company:** Ambiguous Interactive
-- **Crates:** `signal-fish-client` (core) and `signal-fish-client-godot` (adapter)
-- **Version:** 0.14.0 lockstep across both crates
+- **Crates:** `signal-fish-client` (core), `signal-fish-client-godot` (adapter), and `signal-fish-codec` (game-data codecs)
+- **Version:** 0.14.0 lockstep across all three crates
 - **Edition:** 2021
-- **MSRV:** Rust 1.87.0 for core; Rust 1.94.0 for the Godot adapter
+- **MSRV:** Rust 1.87.0 for core and codecs; Rust 1.94.0 for the Godot adapter
 - **License:** MIT
 - **Repository:** <https://github.com/Ambiguous-Interactive/signal-fish-client-rust>
 - **Guide/API:** <https://Ambiguous-Interactive.github.io/signal-fish-client-rust/> · <https://docs.rs/signal-fish-client>
@@ -73,7 +73,7 @@ the sole documented exception for the platform C API. Required WASM policy and
 terminal deletion failure intentionally leaks the small allocation instead of
 risking late-callback use-after-free. Change-scoped, scheduled, and manual
 Deep Safety runs Miri protocol tests, ThreadSanitizer, three raw-byte
-JSON/MessagePack fuzz targets plus the token-binding and compact-frame facade targets, and
+JSON/MessagePack fuzz targets plus the token-binding and compact-frame facade targets and the game-data codec target, and
 focused mutation testing (protocol.rs, protocol/binary.rs,
 terminal_drain.rs, error_codes.rs, error.rs); required Clippy
 and WASM gates enforce compiler safety on every PR. Every member denies

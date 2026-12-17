@@ -315,6 +315,10 @@ jobs:
         run: cargo +1.87.0 test --locked --package signal-fish-client --all-features --no-run
       - name: Test repository core library with MSRV
         run: cargo +1.87.0 test --locked --package signal-fish-client --all-features --lib
+      # The game-data codec crate shares the core MSRV (slice B of #319 makes
+      # the core depend on it).
+      - name: Test game-data codec crate with MSRV
+        run: cargo +1.87.0 test --locked --package signal-fish-codec
       - name: Create isolated core package tree
         run: |
           core_dir="$RUNNER_TEMP/signal-fish-core-msrv"

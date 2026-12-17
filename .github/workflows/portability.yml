@@ -13,7 +13,10 @@
 #
 # The opt-in `tls` feature's `ring` needs the target C toolchain, so lanes
 # run the max NON-crypto feature set and leave `tls` to upstream ring
-# coverage (ring 0.17 officially supports all three targets).
+# coverage (ring 0.17 officially supports all three targets). For the same
+# reason the lanes exclude `signal-fish-codec`: its `zstd-sys` build script
+# compiles the bundled C zstd for the target (an ubuntu host has no MSVC or
+# Apple C toolchain), so those targets rely on upstream zstd-rs coverage.
 #
 # The concurrency group includes the event name so scheduled and manual runs
 # on the same ref do not cancel each other.
@@ -92,4 +95,4 @@ jobs:
           save-if: ${{ strategy.job-index == 0 }}
 
       - name: Check workspace compiles for target
-        run: cargo check ${{ matrix.cell.flags }} --all-targets --locked --target ${{ matrix.target }}
+        run: cargo check ${{ matrix.cell.flags }} --exclude signal-fish-codec --all-targets --locked --target ${{ matrix.target }}

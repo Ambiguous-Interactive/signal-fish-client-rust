@@ -27,6 +27,12 @@
 #   companion crate; the raw `transport-websocket-emscripten` feature is
 #   retained for custom hosts that explicitly link Emscripten's optional
 #   WebSocket library.
+#
+# Game-data codecs:
+#   The `signal-fish-codec` crate compiles the bundled C zstd through
+#   `zstd-sys`, so each lane also builds it for its target: with the runner's
+#   clang for wasm32-unknown-unknown (zstd-sys supplies a libc shim), and with
+#   the Emscripten SDK's emcc for wasm32-unknown-emscripten.
 
 name: WASM
 
@@ -84,6 +90,12 @@ jobs:
         run: >-
           cargo clippy --target wasm32-unknown-unknown
           --no-default-features --features polling-client,mesh --locked -- -D warnings
+      - name: Build game-data codecs for WASM target
+        run: cargo build --target wasm32-unknown-unknown -p signal-fish-codec --locked
+      - name: Clippy check for WASM target (game-data codecs)
+        run: >-
+          cargo clippy --target wasm32-unknown-unknown
+          -p signal-fish-codec --all-targets --locked -- -D warnings
 
   emscripten:
     name: Build (wasm32-unknown-emscripten)
@@ -145,6 +157,21 @@ jobs:
           --target wasm32-unknown-emscripten
           --no-default-features
           --features transport-websocket-emscripten
+          --locked
+          -- -D warnings
+      # The Godot web build's codec path: zstd-sys compiles the bundled C zstd
+      # with the emsdk's emcc and links against Emscripten's libc.
+      - name: Build game-data codecs (emscripten)
+        run: >-
+          cargo +nightly build -Zbuild-std
+          --target wasm32-unknown-emscripten
+          -p signal-fish-codec
+          --locked
+      - name: Clippy (game-data codecs, emscripten)
+        run: >-
+          cargo +nightly clippy -Zbuild-std
+          --target wasm32-unknown-emscripten
+          -p signal-fish-codec
           --locked
           -- -D warnings
 

@@ -575,7 +575,7 @@ else
                 rm -rf "$FUZZ_CORPUS"
             }
             trap cleanup_fuzz_corpus EXIT
-            for target in fuzz_server_message fuzz_client_message fuzz_binary_game_data fuzz_token_binding fuzz_compact_frame; do
+            for target in fuzz_server_message fuzz_client_message fuzz_binary_game_data fuzz_token_binding fuzz_compact_frame fuzz_game_data_codec; do
                 corpus="$FUZZ_CORPUS/$target"
                 mkdir -p "$corpus"
                 seed_args=()

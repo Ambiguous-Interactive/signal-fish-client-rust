@@ -25,6 +25,15 @@ LOCKSTEP_LOCKFILES = (
     "tests/godot-compat-min/Cargo.lock",
     "tests/godot-web-smoke/Cargo.lock",
 )
+# Publishable members that a lockstep lock does not reach. The Godot fixtures
+# lock the core and the adapter, and nothing in their graph depends on the
+# game-data codec crate until the core adopts it (#319), so their locks have
+# no entry for it. An exempt member must then be absent: one entry at the old
+# version is stamped like any other, and any other entry fails closed.
+LOCKSTEP_ABSENT_MEMBERS: dict[str, frozenset[str]] = {
+    "tests/godot-compat-min/Cargo.lock": frozenset({"signal-fish-codec"}),
+    "tests/godot-web-smoke/Cargo.lock": frozenset({"signal-fish-codec"}),
+}
 # Locks that need not contain every publishable member: each member's
 # recorded version is stamped when present, absence of a member is fine, and
 # a duplicate entry still fails closed. fuzz/Cargo.lock records only the
@@ -849,11 +858,16 @@ def prepare(
     for relative in version_files:
         if old not in (root / relative).read_text(encoding="utf-8"):
             raise ReleaseError(f"{relative} does not contain required value {old!r}")
+    lockstep_packages: dict[str, list[str]] = {}
     for relative in LOCKSTEP_LOCKFILES:
         lock = (root / relative).read_text(encoding="utf-8")
+        exempt = LOCKSTEP_ABSENT_MEMBERS.get(relative, frozenset())
+        lockstep_packages[relative] = []
         for package in package_names:
             marker = f'name = "{package}"\nversion = "{old}"'
-            if lock.count(marker) != 1:
+            if lock.count(marker) == 1:
+                lockstep_packages[relative].append(package)
+            elif not (package in exempt and f'name = "{package}"\n' not in lock):
                 raise ReleaseError(f"{relative} has no unique locked {package} {old}")
     for relative in PARTIAL_LOCKFILES:
         lock = (root / relative).read_text(encoding="utf-8")
@@ -909,7 +923,9 @@ def prepare(
         root / CORE_MANIFEST, required_workspace_keys, old, new
     )
     for relative in LOCKSTEP_LOCKFILES:
-        replace_lockstep_package_versions(root / relative, package_names, old, new)
+        replace_lockstep_package_versions(
+            root / relative, lockstep_packages[relative], old, new
+        )
     for relative in PARTIAL_LOCKFILES:
         replace_present_lockstep_package_versions(
             root / relative, package_names, old, new
