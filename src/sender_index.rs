@@ -112,6 +112,27 @@ impl SenderIndexTable {
         self.entries.len()
     }
 
+    /// Whether the table still names `index`.
+    pub(crate) fn contains(&self, index: u32) -> bool {
+        self.entries.contains_key(&index)
+    }
+
+    /// The index of one incarnation, if the table names it.
+    pub(crate) fn index_of(&self, player_id: PlayerId, epoch: Option<u32>) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|(_index, entry)| entry.same_incarnation(player_id, epoch))
+            .map(|(index, _entry)| *index)
+    }
+
+    /// The index of a player's live incarnation, if any.
+    pub(crate) fn live_index(&self, player_id: PlayerId) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|(_index, entry)| entry.player_id == player_id && entry.status == Status::Live)
+            .map(|(index, _entry)| *index)
+    }
+
     /// Check a compact room snapshot before it is applied: every player
     /// carries an index and no two players share one.
     pub(crate) fn validate_snapshot(source: &str, players: &[PlayerInfo]) -> Result<(), String> {
@@ -361,6 +382,8 @@ mod tests {
             epoch: Some(epoch),
             seq: Some(0),
             sender_index: index,
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 

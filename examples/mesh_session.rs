@@ -162,6 +162,8 @@ impl ScriptedServer {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         };
         self.queue(ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
             room_id: uuid::Uuid::from_u128(0x100),
@@ -299,6 +301,7 @@ fn protocol_info() -> ServerMessage {
         max_protocol_version: Some(3),
         transports: Some(vec![MessageTransport::Websocket]),
         max_outbound_message_size: Some(8_388_608),
+        game_data_codecs: None,
     })
 }
 

@@ -78,6 +78,16 @@ pub const ROOM_OPERATION_IDS_CAPABILITY: &str = "room_operation_ids";
 /// binary frame in both directions is a compact frame.
 pub const COMPACT_GAME_DATA_CAPABILITY: &str = "compact_game_data";
 
+/// Negotiated capability for automatic game-data codecs (server issues
+/// #2051 and #2057, client issue #319).
+///
+/// A protocol-v3 client with the `game-data-codecs` feature requests this
+/// token together with [`COMPACT_GAME_DATA_CAPABILITY`] and lists the codec
+/// ids that it decodes in `Authenticate.game_data_codecs`. Once
+/// `ProtocolInfo.capabilities` echoes it, compact frames can carry a
+/// compressed body: codec id 0 is `zstd`, id 1 is `zstd_stream`.
+pub const GAME_DATA_CODECS_CAPABILITY: &str = "game_data_codecs";
+
 /// Serde boundary for the protocol's one canonical human-readable UUID form.
 ///
 /// `uuid` accepts compact, uppercase, braced, and URN spellings when parsing.
@@ -449,6 +459,22 @@ pub struct PlayerInfo {
     /// player. `None`, and absent from the wire, on every other connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_index: Option<u32>,
+    /// The codec ids that this member negotiated (server issue #2057): 0
+    /// `zstd`, 1 `zstd_stream`. An empty list means that the member decodes
+    /// no codec.
+    ///
+    /// The server sends it only on a connection that negotiated
+    /// [`GAME_DATA_CODECS_CAPABILITY`], beside `game_data_format`. A sender
+    /// uses a codec only when every other member lists it. `None`, and
+    /// absent from the wire, on every other connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_codecs: Option<Vec<u8>>,
+    /// This member's negotiated game-data format (server issue #2057). Sent
+    /// only with `game_data_codecs`: the server cannot convert a codec
+    /// payload, so a sender uses a codec only when every other member
+    /// negotiated the sender's format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_format: Option<GameDataEncoding>,
 }
 
 /// Information about a spectator watching a room.
@@ -462,6 +488,21 @@ pub struct SpectatorInfo {
     /// snapshot shape (signal-fish-server #539).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub connected_at: String,
+    /// The spectator's room index (server issue #2057). A spectator that
+    /// negotiated codecs takes the next value of the room's sender-index
+    /// counter when it joins; it never sends, but the index orders its join
+    /// against each sender's codec stream resets. Sent only on a connection
+    /// that negotiated [`GAME_DATA_CODECS_CAPABILITY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_index: Option<u32>,
+    /// The codec ids that this spectator negotiated, as on
+    /// [`PlayerInfo::game_data_codecs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_codecs: Option<Vec<u8>>,
+    /// The spectator's negotiated game-data format, as on
+    /// [`PlayerInfo::game_data_format`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_format: Option<GameDataEncoding>,
 }
 
 /// Peer connection information for game start.
@@ -566,6 +607,11 @@ pub struct ProtocolInfoPayload {
         deserialize_with = "deserialize_present_optional"
     )]
     pub max_outbound_message_size: Option<usize>,
+    /// The codec ids that the server accepts from this connection (server
+    /// issue #2057). Present only when `capabilities` echoes
+    /// [`GAME_DATA_CODECS_CAPABILITY`]; the client uses only these ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_data_codecs: Option<Vec<u8>>,
 }
 
 /// Describes the characters a deployment allows inside `player_name`.
@@ -845,6 +891,12 @@ pub enum ClientMessage {
         /// ignored by the server for forward compatibility.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_capabilities: Option<Vec<String>>,
+        /// Codec ids that the client encodes and decodes (server issue
+        /// #2057): 0 `zstd`, 1 `zstd_stream`. Sent only together with a
+        /// [`GAME_DATA_CODECS_CAPABILITY`] request; the server ignores
+        /// unknown ids.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        game_data_codecs: Option<Vec<u8>>,
         /// Optional tenant credential (upstream issue #517): a control-plane
         /// minted `sfct_v1.` Ed25519 token.
         ///
@@ -987,6 +1039,18 @@ pub enum ClientMessage {
         /// Whether that transport is currently connected.
         connected: bool,
     },
+    /// Ask the sender with this room index to reset its `zstd_stream`
+    /// codec stream (server issue #2057).
+    ///
+    /// The client sends it on its own during a stream recovery, after a
+    /// stream body from that sender failed to decode or a delivery report
+    /// named a gap from it. The server relays it as
+    /// [`ServerMessage::GameDataCodecResyncRequested`], at most once per
+    /// requester, sender and second. Needs [`GAME_DATA_CODECS_CAPABILITY`].
+    GameDataCodecResync {
+        /// The room index of the sender whose stream failed.
+        sender_index: u32,
+    },
 }
 
 impl std::fmt::Debug for ClientMessage {
@@ -1010,6 +1074,7 @@ impl std::fmt::Debug for ClientMessage {
             Self::StartGame => "StartGame",
             Self::Signal { .. } => "Signal",
             Self::TransportStatus { .. } => "TransportStatus",
+            Self::GameDataCodecResync { .. } => "GameDataCodecResync",
         })
     }
 }
@@ -1645,6 +1710,16 @@ pub enum ServerMessage {
     },
     /// Exact delivery accountability (protocol v3 only).
     DeliveryReport(Box<DeliveryReportPayload>),
+    /// A room member asks this client to reset its `zstd_stream` codec
+    /// stream (server issue #2057). `by` is the requester's room index.
+    ///
+    /// Sent only on a connection that negotiated
+    /// [`GAME_DATA_CODECS_CAPABILITY`]. The client handles it on its own: its
+    /// next stream frame is a reset whose basis is at least `by`.
+    GameDataCodecResyncRequested {
+        /// The requester's room index.
+        by: u32,
+    },
 }
 
 impl std::fmt::Debug for ServerMessage {
@@ -1684,6 +1759,7 @@ impl std::fmt::Debug for ServerMessage {
             Self::RelayStats { .. } => "RelayStats",
             Self::GoingAway { .. } => "GoingAway",
             Self::DeliveryReport(_) => "DeliveryReport",
+            Self::GameDataCodecResyncRequested { .. } => "GameDataCodecResyncRequested",
         })
     }
 }

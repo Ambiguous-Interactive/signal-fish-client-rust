@@ -150,6 +150,8 @@ mod client_core;
 pub mod error;
 pub mod error_codes;
 pub mod event;
+#[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
+mod game_data_codecs;
 pub mod protocol;
 #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
 mod sender_index;
@@ -190,7 +192,7 @@ pub use protocol::{
     RoomOperationRequest, RoomOperationResult, SenderWatermark, ServerMessage, SessionGeneration,
     SessionPeer, SessionPlanPayload, SpectatorInfo, SpectatorStateChangeReason, Topology,
     TransportKind, V3BinaryGameDataFrame, VolatileDeliveryCounters, COMPACT_GAME_DATA_CAPABILITY,
-    ROOM_OPERATION_IDS_CAPABILITY,
+    GAME_DATA_CODECS_CAPABILITY, ROOM_OPERATION_IDS_CAPABILITY,
 };
 pub use signal::PeerSignal;
 #[cfg(feature = "transport-websocket")]

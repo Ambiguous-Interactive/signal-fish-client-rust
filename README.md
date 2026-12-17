@@ -130,9 +130,10 @@ from the onboarding path.
 The core crate supports Rust 1.87.0 and newer. The Godot adapter requires Rust
 1.94.0 because of its godot-rust dependency.
 The `signal-fish-codec` crate holds the game-data codecs (`zstd`,
-`zstd_stream`, and batches) that the client will use for compressed game data.
-It also supports Rust 1.87.0 and builds the bundled C zstd library, so it needs
-a C compiler for its target.
+`zstd_stream`, and batches) that the client uses to compress compact game
+data automatically (the default `game-data-codecs` feature). It also supports
+Rust 1.87.0 and builds the bundled C zstd library, so it needs a C compiler
+for its target; build with `default-features = false` to leave it out.
 
 Desktop targets are first-class: `cargo check` passes for every target
 (including tests) on Windows (MSVC and GNU) and macOS ARM64, and the full

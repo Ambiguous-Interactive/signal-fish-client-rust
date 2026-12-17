@@ -1285,6 +1285,8 @@ mod tests {
             epoch: Some(epoch),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 

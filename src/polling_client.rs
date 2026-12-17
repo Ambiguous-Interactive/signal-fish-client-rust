@@ -381,6 +381,8 @@ impl<T: Transport> SignalFishPollingClient<T> {
             events.push(SignalFishEvent::Connected);
         }
 
+        // A codec stream recovery repeats its request on a one-second timer.
+        self.core.poll_game_data_codecs(now);
         if let Err(error) = self.drive_outbound(&mut cx, now) {
             error!(%error, "transport send failed");
             self.abandon_client_owned(false, now);
@@ -1224,6 +1226,22 @@ impl<T: Transport> SignalFishPollingClient<T> {
         let mut sent_bytes = 0usize;
         loop {
             if self.pending_frame.is_none() {
+                // A control message that the core sends on its own (a codec
+                // stream recovery's `GameDataCodecResync`) goes first.
+                if let Some(message) = self.core.take_internal_message(now) {
+                    let Some(json) = self.finish_serialization_at(
+                        serialize_client_message(&message),
+                        &message,
+                        now,
+                    ) else {
+                        continue;
+                    };
+                    self.pending_frame_enqueued_at = Some(now);
+                    self.pending_frame_is_game_data = false;
+                    self.pending_frame = Some(TransportFrame::Text(json));
+                    self.refresh_queue_diagnostics_at(now);
+                    continue;
+                }
                 let Some(queued) = self.cmd_queue.pop_front() else {
                     break;
                 };
@@ -1244,6 +1262,20 @@ impl<T: Transport> SignalFishPollingClient<T> {
                     PollingCommand::Binary(payload) => {
                         self.pending_frame_is_game_data = true;
                         self.pending_frame = Some(TransportFrame::Binary(payload));
+                    }
+                    PollingCommand::CodecBinary(outbound) => {
+                        // Framed (and, on a codec connection, compressed)
+                        // only now that the frame is sure to be sent.
+                        match self.core.finish_codec_binary(outbound) {
+                            Ok(frame) => {
+                                self.pending_frame_is_game_data = true;
+                                self.pending_frame = Some(TransportFrame::Binary(frame));
+                            }
+                            Err(error) => {
+                                error!("failed to frame binary game data: {error}");
+                                continue;
+                            }
+                        }
                     }
                 }
                 self.refresh_queue_diagnostics_at(now);
@@ -1990,6 +2022,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
                 crate::protocol::PlayerInfo {
                     id: player_id,
@@ -2001,6 +2035,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             ],
             is_authority: true,
@@ -2049,6 +2085,8 @@ mod tests {
                 epoch: None,
                 seq: None,
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             }],
             is_authority: true,
             lobby_state: crate::protocol::LobbyState::Lobby,
@@ -2082,6 +2120,8 @@ mod tests {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let room = ServerMessage::RoomJoined(Box::new(crate::protocol::RoomJoinedPayload {
             room_id: uuid::Uuid::from_u128(200),
@@ -2212,6 +2252,8 @@ mod tests {
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 
@@ -2926,6 +2968,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
                 crate::protocol::PlayerInfo {
                     id: peer,
@@ -2937,6 +2981,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             ],
             is_authority: true,
@@ -3036,6 +3082,7 @@ mod tests {
             max_protocol_version: Some(3),
             transports: Some(vec![crate::protocol::MessageTransport::Websocket]),
             max_outbound_message_size: Some(8 * 1024 * 1024),
+            game_data_codecs: None,
         }
     }
 
@@ -4776,6 +4823,8 @@ mod tests {
                 epoch: None,
                 seq: None,
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
         })
         .expect("PlayerJoined ServerMessage must serialize to JSON");
@@ -5217,6 +5266,9 @@ mod tests {
                 id: spec_id,
                 name: "Watcher".into(),
                 connected_at: "2025-01-01T00:00:00Z".into(),
+                game_data_codecs: None,
+                game_data_format: None,
+                sender_index: None,
             },
             current_spectators: vec![],
             reason: Some(crate::protocol::SpectatorStateChangeReason::Joined),
@@ -5276,6 +5328,7 @@ mod tests {
                 max_protocol_version: None,
                 transports: None,
                 max_outbound_message_size: None,
+                game_data_codecs: None,
             },
         ))
         .expect("ProtocolInfo ServerMessage must serialize to JSON");

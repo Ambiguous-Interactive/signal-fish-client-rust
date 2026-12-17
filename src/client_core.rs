@@ -6,6 +6,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
+use std::time::Instant;
 
 use crate::accountability::{self, DeliveryAccountability, GameDataDisposition};
 use crate::client::{
@@ -13,15 +14,18 @@ use crate::client::{
     GameDataDelivery, JoinRoomParams, ProtocolViolationPolicy, RoomRole, SignalFishConfig,
 };
 use crate::event::{ProtocolViolationKind, ServerErrorInfo, SignalFishEvent};
+use crate::game_data_codecs::{
+    CodecSet, DecodedBody, GameDataCodecs, DEFAULT_DECODE_CAP, REQUESTED_CODEC_IDS,
+};
 use crate::protocol::compact::{
-    decode_compact_server_frame, encode_compact_client_frame, CompactClientFrame, CompactEncoding,
-    CompactServerFrame,
+    decode_compact_server_frame, encode_compact_client_frame, CompactClientFrame,
+    CompactCodecSection, CompactEncoding, CompactField, CompactFrameError, CompactServerFrame,
 };
 use crate::protocol::{
     ClientMessage, ConnectionInfo, DeliveryClass, GameDataEncoding, PlayerId, RoomId,
     RoomOperationId, RoomOperationRequest, RoomOperationResult, ServerMessage, SessionGeneration,
     SessionPlanPayload, Topology, TransportKind, COMPACT_GAME_DATA_CAPABILITY,
-    ROOM_OPERATION_IDS_CAPABILITY,
+    GAME_DATA_CODECS_CAPABILITY, ROOM_OPERATION_IDS_CAPABILITY,
 };
 use crate::sender_index::SenderIndexTable;
 use crate::signal::PeerSignal;
@@ -51,23 +55,31 @@ pub(crate) enum Capability {
     RoomOperationIds,
     /// [`COMPACT_GAME_DATA_CAPABILITY`].
     CompactGameData,
+    /// [`GAME_DATA_CODECS_CAPABILITY`].
+    GameDataCodecs,
 }
 
 impl Capability {
     /// Every known capability, in the order `Authenticate` lists them.
-    const ALL: [Self; 2] = [Self::RoomOperationIds, Self::CompactGameData];
+    const ALL: [Self; 3] = [
+        Self::RoomOperationIds,
+        Self::CompactGameData,
+        Self::GameDataCodecs,
+    ];
 
     pub(crate) const fn token(self) -> &'static str {
         match self {
             Self::RoomOperationIds => ROOM_OPERATION_IDS_CAPABILITY,
             Self::CompactGameData => COMPACT_GAME_DATA_CAPABILITY,
+            Self::GameDataCodecs => GAME_DATA_CODECS_CAPABILITY,
         }
     }
 
     const fn bit(self) -> u8 {
         match self {
-            Self::RoomOperationIds => 0b01,
-            Self::CompactGameData => 0b10,
+            Self::RoomOperationIds => 0b001,
+            Self::CompactGameData => 0b010,
+            Self::GameDataCodecs => 0b100,
         }
     }
 }
@@ -117,6 +129,18 @@ impl CapabilitySet {
 pub(crate) enum CoreCommand {
     Message(ClientMessage),
     Binary(Vec<u8>),
+    /// A binary game-data send on a codec connection. The driver frames it
+    /// with [`ClientCore::finish_codec_binary`] when it hands the frame to
+    /// the transport, not when it queues it: a `zstd_stream` body commits
+    /// the recipients' decoders, so it is encoded only once it is sure to be
+    /// sent, and with the room view of that moment.
+    CodecBinary(OutboundBinary),
+}
+
+/// One queued binary game-data send whose framing waits for the driver.
+pub(crate) struct OutboundBinary {
+    payload: Vec<u8>,
+    delivery: GameDataDelivery,
 }
 
 const GAME_DATA_JSON_ENVELOPE_CAPACITY: usize = 128;
@@ -186,6 +210,7 @@ impl std::fmt::Debug for CoreCommand {
         f.write_str(match self {
             Self::Message(_) => "Message",
             Self::Binary(_) => "Binary",
+            Self::CodecBinary(_) => "CodecBinary",
         })
     }
 }
@@ -309,6 +334,9 @@ pub(crate) struct ClientCore {
     // Compact sender indexes of the current room (empty unless
     // `compact_game_data` was negotiated).
     sender_indexes: SenderIndexTable,
+    // Game-data codec state (inert unless `game_data_codecs` was
+    // negotiated): the room view, encoders, decoders and recoveries.
+    codecs: GameDataCodecs,
     // Player-slot capacity advertised by the latest authoritative baseline
     // (`RoomJoined`/`Reconnected`). Spectator baselines omit the field on the
     // wire, leaving the absolute [`ABSOLUTE_ROSTER_CAPACITY`] fallback as the
@@ -462,6 +490,10 @@ impl ClientCore {
             supported_transports: config.supported_transports.clone(),
             supported_topologies: config.supported_topologies.clone(),
             requested_capabilities: config.requested_capabilities().tokens(),
+            game_data_codecs: config
+                .requested_capabilities()
+                .contains(Capability::GameDataCodecs)
+                .then(|| REQUESTED_CODEC_IDS.to_vec()),
             connect_token: config.connect_token.clone(),
         }
     }
@@ -527,6 +559,7 @@ impl ClientCore {
             room_finalized: false,
             room_players: HashSet::new(),
             sender_indexes: SenderIndexTable::default(),
+            codecs: GameDataCodecs::default(),
             room_max_players: None,
             session_plan_seen: false,
             session_peers: HashSet::new(),
@@ -605,6 +638,21 @@ impl ClientCore {
     /// Whether this connection negotiated compact game-data frames.
     pub(crate) fn compact_game_data(&self) -> bool {
         self.capabilities.contains(Capability::CompactGameData)
+    }
+
+    /// Whether this connection negotiated game-data codecs.
+    pub(crate) fn game_data_codecs(&self) -> bool {
+        self.codecs.negotiated()
+    }
+
+    /// The decoded-size cap of one inbound codec body: the server's
+    /// advertised `max_outbound_message_size` (no relayed payload can be
+    /// larger without a codec), or the server default of 8 MiB when
+    /// `ProtocolInfo` names none.
+    fn codec_decode_cap(&self) -> usize {
+        self.snapshot
+            .server_max_outbound_message_size
+            .unwrap_or(DEFAULT_DECODE_CAP)
     }
 
     #[cfg(all(feature = "mesh", feature = "tokio-runtime"))]
@@ -970,6 +1018,12 @@ impl ClientCore {
                 ClientMessage::GameData { data, class, key }
             }
             ClientOperation::Binary(payload, delivery) => {
+                if self.game_data_codecs() {
+                    return Ok((
+                        CoreCommand::CodecBinary(OutboundBinary { payload, delivery }),
+                        admission,
+                    ));
+                }
                 let frame = self.frame_binary_game_data(payload, delivery)?;
                 return Ok((CoreCommand::Binary(frame), admission));
             }
@@ -1092,6 +1146,92 @@ impl ClientCore {
         Ok(wire)
     }
 
+    /// Frame one queued codec-connection binary send for the transport.
+    ///
+    /// The driver calls this when it hands the frame to the transport. The
+    /// codec choice uses the room view of that moment, and a `zstd_stream`
+    /// body is produced only for a frame that is sure to reach the wire. A
+    /// send whose connection ended meanwhile is framed for the current one.
+    pub(crate) fn finish_codec_binary(
+        &mut self,
+        outbound: OutboundBinary,
+    ) -> crate::error::Result<Vec<u8>> {
+        let OutboundBinary { payload, delivery } = outbound;
+        if !self.game_data_codecs() {
+            return self.frame_binary_game_data(payload, delivery);
+        }
+        let Some(format) = self.effective_game_data_format() else {
+            return Err(crate::SignalFishError::BinaryFormatNotNegotiated);
+        };
+        let encoded = self
+            .codecs
+            .encode(format, &payload, delivery)
+            .unwrap_or_else(|error| {
+                // Nothing reached the wire through the failed encoder; the
+                // payload goes without a codec and the stream resets.
+                tracing::warn!("game-data codec encoding failed, sending uncompressed: {error}");
+                None
+            });
+        let (codec, body) = match &encoded {
+            Some(encoded) => (Some(encoded.section), encoded.body.as_slice()),
+            None => (None, payload.as_slice()),
+        };
+        let frame = CompactClientFrame::Broadcast {
+            encoding: CompactEncoding::from(format),
+            delivery,
+            codec,
+            payload: body,
+        };
+        let mut wire = Vec::new();
+        if let Err(error) = encode_compact_client_frame(&frame, &mut wire) {
+            if codec.is_some_and(|section| section.codec.is_stateful()) {
+                // The stream encoder advanced past a body that will never
+                // be sent.
+                self.codecs.force_stream_reset();
+            }
+            return Err(crate::SignalFishError::Io(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                error.to_string(),
+            )));
+        }
+        Ok(wire)
+    }
+
+    /// The next control message that the client sends on its own: a
+    /// `GameDataCodecResync` of a stream recovery, sent at `now`.
+    pub(crate) fn take_internal_message(&mut self, now: Instant) -> Option<ClientMessage> {
+        if !self.game_data_codecs() {
+            return None;
+        }
+        self.codecs
+            .take_resync(now)
+            .map(|sender_index| ClientMessage::GameDataCodecResync { sender_index })
+    }
+
+    /// Advance the codec timers to `now`: a stream recovery repeats its
+    /// request every second until the sender's reset frame arrives.
+    pub(crate) fn poll_game_data_codecs(&mut self, now: Instant) {
+        if self.game_data_codecs() {
+            self.codecs.poll_recoveries(now);
+        }
+    }
+
+    #[cfg(all(test, feature = "game-data-codecs"))]
+    pub(crate) fn next_game_data_codec_deadline_for_tests(&self) -> Option<Instant> {
+        self.codecs.next_deadline()
+    }
+
+    /// When [`poll_game_data_codecs`](Self::poll_game_data_codecs) next has
+    /// work, if ever. The polling driver needs none: the application polls.
+    #[cfg(feature = "tokio-runtime")]
+    pub(crate) fn next_game_data_codec_deadline(&self) -> Option<Instant> {
+        if self.game_data_codecs() {
+            self.codecs.next_deadline()
+        } else {
+            None
+        }
+    }
+
     fn ensure_v3(&self) -> crate::error::Result<()> {
         if self
             .negotiated_protocol_version()
@@ -1192,6 +1332,8 @@ impl ClientCore {
         self.protocol_info_seen = false;
         self.capabilities = CapabilitySet::EMPTY;
         self.snapshot.compact_game_data = false;
+        self.codecs.clear_connection();
+        self.snapshot.game_data_codecs.clear();
         self.snapshot.room_role = None;
         self.authority_player = None;
         self.room_finalized = false;
@@ -1869,6 +2011,14 @@ impl ClientCore {
     /// to [`SignalFishEvent::GameDataBinary`]. Both carry the frame's class
     /// and key, and both pass the same delivery accountability, stale and
     /// quarantine rules as legacy game data.
+    ///
+    /// On a codec connection a frame can carry a compressed body. The body
+    /// is decoded before accountability, so that every `zstd_stream` body
+    /// passes through its sender's decoder in order, also when the frame
+    /// turns out stale. A batch delivers each of its messages as its own
+    /// event with the frame's sender, `seq`, class and key; accountability
+    /// counts the frame once. A body that fails still counts its `seq`, so
+    /// it never opens a false gap.
     fn process_compact_binary(
         &mut self,
         bytes: &[u8],
@@ -1877,6 +2027,13 @@ impl ClientCore {
         let mut outcome = FrameOutcome::new();
         let frame = match decode_compact_server_frame(bytes) {
             Ok(frame) => frame,
+            Err(error) if is_codec_section_error(error) => {
+                self.reject_compact_representation(
+                    &mut outcome,
+                    &format!("an invalid codec section ({error})"),
+                );
+                return outcome;
+            }
             Err(error) => {
                 tracing::warn!(
                     "failed to decode compact game-data frame ({} bytes): {error}",
@@ -1886,23 +2043,22 @@ impl ClientCore {
                 return outcome;
             }
         };
-        let (encoding, delivery, sender_index, seq, payload) = match frame {
+        if frame.codec().is_some() && !self.game_data_codecs() {
+            self.reject_compact_representation(
+                &mut outcome,
+                "a codec section, but game_data_codecs was not negotiated",
+            );
+            return outcome;
+        }
+        let (encoding, delivery, sender_index, seq, codec, payload) = match frame {
             CompactServerFrame::Broadcast {
                 encoding,
                 delivery,
                 sender_index,
                 seq,
-                codec: None,
+                codec,
                 payload,
-            } => (encoding, delivery, sender_index, seq, payload),
-            CompactServerFrame::Broadcast { codec: Some(_), .. }
-            | CompactServerFrame::Addressed { codec: Some(_), .. } => {
-                self.reject_compact_representation(
-                    &mut outcome,
-                    "a codec section, but game_data_codecs was not negotiated",
-                );
-                return outcome;
-            }
+            } => (encoding, delivery, sender_index, seq, codec, payload),
             CompactServerFrame::Addressed { .. } => {
                 self.reject_compact_representation(
                     &mut outcome,
@@ -1911,6 +2067,18 @@ impl ClientCore {
                 return outcome;
             }
         };
+        if let Some(section) = codec {
+            if !self.codecs.accepted().contains(section.codec) {
+                self.reject_compact_representation(
+                    &mut outcome,
+                    &format!(
+                        "codec id {}, which this connection did not negotiate",
+                        section.codec.id()
+                    ),
+                );
+                return outcome;
+            }
+        }
         let json_payload = match encoding.game_data_encoding() {
             Some(GameDataEncoding::Json) => true,
             Some(format) if format == negotiated => false,
@@ -1934,23 +2102,42 @@ impl ClientCore {
                 return outcome;
             }
         };
+        self.prune_codec_senders();
         let (class, key) = match delivery {
             GameDataDelivery::Reliable => (None, None),
             GameDataDelivery::Latest { key } => (Some(DeliveryClass::Latest), Some(key)),
             GameDataDelivery::Volatile => (Some(DeliveryClass::Volatile), None),
         };
-        let server_msg = if json_payload {
-            match serde_json::from_slice::<serde_json::Value>(payload) {
-                Ok(data) => ServerMessage::GameData {
+        let message = |payload: &[u8]| -> Result<ServerMessage, String> {
+            if json_payload {
+                serde_json::from_slice::<serde_json::Value>(payload)
+                    .map(|data| ServerMessage::GameData {
+                        from_player: sender.player_id,
+                        data,
+                        seq: Some(seq),
+                        epoch: sender.epoch,
+                        class,
+                        key,
+                    })
+                    .map_err(|error| crate::event::bounded_error_text(&error))
+            } else {
+                Ok(ServerMessage::GameDataBinary {
                     from_player: sender.player_id,
-                    data,
+                    encoding: negotiated,
+                    payload: payload.to_vec(),
                     seq: Some(seq),
                     epoch: sender.epoch,
                     class,
                     key,
-                },
-                Err(error) => {
-                    let error_text = crate::event::bounded_error_text(&error);
+                })
+            }
+        };
+
+        // The decoded messages, or why the frame has none.
+        let decoded: Result<Vec<ServerMessage>, Option<String>> = match codec {
+            None => match message(payload) {
+                Ok(server_msg) => Ok(vec![server_msg]),
+                Err(error_text) => {
                     tracing::warn!(
                         "failed to parse compact JSON game-data payload ({} bytes): {error_text}",
                         payload.len()
@@ -1958,34 +2145,62 @@ impl ClientCore {
                     self.push_compact_decode_failure(&mut outcome, error_text, bytes);
                     return outcome;
                 }
-            }
-        } else {
-            ServerMessage::GameDataBinary {
-                from_player: sender.player_id,
-                encoding: negotiated,
-                payload: payload.to_vec(),
-                seq: Some(seq),
-                epoch: sender.epoch,
-                class,
-                key,
-            }
+            },
+            Some(section) => self.decode_codec_body(sender_index, seq, section, payload, message),
+        };
+        let frame_messages = match &decoded {
+            Ok(messages) if !messages.is_empty() => None,
+            // A failed or ignored body still counts its `seq`: build the
+            // frame's accountability record without a payload.
+            _ => Some(vec![if json_payload {
+                ServerMessage::GameData {
+                    from_player: sender.player_id,
+                    data: serde_json::Value::Null,
+                    seq: Some(seq),
+                    epoch: sender.epoch,
+                    class,
+                    key,
+                }
+            } else {
+                ServerMessage::GameDataBinary {
+                    from_player: sender.player_id,
+                    encoding: negotiated,
+                    payload: Vec::new(),
+                    seq: Some(seq),
+                    epoch: sender.epoch,
+                    class,
+                    key,
+                }
+            }]),
+        };
+        let Some(record) = frame_messages
+            .as_ref()
+            .or(decoded.as_ref().ok())
+            .and_then(|messages| messages.first())
+        else {
+            return outcome;
         };
 
-        self.stats.game_data_received = self.stats.game_data_received.saturating_add(1);
+        // Statistics count each decoded message, so a batch adds one per
+        // message; a body that did not decode counts as undecodable below.
+        if let Ok(messages) = &decoded {
+            let count = u64::try_from(messages.len()).unwrap_or(u64::MAX);
+            self.stats.game_data_received = self.stats.game_data_received.saturating_add(count);
+        }
 
-        if let Err(diagnostic) = self.validate_inbound_message(&server_msg) {
+        if let Err(diagnostic) = self.validate_inbound_message(record) {
             self.reject_inbound(&mut outcome, diagnostic);
             return outcome;
         }
 
         // The compact header already proved the representation (`enc`
         // matches the payload's lane), so only the delivery rules remain.
-        let validation =
-            accountability::validate_server_message(&mut self.accountability, &server_msg);
+        let validation = accountability::validate_server_message(&mut self.accountability, record);
         // A frame that covered a departed incarnation's `final_seq` retires
         // that index, whether or not the frame itself passed.
         self.sender_indexes
             .after_frame(sender_index, &self.accountability);
+        self.prune_codec_senders();
         let disposition = match validation {
             Ok(disposition) => disposition,
             Err(diagnostic) => {
@@ -2001,6 +2216,20 @@ impl ClientCore {
             }
         };
 
+        let messages = match decoded {
+            Ok(messages) => messages,
+            Err(None) => return outcome,
+            Err(Some(error)) => {
+                self.stats.messages_undecodable = self.stats.messages_undecodable.saturating_add(1);
+                outcome.events.push(SignalFishEvent::DecodeFailed {
+                    message_type: Some("CompactGameData".into()),
+                    error: crate::event::bounded_text(&error),
+                    raw_prefix: bounded_binary_preview(bytes),
+                });
+                return outcome;
+            }
+        };
+
         if disposition == GameDataDisposition::Stale
             || (self.snapshot.quarantined
                 && self.violation_policy == ProtocolViolationPolicy::Quarantine)
@@ -2008,9 +2237,52 @@ impl ClientCore {
             return outcome;
         }
 
-        self.update_state(&server_msg);
-        outcome.events.push(SignalFishEvent::from(server_msg));
+        for server_msg in messages {
+            self.update_state(&server_msg);
+            outcome.events.push(SignalFishEvent::from(server_msg));
+        }
         outcome
+    }
+
+    /// Decode the codec body of one frame into its messages. `Err(None)` is
+    /// a stream frame that waits for its sender's next reset; `Err(Some)` is
+    /// a body (or a batch, or a JSON message in it) that did not decode.
+    fn decode_codec_body(
+        &mut self,
+        sender_index: u32,
+        seq: u64,
+        section: CompactCodecSection,
+        body: &[u8],
+        message: impl Fn(&[u8]) -> Result<ServerMessage, String>,
+    ) -> Result<Vec<ServerMessage>, Option<String>> {
+        let cap = self.codec_decode_cap();
+        match self.codecs.decode(sender_index, seq, section, body, cap) {
+            DecodedBody::Messages(payloads) => payloads
+                .iter()
+                .map(|payload| message(payload))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Some),
+            DecodedBody::Ignored => Err(None),
+            DecodedBody::Failed { error, recovery } => {
+                tracing::warn!(
+                    sender_index,
+                    seq,
+                    recovery,
+                    "failed to decode a {} game-data codec body ({} bytes): {error}",
+                    section.codec.as_str(),
+                    body.len()
+                );
+                Err(Some(error))
+            }
+        }
+    }
+
+    /// Drop the codec state of every sender index the table retired.
+    fn prune_codec_senders(&mut self) {
+        if self.codecs.negotiated() {
+            let table = &self.sender_indexes;
+            self.codecs.retain_senders(|index| table.contains(index));
+        }
     }
 
     /// Surface an undecodable compact frame exactly as an undecodable legacy
@@ -2125,7 +2397,8 @@ impl ClientCore {
             ServerMessage::Signal { .. }
             | ServerMessage::NewPeer { .. }
             | ServerMessage::SessionPlan(_)
-            | ServerMessage::PeerTransportStatus { .. } => {
+            | ServerMessage::PeerTransportStatus { .. }
+            | ServerMessage::GameDataCodecResyncRequested { .. } => {
                 authenticated && membership == Some(RoomRole::Player)
             }
             ServerMessage::AuthorityResponse { .. }
@@ -2149,6 +2422,7 @@ impl ClientCore {
                 | ServerMessage::RelayStats { .. }
                 | ServerMessage::GoingAway { .. }
                 | ServerMessage::DeliveryReport(_)
+                | ServerMessage::GameDataCodecResyncRequested { .. }
         );
         if v3_only
             && self
@@ -2173,7 +2447,13 @@ impl ClientCore {
                         unrequested.token()
                     ));
                 }
-                Ok(())
+                validate_protocol_info_codecs(payload, echoed)
+            }
+            ServerMessage::GameDataCodecResyncRequested { .. } if !self.game_data_codecs() => {
+                Err(
+                    "lifecycle violation: GameDataCodecResyncRequested arrived without negotiated game_data_codecs"
+                        .into(),
+                )
             }
             ServerMessage::RoomJoined(payload) => {
                 self.validate_pending_room_response(
@@ -2753,6 +3033,9 @@ impl ClientCore {
                     message: message.clone(),
                     error_code: error_code.clone(),
                 });
+                // The server ends this client's codec stream at each refused
+                // codec frame and names the refusal only by this error.
+                self.codecs.server_error();
             }
             ServerMessage::AuthenticationError { error, error_code } => {
                 self.last_server_error = Some(ServerErrorInfo {
@@ -2777,6 +3060,14 @@ impl ClientCore {
                     CapabilitySet::EMPTY
                 };
                 self.snapshot.compact_game_data = self.compact_game_data();
+                if self.capabilities.contains(Capability::GameDataCodecs) {
+                    let accepted = payload
+                        .game_data_codecs
+                        .as_deref()
+                        .map_or(CodecSet::EMPTY, CodecSet::from_ids);
+                    self.codecs.negotiate(accepted);
+                    self.snapshot.game_data_codecs = accepted.ids();
+                }
                 self.protocol_info_seen = true;
             }
             ServerMessage::RoomJoined(payload) => {
@@ -2800,6 +3091,11 @@ impl ClientCore {
                     max_players: Some(payload.max_players),
                 });
                 self.replace_sender_indexes(&payload.current_players);
+                self.codecs.enter_room(
+                    payload.player_id,
+                    &payload.current_players,
+                    &payload.current_spectators,
+                );
             }
             ServerMessage::RoomJoinFailed { .. } => {
                 if self
@@ -2833,6 +3129,11 @@ impl ClientCore {
                     max_players: Some(payload.max_players),
                 });
                 self.replace_sender_indexes(&payload.current_players);
+                self.codecs.enter_room(
+                    payload.player_id,
+                    &payload.current_players,
+                    &payload.current_spectators,
+                );
             }
             ServerMessage::SpectatorJoined(payload) => {
                 self.set_room(RoomBaseline {
@@ -2855,6 +3156,11 @@ impl ClientCore {
                     max_players: None,
                 });
                 self.replace_sender_indexes(&payload.current_players);
+                self.codecs.enter_room(
+                    payload.spectator_id,
+                    &payload.current_players,
+                    &payload.current_spectators,
+                );
             }
             ServerMessage::SpectatorJoinFailed { .. } => {
                 if self
@@ -2929,8 +3235,11 @@ impl ClientCore {
                 self.session_peers.remove(player_id);
                 self.room_players.remove(player_id);
                 if self.compact_game_data() {
+                    let index = self.sender_indexes.index_of(*player_id, *epoch);
+                    self.codecs.player_left(*player_id, index);
                     self.sender_indexes
                         .leave(*player_id, *epoch, &self.accountability);
+                    self.prune_codec_senders();
                 }
             }
             ServerMessage::PlayerJoined { player } => {
@@ -2940,6 +3249,9 @@ impl ClientCore {
                 }
                 if self.compact_game_data() {
                     self.sender_indexes.join(player, &self.accountability);
+                    // Before the application sees the event: a codec member
+                    // makes the next stream frame a reset.
+                    self.codecs.player_joined(player);
                 }
             }
             ServerMessage::PlayerReconnected {
@@ -2957,17 +3269,47 @@ impl ClientCore {
                     }
                 }
                 if self.compact_game_data() {
+                    let old_index = self.sender_indexes.live_index(*player_id);
                     self.sender_indexes.reconnect(
                         *player_id,
                         *epoch,
                         *sender_index,
                         &self.accountability,
                     );
+                    self.codecs.player_reconnected(
+                        *player_id,
+                        *sender_index,
+                        player.as_deref(),
+                        old_index,
+                    );
                 }
             }
-            ServerMessage::DeliveryReport(_) if self.compact_game_data() => {
+            ServerMessage::DeliveryReport(report) if self.compact_game_data() => {
+                // A gap from a sender whose stream this client holds starts a
+                // stream recovery: a later stream frame can depend on a
+                // missing one.
+                if self.codecs.negotiated() {
+                    for gap in &report.gaps {
+                        if let Some(index) = self
+                            .sender_indexes
+                            .index_of(gap.from_player, Some(gap.epoch))
+                        {
+                            self.codecs.delivery_gap(index, gap.to_seq);
+                        }
+                    }
+                }
                 // A gap report can cover a departed incarnation's tail.
                 self.sender_indexes.sweep(&self.accountability);
+                self.prune_codec_senders();
+            }
+            ServerMessage::NewSpectatorJoined { spectator, .. } => {
+                self.codecs.spectator_joined(spectator);
+            }
+            ServerMessage::SpectatorDisconnected { spectator_id, .. } => {
+                self.codecs.spectator_left(*spectator_id);
+            }
+            ServerMessage::GameDataCodecResyncRequested { by } => {
+                self.codecs.resync_requested(*by);
             }
             ServerMessage::AuthorityChanged {
                 authority_player, ..
@@ -3040,6 +3382,7 @@ impl ClientCore {
 
     fn clear_room(&mut self) {
         self.accountability.reset_room();
+        self.codecs.leave_room();
         self.snapshot.player_id = None;
         self.snapshot.room_id = None;
         self.snapshot.room_code = None;
@@ -3409,6 +3752,58 @@ fn validate_protocol_info_formats(
     Ok(())
 }
 
+/// Check the codec fields of a `ProtocolInfo` whose capability echo passed
+/// the unrequested-token check. The server echoes `game_data_codecs` only
+/// together with `compact_game_data`, and then lists the accepted ids: a
+/// nonempty subset of the ids this client requested. Without the echo the
+/// list is absent.
+fn validate_protocol_info_codecs(
+    payload: &crate::protocol::ProtocolInfoPayload,
+    echoed: CapabilitySet,
+) -> Result<(), String> {
+    let codecs_echoed = echoed.contains(Capability::GameDataCodecs);
+    match (&payload.game_data_codecs, codecs_echoed) {
+        (None, false) => Ok(()),
+        (Some(ids), false) => Err(format!(
+            "lifecycle violation: ProtocolInfo listed game_data_codecs {ids:?} without the game_data_codecs capability"
+        )),
+        (_, true) if !echoed.contains(Capability::CompactGameData) => Err(
+            "lifecycle violation: ProtocolInfo enabled game_data_codecs without compact_game_data"
+                .into(),
+        ),
+        (None, true) => Err(
+            "lifecycle violation: ProtocolInfo enabled game_data_codecs without listing the accepted codec ids"
+                .into(),
+        ),
+        (Some(ids), true) => {
+            if ids.is_empty() || ids.iter().any(|id| !REQUESTED_CODEC_IDS.contains(id)) {
+                return Err(format!(
+                    "lifecycle violation: ProtocolInfo accepted game_data_codecs {ids:?}, which is not a nonempty subset of the requested {REQUESTED_CODEC_IDS:?}"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Whether a compact frame error comes from its codec section. A
+/// well-formed envelope with a malformed codec section is a protocol
+/// violation by the server, which checks every codec section it relays.
+const fn is_codec_section_error(error: CompactFrameError) -> bool {
+    matches!(
+        error,
+        CompactFrameError::CodecReservedBits
+            | CompactFrameError::ReservedCodec(_)
+            | CompactFrameError::ResetOnStatelessCodec
+            | CompactFrameError::StatefulCodecNotReliableBroadcast
+            | CompactFrameError::Missing(CompactField::Codec)
+            | CompactFrameError::Truncated(CompactField::Codec | CompactField::Basis)
+            | CompactFrameError::NonMinimal(CompactField::Codec | CompactField::Basis)
+            | CompactFrameError::Overflow(CompactField::Codec | CompactField::Basis)
+            | CompactFrameError::Missing(CompactField::Basis)
+    )
+}
+
 fn resolve_effective_game_data_format(
     requested: Option<GameDataEncoding>,
     advertised: &[GameDataEncoding],
@@ -3523,6 +3918,7 @@ fn server_message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::RelayStats { .. } => "RelayStats",
         ServerMessage::GoingAway { .. } => "GoingAway",
         ServerMessage::DeliveryReport(_) => "DeliveryReport",
+        ServerMessage::GameDataCodecResyncRequested { .. } => "GameDataCodecResyncRequested",
     }
 }
 
@@ -3885,6 +4281,7 @@ mod tests {
             max_protocol_version: v3_fields,
             transports: v3_fields.map(|_| vec![MessageTransport::Websocket]),
             max_outbound_message_size: v3_fields.map(|_| 8 * 1024 * 1024),
+            game_data_codecs: None,
         })
     }
 
@@ -3968,6 +4365,8 @@ mod tests {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 
@@ -9153,6 +9552,8 @@ mod tests {
                     epoch: Some(2),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             },
         );
@@ -9869,6 +10270,7 @@ mod tests {
                     &SignalFishConfig::new("app")
                         .enable_v3()
                         .enable_compact_game_data()
+                        .disable_game_data_codecs()
                 ),
                 Some(vec![
                     ROOM_OPERATION_IDS_CAPABILITY.to_string(),
@@ -10676,6 +11078,856 @@ mod tests {
                     GameDataDelivery::Latest { key: 7 }
                 ))
                 .is_err());
+        }
+
+        #[cfg(not(feature = "game-data-codecs"))]
+        #[test]
+        fn a_build_without_codecs_never_requests_them() {
+            let config = SignalFishConfig::new("app")
+                .enable_v3()
+                .enable_compact_game_data();
+            assert!(config.game_data_codecs);
+            match ClientCore::authenticate_message(&config) {
+                ClientMessage::Authenticate {
+                    requested_capabilities,
+                    game_data_codecs,
+                    ..
+                } => {
+                    assert_eq!(
+                        requested_capabilities,
+                        Some(vec![
+                            ROOM_OPERATION_IDS_CAPABILITY.to_string(),
+                            COMPACT_GAME_DATA_CAPABILITY.to_string(),
+                        ])
+                    );
+                    assert_eq!(game_data_codecs, None);
+                }
+                other => panic!("authenticate_message must build Authenticate, got {other:?}"),
+            }
+        }
+
+        #[cfg(feature = "game-data-codecs")]
+        mod codecs {
+            //! Game-data codecs in the shared core (server issues #2051, #2057
+            //! and #2050, client issue #319): negotiation, the room view,
+            //! inbound decoding and recovery, and outbound framing.
+
+            use super::*;
+            use crate::protocol::SpectatorInfo;
+            use signal_fish_codec::{encode_batch, encode_zstd_body, StreamDecoder, StreamEncoder};
+            use std::time::Duration;
+
+            const CODEC_IDS: [u8; 2] = [0, 1];
+
+            fn codec_capabilities() -> CapabilitySet {
+                compact_capabilities().with(Capability::GameDataCodecs)
+            }
+
+            fn codec_protocol_info_with(
+                capabilities: &[&str],
+                accepted: Option<Vec<u8>>,
+            ) -> ServerMessage {
+                let ServerMessage::ProtocolInfo(mut payload) = v3_protocol_info_with(capabilities)
+                else {
+                    unreachable!("v3_protocol_info_with always returns ProtocolInfo")
+                };
+                payload.game_data_codecs = accepted;
+                ServerMessage::ProtocolInfo(payload)
+            }
+
+            fn codec_protocol_info(accepted: &[u8]) -> ServerMessage {
+                codec_protocol_info_with(
+                    &[
+                        ROOM_OPERATION_IDS_CAPABILITY,
+                        COMPACT_GAME_DATA_CAPABILITY,
+                        GAME_DATA_CODECS_CAPABILITY,
+                    ],
+                    Some(accepted.to_vec()),
+                )
+            }
+
+            fn codec_outside(policy: ProtocolViolationPolicy, accepted: &[u8]) -> ClientCore {
+                let mut core = ClientCore::new_with_capabilities(
+                    Some(GameDataEncoding::MessagePack),
+                    policy,
+                    true,
+                    codec_capabilities(),
+                );
+                assert_eq!(process(&mut core, authenticated()).events.len(), 1);
+                assert_clean(&process(&mut core, codec_protocol_info(accepted)));
+                assert!(core.game_data_codecs());
+                core
+            }
+
+            fn with_codecs(player: PlayerInfo, codecs: Option<&[u8]>) -> PlayerInfo {
+                PlayerInfo {
+                    game_data_codecs: codecs.map(<[u8]>::to_vec),
+                    game_data_format: codecs.map(|_| GameDataEncoding::MessagePack),
+                    ..player
+                }
+            }
+
+            /// A codec core in `room_joined()`'s room: indexes 0 (local),
+            /// 1 (peer) and 2 (third), every member with both codecs.
+            fn codec_room(policy: ProtocolViolationPolicy) -> ClientCore {
+                codec_room_with(policy, &CODEC_IDS, Some(&CODEC_IDS))
+            }
+
+            fn codec_room_with(
+                policy: ProtocolViolationPolicy,
+                accepted: &[u8],
+                peer_codecs: Option<&[u8]>,
+            ) -> ClientCore {
+                let mut core = codec_outside(policy, accepted);
+                core.record_admission(ClientCore::admission_for(&ClientOperation::JoinRoom(
+                    JoinRoomParams::new("game", "local"),
+                )));
+                let ServerMessage::RoomJoined(mut payload) = compact_room_joined() else {
+                    unreachable!("compact_room_joined always returns RoomJoined")
+                };
+                for player in &mut payload.current_players {
+                    let codecs = if player.id == PlayerId::from_u128(PEER) {
+                        peer_codecs
+                    } else {
+                        Some(&CODEC_IDS[..])
+                    };
+                    *player = with_codecs(player.clone(), codecs);
+                }
+                let outcome = process(&mut core, ServerMessage::RoomJoined(payload));
+                assert!(
+                    matches!(
+                        outcome.events.as_slice(),
+                        [SignalFishEvent::RoomJoined { .. }]
+                    ),
+                    "{:?}",
+                    outcome.events
+                );
+                core
+            }
+
+            fn codec_frame(
+                delivery: GameDataDelivery,
+                sender_index: u32,
+                seq: u64,
+                codec: CompactCodecSection,
+                body: &[u8],
+            ) -> TransportFrame {
+                encode_server(&CompactServerFrame::Broadcast {
+                    encoding: CompactEncoding::MessagePack,
+                    delivery,
+                    sender_index,
+                    seq,
+                    codec: Some(codec),
+                    payload: body,
+                })
+            }
+
+            fn stream_section(basis: Option<u32>) -> CompactCodecSection {
+                match basis {
+                    Some(basis) => CompactCodecSection::reset(GameDataCodec::ZstdStream, basis),
+                    None => CompactCodecSection::new(GameDataCodec::ZstdStream),
+                }
+            }
+
+            fn repetitive(len: usize) -> Vec<u8> {
+                br#"{"tick":1,"x":0.5,"y":-3.0}"#.iter().copied().cycle().take(len).collect()
+            }
+
+            fn binary_payloads(outcome: &FrameOutcome) -> Vec<(Vec<u8>, Option<u64>)> {
+                outcome
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        SignalFishEvent::GameDataBinary { payload, seq, .. } => {
+                            Some((payload.clone(), *seq))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            fn decode_failures(outcome: &FrameOutcome) -> usize {
+                outcome
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event, SignalFishEvent::DecodeFailed { .. }))
+                    .count()
+            }
+
+            /// Prepare and frame one binary send as a driver does.
+            fn send(core: &mut ClientCore, payload: &[u8], delivery: GameDataDelivery) -> Vec<u8> {
+                match core.prepare(ClientOperation::Binary(payload.to_vec(), delivery)) {
+                    Ok(CoreCommand::CodecBinary(outbound)) => core
+                        .finish_codec_binary(outbound)
+                        .expect("a codec send must frame"),
+                    other => panic!("a codec connection must defer binary framing, got {other:?}"),
+                }
+            }
+
+            fn requested(config: &SignalFishConfig) -> (Option<Vec<String>>, Option<Vec<u8>>) {
+                match ClientCore::authenticate_message(config) {
+                    ClientMessage::Authenticate {
+                        requested_capabilities,
+                        game_data_codecs,
+                        ..
+                    } => (requested_capabilities, game_data_codecs),
+                    other => panic!("authenticate_message must build Authenticate, got {other:?}"),
+                }
+            }
+
+            #[test]
+            fn codecs_are_requested_only_with_compact_frames_on_v3() {
+                assert_eq!(
+                    requested(
+                        &SignalFishConfig::new("app")
+                            .enable_v3()
+                            .enable_compact_game_data()
+                    ),
+                    (
+                        Some(vec![
+                            ROOM_OPERATION_IDS_CAPABILITY.to_string(),
+                            COMPACT_GAME_DATA_CAPABILITY.to_string(),
+                            GAME_DATA_CODECS_CAPABILITY.to_string(),
+                        ]),
+                        Some(vec![0, 1])
+                    )
+                );
+                assert_eq!(
+                    requested(
+                        &SignalFishConfig::new("app")
+                            .enable_v3()
+                            .enable_compact_game_data()
+                            .disable_game_data_codecs()
+                    )
+                    .1,
+                    None
+                );
+                assert_eq!(
+                    requested(&SignalFishConfig::new("app").enable_v3()),
+                    (Some(vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()]), None)
+                );
+                assert_eq!(
+                    requested(&SignalFishConfig::new("app").enable_compact_game_data()),
+                    (None, None)
+                );
+                assert!(SignalFishConfig::new("app").game_data_codecs);
+            }
+
+            #[test]
+            fn protocol_info_accepts_only_a_requested_codec_echo_with_its_ids() {
+                // An accepted subset is used as is.
+                let core = codec_outside(ProtocolViolationPolicy::Quarantine, &[1]);
+                assert_eq!(core.snapshot.game_data_codecs, [1]);
+                assert_eq!(core.codecs.accepted().ids(), [1]);
+                let core = codec_outside(ProtocolViolationPolicy::Quarantine, &[0, 1]);
+                assert_eq!(core.snapshot.game_data_codecs, [0, 1]);
+
+                let codecs = GAME_DATA_CODECS_CAPABILITY;
+                let compact = COMPACT_GAME_DATA_CAPABILITY;
+                let rooms = ROOM_OPERATION_IDS_CAPABILITY;
+                let cases: [(CapabilitySet, ServerMessage, &str); 6] = [
+                    (
+                        compact_capabilities(),
+                        codec_protocol_info(&[0, 1]),
+                        "unrequested game_data_codecs",
+                    ),
+                    (
+                        codec_capabilities(),
+                        codec_protocol_info_with(&[rooms, codecs], Some(vec![0, 1])),
+                        "without compact_game_data",
+                    ),
+                    (
+                        codec_capabilities(),
+                        codec_protocol_info_with(&[rooms, compact, codecs], None),
+                        "without listing the accepted codec ids",
+                    ),
+                    (
+                        codec_capabilities(),
+                        codec_protocol_info(&[]),
+                        "not a nonempty subset",
+                    ),
+                    (
+                        codec_capabilities(),
+                        codec_protocol_info(&[0, 2]),
+                        "not a nonempty subset",
+                    ),
+                    (
+                        codec_capabilities(),
+                        codec_protocol_info_with(&[rooms, compact], Some(vec![0])),
+                        "without the game_data_codecs capability",
+                    ),
+                ];
+                for (requested, protocol_info, expected) in cases {
+                    let mut core = ClientCore::new_with_capabilities(
+                        Some(GameDataEncoding::MessagePack),
+                        ProtocolViolationPolicy::Quarantine,
+                        true,
+                        requested,
+                    );
+                    let _ = process(&mut core, authenticated());
+                    let outcome = process(&mut core, protocol_info);
+                    assert_only_violation(&outcome, ProtocolViolationKind::Lifecycle, expected);
+                    assert!(!core.game_data_codecs(), "{expected}");
+                    assert!(core.snapshot.game_data_codecs.is_empty(), "{expected}");
+                }
+
+                // A requested but unechoed capability negotiates nothing.
+                let mut core = ClientCore::new_with_capabilities(
+                    Some(GameDataEncoding::MessagePack),
+                    ProtocolViolationPolicy::Quarantine,
+                    true,
+                    codec_capabilities(),
+                );
+                let _ = process(&mut core, authenticated());
+                assert_clean(&process(&mut core, compact_protocol_info()));
+                assert!(core.compact_game_data());
+                assert!(!core.game_data_codecs());
+            }
+
+            #[test]
+            fn codec_frames_decode_with_one_accountability_count_per_frame() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let received = core.stats.game_data_received;
+                // seq 1: zstd.
+                let first = repetitive(120);
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    1,
+                    CompactCodecSection::new(GameDataCodec::Zstd),
+                    &encode_zstd_body(&first).unwrap(),
+                ));
+                assert_clean(&outcome);
+                assert_eq!(binary_payloads(&outcome), [(first, Some(1))]);
+
+                // seq 2 and 3: a stream reset and a batched continuation.
+                let mut encoder = StreamEncoder::new().unwrap();
+                let second = repetitive(90);
+                let batch = encode_batch([MSGPACK, &[0xc0][..], MSGPACK]).unwrap();
+                let reset = encoder.encode(&second, true).unwrap();
+                let continuation = encoder.encode(&batch, false).unwrap();
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    2,
+                    stream_section(Some(2)),
+                    &reset,
+                ));
+                assert_clean(&outcome);
+                assert_eq!(binary_payloads(&outcome), [(second, Some(2))]);
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    3,
+                    stream_section(None).batched(),
+                    &continuation,
+                ));
+                assert_clean(&outcome);
+                // Each message of the batch is its own event with the
+                // frame's seq.
+                assert_eq!(
+                    binary_payloads(&outcome),
+                    [
+                        (MSGPACK.to_vec(), Some(3)),
+                        (vec![0xc0], Some(3)),
+                        (MSGPACK.to_vec(), Some(3)),
+                    ]
+                );
+
+                // seq 4 without a codec follows on without a gap.
+                let outcome = core.process_frame(server_frame(
+                    CompactEncoding::MessagePack,
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    4,
+                    MSGPACK,
+                ));
+                assert_clean(&outcome);
+                assert_eq!(binary_payloads(&outcome), [(MSGPACK.to_vec(), Some(4))]);
+                // Statistics count each delivered message.
+                assert_eq!(core.stats.game_data_received, received + 6);
+            }
+
+            #[test]
+            fn json_codec_frames_parse_each_message() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let body = encode_zstd_body(&encode_batch([JSON, b"[1,2]"]).unwrap()).unwrap();
+                let outcome = core.process_frame(encode_server(&CompactServerFrame::Broadcast {
+                    encoding: CompactEncoding::Json,
+                    delivery: GameDataDelivery::Volatile,
+                    sender_index: PEER_INDEX,
+                    seq: 1,
+                    codec: Some(CompactCodecSection::new(GameDataCodec::Zstd).batched()),
+                    payload: &body,
+                }));
+                assert_clean(&outcome);
+                let data = outcome
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        SignalFishEvent::GameData {
+                            data,
+                            seq: Some(1),
+                            class: Some(DeliveryClass::Volatile),
+                            ..
+                        } => Some(data.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    data,
+                    [serde_json::json!({"x": 1}), serde_json::json!([1, 2])]
+                );
+
+                // One bad JSON message fails the whole frame.
+                let body = encode_zstd_body(&encode_batch([JSON, b"{"]).unwrap()).unwrap();
+                let outcome = core.process_frame(encode_server(&CompactServerFrame::Broadcast {
+                    encoding: CompactEncoding::Json,
+                    delivery: GameDataDelivery::Volatile,
+                    sender_index: PEER_INDEX,
+                    seq: 2,
+                    codec: Some(CompactCodecSection::new(GameDataCodec::Zstd).batched()),
+                    payload: &body,
+                }));
+                assert_clean(&outcome);
+                assert_eq!(decode_failures(&outcome), 1);
+                assert_eq!(outcome.events.len(), 1);
+            }
+
+            #[test]
+            fn failed_bodies_drop_their_frame_without_a_false_gap() {
+                for policy in [
+                    ProtocolViolationPolicy::Quarantine,
+                    ProtocolViolationPolicy::Disconnect,
+                    ProtocolViolationPolicy::Observe,
+                ] {
+                    let mut core = codec_room(policy);
+                    let undecodable = core.stats.messages_undecodable;
+                    // The server golden's opaque zstd body does not decode.
+                    let outcome = core.process_frame(TransportFrame::Binary(vec![
+                        0x84, 0x01, 0x01, 0x00, 0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01,
+                    ]));
+                    assert_clean(&outcome);
+                    assert_eq!(decode_failures(&outcome), 1);
+                    assert_eq!(outcome.events.len(), 1);
+                    assert!(core.take_internal_message(Instant::now()).is_none());
+                    assert_eq!(core.stats.messages_undecodable, undecodable + 1);
+                    assert_eq!(core.stats.game_data_received, 0);
+                    // seq 2 follows without a gap.
+                    let outcome = core.process_frame(server_frame(
+                        CompactEncoding::MessagePack,
+                        GameDataDelivery::Reliable,
+                        PEER_INDEX,
+                        2,
+                        MSGPACK,
+                    ));
+                    assert_clean(&outcome);
+                    assert_eq!(binary_payloads(&outcome).len(), 1);
+                    assert!(!core.snapshot.quarantined);
+                }
+            }
+
+            #[test]
+            fn a_failed_stream_body_sends_a_resync_until_the_sender_resets() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let mut encoder = StreamEncoder::new().unwrap();
+                let reset = encoder.encode(&repetitive(100), true).unwrap();
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    1,
+                    stream_section(Some(2)),
+                    &reset,
+                ));
+                assert_eq!(binary_payloads(&outcome).len(), 1);
+                // A corrupt continuation: DecodeFailed and a recovery.
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    2,
+                    stream_section(None),
+                    &[0xff, 0xff, 0xff, 0xff],
+                ));
+                assert_clean(&outcome);
+                assert_eq!(decode_failures(&outcome), 1);
+                let start = Instant::now();
+                assert!(matches!(
+                    core.take_internal_message(start),
+                    Some(ClientMessage::GameDataCodecResync {
+                        sender_index: PEER_INDEX
+                    })
+                ));
+                assert!(core.take_internal_message(start).is_none());
+                // Continuations are dropped silently and keep seq continuity.
+                let continuation = encoder.encode(&repetitive(80), false).unwrap();
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    3,
+                    stream_section(None),
+                    &continuation,
+                ));
+                assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+                // The request repeats after one second.
+                assert_eq!(
+                    core.next_game_data_codec_deadline_for_tests(),
+                    Some(start + Duration::from_secs(1))
+                );
+                core.poll_game_data_codecs(start + Duration::from_millis(999));
+                assert!(core.take_internal_message(start).is_none());
+                core.poll_game_data_codecs(start + Duration::from_secs(1));
+                assert!(matches!(
+                    core.take_internal_message(start + Duration::from_secs(1)),
+                    Some(ClientMessage::GameDataCodecResync {
+                        sender_index: PEER_INDEX
+                    })
+                ));
+                // The reset frame ends the recovery.
+                let reset = encoder.encode(&repetitive(70), true).unwrap();
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    4,
+                    stream_section(Some(2)),
+                    &reset,
+                ));
+                assert_clean(&outcome);
+                assert_eq!(binary_payloads(&outcome), [(repetitive(70), Some(4))]);
+                assert_eq!(core.next_game_data_codec_deadline_for_tests(), None);
+            }
+
+            #[test]
+            fn a_delivery_gap_from_a_held_stream_starts_a_recovery() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let mut encoder = StreamEncoder::new().unwrap();
+                let reset = encoder.encode(&repetitive(100), true).unwrap();
+                assert_clean(&core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    1,
+                    stream_section(Some(2)),
+                    &reset,
+                )));
+                // A gap does not say which frames were stream frames.
+                let report = ServerMessage::DeliveryReport(Box::new(DeliveryReportPayload {
+                    per_class: DeliveryCountersByClass {
+                        volatile: VolatileDeliveryCounters {
+                            delivered: 0,
+                            dropped: 1,
+                            ..VolatileDeliveryCounters::default()
+                        },
+                        ..DeliveryCountersByClass::default()
+                    },
+                    gaps: vec![DeliveryGap {
+                        from_player: PlayerId::from_u128(PEER),
+                        epoch: 1,
+                        from_seq: 2,
+                        to_seq: 2,
+                        reason: DeliveryGapReason::VolatileDropped,
+                    }],
+                }));
+                assert_clean(&process(&mut core, report));
+                assert!(matches!(
+                    core.take_internal_message(Instant::now()),
+                    Some(ClientMessage::GameDataCodecResync {
+                        sender_index: PEER_INDEX
+                    })
+                ));
+                // seq 3 is a continuation of the broken stream: ignored.
+                let continuation = encoder.encode(&repetitive(80), false).unwrap();
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    3,
+                    stream_section(None),
+                    &continuation,
+                ));
+                assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+            }
+
+            #[test]
+            fn codec_sections_this_connection_cannot_take_are_violations() {
+                let zstd_only =
+                    || codec_room_with(ProtocolViolationPolicy::Quarantine, &[0], Some(&CODEC_IDS));
+                // An unaccepted codec id.
+                let mut core = zstd_only();
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    1,
+                    stream_section(Some(2)),
+                    &[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01],
+                ));
+                assert_only_violation(
+                    &outcome,
+                    ProtocolViolationKind::UnexpectedMetadata,
+                    "codec id 1",
+                );
+                // Malformed codec sections: reserved bits, a reserved id, a
+                // reset of zstd, zstd_stream on latest and volatile frames.
+                for (bytes, expected) in [
+                    (vec![0x84, 0x01, 0x01, 0x01, 0x00], "reserved"),
+                    (vec![0x84, 0x01, 0x01, 0x40, 0x00], "codec"),
+                    (vec![0x84, 0x01, 0x01, 0x10, 0x02, 0x00], "codec"),
+                    (vec![0x85, 0x01, 0x01, 0x07, 0x20, 0x00], "codec"),
+                    (vec![0x86, 0x01, 0x01, 0x20, 0x00], "codec"),
+                ] {
+                    let mut core = codec_room(ProtocolViolationPolicy::Quarantine);
+                    let outcome = core.process_frame(TransportFrame::Binary(bytes.clone()));
+                    assert_only_violation(
+                        &outcome,
+                        ProtocolViolationKind::UnexpectedMetadata,
+                        "invalid codec section",
+                    );
+                    let SignalFishEvent::ProtocolViolation { diagnostic, .. } = &outcome.events[0]
+                    else {
+                        unreachable!()
+                    };
+                    assert!(diagnostic.contains(expected), "{bytes:02x?}: {diagnostic}");
+                }
+            }
+
+            #[test]
+            fn outbound_sends_are_framed_with_the_codec_the_room_allows() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let payload = repetitive(300);
+                // The first reliable frame resets the stream with the
+                // highest index (2), as the client golden's `84 30 <basis>`.
+                let wire = send(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(&wire[..3], [0x84, 0x30, 0x02]);
+                let mut decoder = StreamDecoder::new().unwrap();
+                assert_eq!(decoder.decode(&wire[3..], true, 4096).unwrap(), payload);
+                let wire = send(&mut core, &payload, GameDataDelivery::Reliable);
+                assert_eq!(&wire[..2], [0x84, 0x20]);
+                assert_eq!(decoder.decode(&wire[2..], false, 4096).unwrap(), payload);
+                assert!(wire.len() < 20, "a repeated payload is a few bytes");
+                // latest and volatile use zstd.
+                let wire = send(&mut core, &payload, GameDataDelivery::Latest { key: 7 });
+                assert_eq!(&wire[..3], [0x85, 0x07, 0x00]);
+                assert_eq!(
+                    signal_fish_codec::decode_zstd_body(&wire[3..], 4096).unwrap(),
+                    payload
+                );
+                let wire = send(&mut core, &payload, GameDataDelivery::Volatile);
+                assert_eq!(&wire[..2], [0x86, 0x00]);
+                // A small payload goes without a codec.
+                assert_eq!(
+                    send(&mut core, MSGPACK, GameDataDelivery::Reliable),
+                    [0x04, 0x81, 0xa1, 0x78, 0x01]
+                );
+                // JSON game data stays a text frame.
+                assert!(matches!(
+                    core.prepare(ClientOperation::GameData(
+                        serde_json::json!({"x": 1}),
+                        GameDataDelivery::Reliable
+                    )),
+                    Ok(CoreCommand::Message(ClientMessage::GameData { .. }))
+                ));
+            }
+
+            #[test]
+            fn a_member_without_codecs_keeps_every_send_plain() {
+                let mut core =
+                    codec_room_with(ProtocolViolationPolicy::Disconnect, &CODEC_IDS, None);
+                let payload = repetitive(300);
+                let mut expected = vec![0x04];
+                expected.extend_from_slice(&payload);
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Reliable),
+                    expected
+                );
+                let mut expected = vec![0x05, 0x07];
+                expected.extend_from_slice(&payload);
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Latest { key: 7 }),
+                    expected
+                );
+            }
+
+            #[test]
+            fn joins_resync_requests_and_errors_reset_the_next_stream_frame() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let payload = repetitive(300);
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Reliable)[1],
+                    0x30
+                );
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Reliable)[1],
+                    0x20
+                );
+
+                // A codec member joins with index 3: reset with basis 3,
+                // decided before the application sees the event.
+                let joined = with_codecs(indexed(player(7), 3), Some(&CODEC_IDS));
+                let outcome = process(&mut core, ServerMessage::PlayerJoined { player: joined });
+                assert!(matches!(
+                    outcome.events.as_slice(),
+                    [SignalFishEvent::PlayerJoined { .. }]
+                ));
+                assert_eq!(
+                    &send(&mut core, &payload, GameDataDelivery::Reliable)[..3],
+                    [0x84, 0x30, 0x03]
+                );
+
+                // A resync request: the event reaches the application and
+                // the next frame resets with a basis of at least `by`.
+                let outcome = process(
+                    &mut core,
+                    ServerMessage::GameDataCodecResyncRequested { by: 3 },
+                );
+                assert!(matches!(
+                    outcome.events.as_slice(),
+                    [SignalFishEvent::GameDataCodecResyncRequested { by: 3 }]
+                ));
+                assert_eq!(
+                    &send(&mut core, &payload, GameDataDelivery::Reliable)[..3],
+                    [0x84, 0x30, 0x03]
+                );
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Reliable)[1],
+                    0x20
+                );
+
+                // A server error: the server may have ended the stream.
+                let _ = process(
+                    &mut core,
+                    ServerMessage::Error {
+                        message: "refused".into(),
+                        error_code: Some(crate::ErrorCode::InvalidInput),
+                    },
+                );
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Reliable)[1],
+                    0x30
+                );
+
+                // A codec spectator joins with index 4.
+                let spectator = SpectatorInfo {
+                    id: PlayerId::from_u128(9),
+                    name: "watcher".into(),
+                    connected_at: "2026-01-01T00:00:00Z".into(),
+                    sender_index: Some(4),
+                    game_data_codecs: Some(CODEC_IDS.to_vec()),
+                    game_data_format: Some(GameDataEncoding::MessagePack),
+                };
+                let _ = process(
+                    &mut core,
+                    ServerMessage::NewSpectatorJoined {
+                        spectator,
+                        current_spectators: Vec::new(),
+                        reason: None,
+                        spectator_count: None,
+                    },
+                );
+                assert_eq!(
+                    &send(&mut core, &payload, GameDataDelivery::Reliable)[..3],
+                    [0x84, 0x30, 0x04]
+                );
+            }
+
+            #[test]
+            fn a_spectator_without_codecs_pauses_the_stream_until_it_leaves() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let payload = repetitive(300);
+                assert_eq!(
+                    &send(&mut core, &payload, GameDataDelivery::Reliable)[..3],
+                    [0x84, 0x30, 0x02]
+                );
+                // A v3 delta: the joining spectator, an empty roster and a
+                // count. Without codecs it receives no codec frame, so every
+                // send goes plain while it watches.
+                let watcher = SpectatorInfo {
+                    id: PlayerId::from_u128(9),
+                    name: "watcher".into(),
+                    connected_at: String::new(),
+                    sender_index: None,
+                    game_data_codecs: Some(Vec::new()),
+                    game_data_format: None,
+                };
+                let _ = process(
+                    &mut core,
+                    ServerMessage::NewSpectatorJoined {
+                        spectator: watcher,
+                        current_spectators: Vec::new(),
+                        reason: None,
+                        spectator_count: Some(1),
+                    },
+                );
+                let mut expected = vec![0x04];
+                expected.extend_from_slice(&payload);
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Reliable),
+                    expected
+                );
+                let mut expected = vec![0x06];
+                expected.extend_from_slice(&payload);
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Volatile),
+                    expected
+                );
+                // Its leave restores the stream with a reset.
+                let _ = process(
+                    &mut core,
+                    ServerMessage::SpectatorDisconnected {
+                        spectator_id: PlayerId::from_u128(9),
+                        reason: None,
+                        current_spectators: Vec::new(),
+                        spectator_count: Some(0),
+                    },
+                );
+                assert_eq!(
+                    &send(&mut core, &payload, GameDataDelivery::Reliable)[..3],
+                    [0x84, 0x30, 0x02]
+                );
+                assert_eq!(
+                    send(&mut core, &payload, GameDataDelivery::Reliable)[1],
+                    0x20
+                );
+            }
+
+            #[test]
+            fn resync_requests_need_negotiated_codecs() {
+                let mut core = compact_room(
+                    GameDataEncoding::MessagePack,
+                    ProtocolViolationPolicy::Quarantine,
+                );
+                let outcome = process(
+                    &mut core,
+                    ServerMessage::GameDataCodecResyncRequested { by: 1 },
+                );
+                assert_only_violation(
+                    &outcome,
+                    ProtocolViolationKind::Lifecycle,
+                    "without negotiated game_data_codecs",
+                );
+            }
+
+            #[test]
+            fn a_room_change_and_a_disconnect_clear_the_codec_state() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                let mut encoder = StreamEncoder::new().unwrap();
+                let reset = encoder.encode(&repetitive(100), true).unwrap();
+                assert_clean(&core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    1,
+                    stream_section(Some(2)),
+                    &reset,
+                )));
+                let _ = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    2,
+                    stream_section(None),
+                    &[0xff, 0xff, 0xff, 0xff],
+                ));
+                core.clear_session();
+                assert!(!core.game_data_codecs());
+                assert!(core.snapshot.game_data_codecs.is_empty());
+                assert!(core.take_internal_message(Instant::now()).is_none());
+                assert_eq!(core.next_game_data_codec_deadline_for_tests(), None);
+            }
         }
     }
 }

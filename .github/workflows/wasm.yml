@@ -96,6 +96,14 @@ jobs:
         run: >-
           cargo clippy --target wasm32-unknown-unknown
           -p signal-fish-codec --all-targets --locked -- -D warnings
+      - name: Build for WASM target (polling client + game-data codecs)
+        run: >-
+          cargo build --target wasm32-unknown-unknown
+          --no-default-features --features polling-client,game-data-codecs --locked
+      - name: Clippy check for WASM target (polling client + game-data codecs)
+        run: >-
+          cargo clippy --target wasm32-unknown-unknown
+          --no-default-features --features polling-client,game-data-codecs --locked -- -D warnings
 
   emscripten:
     name: Build (wasm32-unknown-emscripten)
@@ -172,6 +180,23 @@ jobs:
           cargo +nightly clippy -Zbuild-std
           --target wasm32-unknown-emscripten
           -p signal-fish-codec
+          --locked
+          -- -D warnings
+      # The client as the Godot web build ships it: the Emscripten
+      # transport with automatic game-data codecs.
+      - name: Build (emscripten transport + game-data codecs)
+        run: >-
+          cargo +nightly build -Zbuild-std
+          --target wasm32-unknown-emscripten
+          --no-default-features
+          --features transport-websocket-emscripten,game-data-codecs
+          --locked
+      - name: Clippy (emscripten transport + game-data codecs)
+        run: >-
+          cargo +nightly clippy -Zbuild-std
+          --target wasm32-unknown-emscripten
+          --no-default-features
+          --features transport-websocket-emscripten,game-data-codecs
           --locked
           -- -D warnings
 

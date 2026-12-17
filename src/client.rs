@@ -345,6 +345,22 @@ pub struct SignalFishConfig {
     /// [`ClientSnapshot::compact_game_data`] for the negotiated state. Set it
     /// with [`enable_compact_game_data`](Self::enable_compact_game_data).
     pub compact_game_data: bool,
+    /// Use automatic game-data codecs on compact connections (server issues
+    /// #2051 and #2057).
+    ///
+    /// `true` by default. It takes effect only together with
+    /// [`compact_game_data`](Self::compact_game_data) on a protocol-v3
+    /// configuration, and only in a build with the `game-data-codecs` cargo
+    /// feature (on by default). `Authenticate` then also requests the
+    /// [`game_data_codecs`](crate::protocol::GAME_DATA_CODECS_CAPABILITY)
+    /// capability. Once the server echoes it, the client compresses its
+    /// binary game data with `zstd` or a per-sender `zstd_stream` whenever
+    /// every other room member can decode it, and decodes codec frames from
+    /// others. Events and APIs do not change; read
+    /// [`ClientSnapshot::game_data_codecs`] for the accepted codecs. Turn
+    /// codecs off with
+    /// [`disable_game_data_codecs`](Self::disable_game_data_codecs).
+    pub game_data_codecs: bool,
 }
 
 impl std::fmt::Debug for SignalFishConfig {
@@ -376,6 +392,7 @@ impl std::fmt::Debug for SignalFishConfig {
                 &self.connect_token.as_ref().map(String::len),
             )
             .field("compact_game_data", &self.compact_game_data)
+            .field("game_data_codecs", &self.game_data_codecs)
             .finish()
     }
 }
@@ -397,6 +414,7 @@ impl PartialEq for SignalFishConfig {
                 == Self::reconnect_tuning(other.reconnect_policy.as_ref())
             && self.connect_token == other.connect_token
             && self.compact_game_data == other.compact_game_data
+            && self.game_data_codecs == other.game_data_codecs
     }
 }
 
@@ -429,8 +447,10 @@ impl SignalFishConfig {
     }
 
     /// The capability tokens `Authenticate` requests: `room_operation_ids`
-    /// for every v3-requesting configuration, and `compact_game_data` when
-    /// the caller also opted into compact frames.
+    /// for every v3-requesting configuration, `compact_game_data` when the
+    /// caller also opted into compact frames, and `game_data_codecs` with
+    /// compact frames unless codecs are off (or the build lacks the
+    /// `game-data-codecs` feature).
     #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
     pub(crate) fn requested_capabilities(&self) -> crate::client_core::CapabilitySet {
         use crate::client_core::{Capability, CapabilitySet};
@@ -440,6 +460,9 @@ impl SignalFishConfig {
             requested = requested.with(Capability::RoomOperationIds);
             if self.compact_game_data {
                 requested = requested.with(Capability::CompactGameData);
+                if self.game_data_codecs && cfg!(feature = "game-data-codecs") {
+                    requested = requested.with(Capability::GameDataCodecs);
+                }
             }
         }
         requested
@@ -462,6 +485,7 @@ impl SignalFishConfig {
             reconnect_policy: None,
             connect_token: None,
             compact_game_data: false,
+            game_data_codecs: true,
         }
     }
 
@@ -569,6 +593,21 @@ impl SignalFishConfig {
     #[must_use]
     pub fn enable_compact_game_data(mut self) -> Self {
         self.compact_game_data = true;
+        self
+    }
+
+    /// Turn off automatic game-data codecs (server issues #2051 and #2057).
+    ///
+    /// Codecs are on by default but take effect only on a compact
+    /// connection (see
+    /// [`enable_compact_game_data`](Self::enable_compact_game_data)). With
+    /// this call, `Authenticate` never requests the `game_data_codecs`
+    /// capability: the client sends its game data uncompressed and the
+    /// server never sends it a codec frame. Use it to compare bandwidth, or
+    /// when CPU time matters more than bytes on the wire.
+    #[must_use]
+    pub fn disable_game_data_codecs(mut self) -> Self {
+        self.game_data_codecs = false;
         self
     }
 
@@ -1267,7 +1306,10 @@ pub struct ClientStats {
     /// quarantine-suppressed messages are included. Malformed frames are
     /// excluded and counted by [`messages_undecodable`](Self::messages_undecodable).
     /// Physical binary frames rejected by lifecycle or representation policy
-    /// before logical decoding are also excluded.
+    /// before logical decoding are also excluded. A game-data codec frame
+    /// that carries a batch counts each of its messages; a stream frame that
+    /// the client drops while it waits for its sender's reset counts in
+    /// neither field.
     pub game_data_received: u64,
     /// Inbound frames that failed to decode into a `ServerMessage`.
     ///
@@ -1378,6 +1420,14 @@ pub struct ClientSnapshot {
     /// before negotiation, when the server does not offer it, and after the
     /// connection ends.
     pub compact_game_data: bool,
+    /// The game-data codec ids that this connection negotiated (server issue
+    /// #2057): 0 `zstd`, 1 `zstd_stream`, in id order.
+    ///
+    /// The ids that `ProtocolInfo.game_data_codecs` accepted once the server
+    /// echoed the `game_data_codecs` capability (see
+    /// [`SignalFishConfig::game_data_codecs`]). Empty before negotiation,
+    /// when codecs are off or not offered, and after the connection ends.
+    pub game_data_codecs: Vec<u8>,
 }
 
 impl std::fmt::Debug for ClientSnapshot {
@@ -1418,6 +1468,7 @@ impl std::fmt::Debug for ClientSnapshot {
             )
             .field("quarantined", &self.quarantined)
             .field("compact_game_data", &self.compact_game_data)
+            .field("game_data_codecs", &self.game_data_codecs)
             .finish()
     }
 }
@@ -2996,6 +3047,18 @@ async fn poll_transport_io(
     .await
 }
 
+/// Sleep until the core's next codec timer, or forever when none runs. The
+/// loop then polls the core's codec timers at its next iteration.
+#[cfg(feature = "tokio-runtime")]
+async fn wait_for_codec_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        // No recovery runs: stay pending so that this select arm never
+        // fires; the loop recomputes the deadline at its next iteration.
+        None => std::future::pending::<()>().await,
+    }
+}
+
 #[cfg(feature = "tokio-runtime")]
 async fn wait_for_terminal_deadline(deadline: Option<tokio::time::Instant>) {
     if let Some(deadline) = deadline {
@@ -3406,11 +3469,34 @@ async fn connection_round(
             }
         }
         // An automatic reconnect staged by a previous frame's admission goes
-        // out before anything newly dequeued.
+        // out before anything newly dequeued, and so does a control message
+        // that the core sends on its own (a codec stream recovery's
+        // `GameDataCodecResync`).
         if pending_send.is_none() {
             if let Some(command) = queued_auto_reconnect.take() {
                 stage_command(command, &mut pending_send, state);
             }
+        }
+        // A running codec stream recovery repeats its request on a timer.
+        // Polling it first queues every due request, so a deadline in the
+        // past never re-arms the timer arm below while a send is pending.
+        let (internal, codec_deadline) = {
+            let mut core = lock_core(state);
+            let now = std::time::Instant::now();
+            core.poll_game_data_codecs(now);
+            let internal = if pending_send.is_none() {
+                core.take_internal_message(now)
+            } else {
+                None
+            };
+            (
+                internal,
+                core.next_game_data_codec_deadline()
+                    .map(tokio::time::Instant::from_std),
+            )
+        };
+        if let Some(message) = internal {
+            stage_command(ClientCommand::Message(message), &mut pending_send, state);
         }
         // Arm selection among simultaneously-ready arms is deliberately
         // nondeterministic. When a transport send failure and an
@@ -3421,6 +3507,7 @@ async fn connection_round(
         // farewell, cause precedence, event order) holds under either
         // winner, and no priority is documented between them.
         tokio::select! {
+            () = wait_for_codec_deadline(codec_deadline) => {}
             command = cmd_rx.recv(), if pending_send.is_none() => {
                 let Some(command) = command else {
                     emit_core_disconnected_or_shutdown(
@@ -3722,6 +3809,15 @@ fn stage_command(
             }
         },
         ClientCommand::Binary(payload) => (Some(TransportFrame::Binary(payload)), true),
+        ClientCommand::CodecBinary(outbound) => {
+            match lock_core(state).finish_codec_binary(outbound) {
+                Ok(frame) => (Some(TransportFrame::Binary(frame)), true),
+                Err(error) => {
+                    error!("failed to frame binary game data: {error}");
+                    (None, false)
+                }
+            }
+        }
     };
     if let Some(frame) = frame {
         *pending_send = Some(PendingSend {
@@ -4613,6 +4709,7 @@ mod tests {
                 max_protocol_version: None,
                 transports: None,
                 max_outbound_message_size: None,
+                game_data_codecs: None,
             },
         ))
         .unwrap()
@@ -4629,6 +4726,8 @@ mod tests {
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let payload = RoomJoinedPayload {
             room_id: uuid::Uuid::nil(),
@@ -6636,6 +6735,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             }
         }
@@ -6663,6 +6764,8 @@ mod tests {
                         epoch: Some(1),
                         seq: Some(0),
                         sender_index: None,
+                        game_data_codecs: None,
+                        game_data_format: None,
                     })
                     .collect(),
                 is_authority: true,
@@ -6761,6 +6864,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 }],
                 current_spectators: vec![],
                 lobby_state: LobbyState::Waiting,
@@ -6852,6 +6957,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 }],
                 is_authority: false,
                 lobby_state: LobbyState::Waiting,
@@ -6982,6 +7089,7 @@ mod tests {
             max_protocol_version: Some(3),
             transports: Some(vec![crate::protocol::MessageTransport::Websocket]),
             max_outbound_message_size: Some(8 * 1024 * 1024),
+            game_data_codecs: None,
         }))
         .unwrap()
     }
@@ -7018,6 +7126,8 @@ mod tests {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         };
         serde_json::to_string(&ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
             room_id: uuid::Uuid::from_u128(41),
@@ -7101,6 +7211,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
                 crate::protocol::PlayerInfo {
                     id: uuid::Uuid::from_u128(402),
@@ -7112,6 +7224,8 @@ mod tests {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             ],
             is_authority: false,
@@ -8032,6 +8146,8 @@ mod tests {
                 epoch: None,
                 seq: None,
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             }],
             is_authority: true,
             lobby_state: LobbyState::Waiting,
@@ -9276,6 +9392,8 @@ mod tests {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         };
         let payload = RoomJoinedPayload {
             room_id: uuid::Uuid::nil(),
@@ -9315,6 +9433,8 @@ mod tests {
                 epoch: Some(1),
                 seq: Some(0),
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             }],
             is_authority: true,
             lobby_state: LobbyState::Waiting,
@@ -9885,6 +10005,8 @@ mod tests {
                 epoch: None,
                 seq: None,
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
         })
         .unwrap();

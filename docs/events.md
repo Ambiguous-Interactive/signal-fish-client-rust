@@ -100,6 +100,9 @@ Emitted when an inbound frame fails to deserialize — an unknown message
 message, a proxy injecting non-protocol frames, or corruption. The
 connection stays open and later frames are unaffected; each occurrence also
 increments [`ClientStats::messages_undecodable`](client.md#send-queue-and-traffic-stats).
+A compressed [game-data codec](client.md#game-data-codecs) body that does not
+decode also surfaces here, with `message_type` `"CompactGameData"`; it may
+start a stream recovery for that sender.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -322,6 +325,16 @@ Each carries the frame's relay `seq`, the sender's `epoch`, and its class:
 `Some(Volatile)`/`None` for volatile. A compact frame that fails to decode
 surfaces as `DecodeFailed` with `message_type` `"CompactGameData"`.
 
+With [game-data codecs](client.md#game-data-codecs) (on by default with
+compact game data), a frame can carry a compressed body. The events are the
+same: the client decompresses the body first. A batch frame delivers each of
+its messages as its own event, in order, with the frame's `from_player`,
+`seq`, `epoch`, `class`, and `key`. A body that does not decode surfaces as
+`DecodeFailed` with `message_type` `"CompactGameData"`, and the frame's `seq`
+still counts, so no `ProtocolViolation` follows. While the client recovers a
+broken compression stream, that sender's stream frames are dropped without an
+event until the sender's next reset frame (normally within one round trip).
+
 `Debug` formatting for `SignalFishEvent` intentionally prints only the variant
 name. Events can contain reconnect credentials and arbitrary application data;
 pattern-match fields explicitly instead of logging the whole event.
@@ -523,6 +536,7 @@ match event {
 | `DeliveryReport(payload)` | `DeliveryReportPayload` | Cumulative per-class outcomes and exact omitted sequence ranges. Exact ranges are the only authorization for continuing-connection gaps. |
 | `RelayStats` | `interval_ms`, `sent_to_you`, `dropped_for_you`, `backpressure_events` | Optional cumulative connection diagnostics; never gap authorization. Counters are cumulative since this connection registered with the relay (they survive reconnection); the SDK validates the authority's invariants (positive constant interval, monotonic counters) and reports a violating frame as `ProtocolViolation { Counters }`. A rising `backpressure_events` predicts a `4002 slow_consumer` eviction. |
 | `GoingAway` | `deadline_ms`, `retry_after_secs` | Best-effort graceful-drain advisory. `deadline_ms` is an absolute Unix epoch timestamp in milliseconds; `retry_after_secs` is an operator hint in seconds. The subsequent structured transport close remains authoritative. |
+| `GameDataCodecResyncRequested` | `by` | Game-data codecs only: the member with room index `by` lost this client's compression stream. The client already resets its stream at the next reliable binary send; the event is informational. |
 
 Applications normally let the SDK consume these for accountability and also
 record the typed events for telemetry. `GoingAway` is a cue to preserve the

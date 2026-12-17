@@ -1209,7 +1209,8 @@ mod workflow_existence {
 
     /// The scheduled Portability lanes (issue #235) must keep pinning the
     /// exact round-51 evidence shape: both desktop targets, the workspace
-    /// default and max NON-crypto feature cells, a `--locked` check
+    /// default (minus `game-data-codecs`) and max NON-crypto feature cells,
+    /// a `--locked` check
     /// invocation on its staggered weekly slot, and no `tls` (its `ring`
     /// needs the target C toolchain and stays upstream-covered). Drift in
     /// any of these silently turns the lane into something the audited
@@ -1230,8 +1231,15 @@ mod workflow_existence {
             "portability.yml must run the max non-crypto feature cell"
         );
         assert!(
-            workflow.contains("flags: --workspace\n"),
-            "portability.yml must run the workspace-default feature cell"
+            workflow.contains(
+                "flags: --workspace --no-default-features --features transport-websocket\n"
+            ),
+            "portability.yml must run the workspace-default feature cell (minus \
+             game-data-codecs, whose zstd-sys needs the target C toolchain)"
+        );
+        assert!(
+            !workflow.contains("game-data-codecs,") && !workflow.contains(",game-data-codecs"),
+            "portability.yml must not enable game-data-codecs (zstd-sys needs the target C toolchain)"
         );
         assert!(
             !workflow.contains("--features tls") && !workflow.contains(",tls"),
@@ -2643,9 +2651,18 @@ mod ci_workflow_policy {
         );
         assert!(
             msrv_job.contains(
-                "cargo +1.96.1 package --locked --package signal-fish-client --no-verify"
+                "cargo +1.96.1 package --locked --package signal-fish-codec --package signal-fish-client --no-verify"
             ) && msrv_job.contains("--strip-components=1"),
             "MSRV must test Cargo's publishable package, not a hand-edited source manifest"
+        );
+        // The core depends on the lockstep codec crate, which crates.io may
+        // not have yet. The only edit to the packaged tree points that one
+        // dependency at the packaged codec crate.
+        assert!(
+            msrv_job.contains("target/package/signal-fish-codec-${core_version}.crate")
+                && msrv_job.contains("[patch.crates-io]\\nsignal-fish-codec = { path = ")
+                && msrv_job.contains("assert count == 1"),
+            "the isolated core must resolve signal-fish-codec to the packaged codec crate"
         );
         assert!(
             !msrv_job.contains("generate-lockfile"),

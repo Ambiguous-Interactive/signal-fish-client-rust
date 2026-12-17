@@ -99,6 +99,10 @@ call on a token-bound connection: each binary frame then gets the 16-byte
 compact tag instead of the MessagePack proof map. A wrapper transport that
 forwards to an inner transport should forward this call too.
 
+[Game-data codecs](client.md#game-data-codecs) change nothing here: a codec
+frame is a compact frame whose payload is compressed, the drivers compress
+before `poll_send`, and the compact tag covers the whole frame.
+
 ## Datagram and raw-stream scope
 
 `Transport` begins at one **complete, ordered text/binary signaling-frame

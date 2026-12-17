@@ -1492,6 +1492,7 @@ fn pi_v3_payload() -> ProtocolInfoPayload {
             signal_fish_client::protocol::MessageTransport::Websocket,
         ]),
         max_outbound_message_size: Some(8 * 1024 * 1024),
+        game_data_codecs: None,
     }
 }
 
@@ -1524,6 +1525,8 @@ fn reconnected_with_missed(missed: Vec<ServerMessage>) -> String {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }],
         is_authority: true,
         lobby_state: LobbyState::Waiting,
@@ -1867,6 +1870,9 @@ fn canonical_event(event: &SignalFishEvent) -> String {
             retry_after_secs,
         } => event_fields!("GoingAway", deadline_ms, retry_after_secs),
         SignalFishEvent::DeliveryReport(payload) => event_fields!("DeliveryReport", payload),
+        SignalFishEvent::GameDataCodecResyncRequested { by } => {
+            event_fields!("GameDataCodecResyncRequested", by)
+        }
         SignalFishEvent::Pong => event_fields!("Pong"),
         SignalFishEvent::Reconnected {
             room_id,
@@ -2903,6 +2909,8 @@ fn binary_accountability_prefix(player_id: PlayerId) -> Vec<TransportFrame> {
                 epoch: Some(1),
                 seq: Some(0),
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
             PlayerInfo {
                 id: player_id,
@@ -2914,6 +2922,8 @@ fn binary_accountability_prefix(player_id: PlayerId) -> Vec<TransportFrame> {
                 epoch: Some(1),
                 seq: Some(0),
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
             PlayerInfo {
                 id: uuid::Uuid::from_u128(352),
@@ -2925,6 +2935,8 @@ fn binary_accountability_prefix(player_id: PlayerId) -> Vec<TransportFrame> {
                 epoch: Some(1),
                 seq: Some(0),
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             },
         ],
         is_authority: true,
@@ -2960,6 +2972,8 @@ fn finalized_v2_room_frame() -> TransportFrame {
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }],
         is_authority: false,
         lobby_state: LobbyState::Finalized,
@@ -3006,6 +3020,8 @@ fn spectator_accountability_prefix(player_id: PlayerId) -> Vec<TransportFrame> {
             epoch: Some(1),
             seq: Some(0),
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }],
         current_spectators: vec![],
         lobby_state: LobbyState::Lobby,
@@ -3527,6 +3543,8 @@ async fn lifecycle_plan_and_signal_matrix_has_complete_driver_parity() {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: None,
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             })],
             "PlayerJoined",
@@ -4122,6 +4140,8 @@ async fn signal_during_reconnect_fence_is_benignly_suppressed() {
         epoch: Some(1),
         seq: Some(0),
         sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     });
     reconnected.sender_watermarks.push(SenderWatermark {
         player_id: peer,
@@ -6984,6 +7004,8 @@ async fn compact_inbound_frames_have_complete_driver_parity() {
                     epoch: Some(1),
                     seq: Some(0),
                     sender_index: Some(3),
+                    game_data_codecs: None,
+                    game_data_format: None,
                 },
             }),
             // Reliable MessagePack from the joined player's index 3.
@@ -7243,4 +7265,251 @@ async fn compact_outbound_frames_and_transport_hook_have_driver_parity() {
         }
         async_client.shutdown().await;
     }
+}
+
+// ── Game-data codecs (server issue #2057, client issue #319) ──────────
+
+#[cfg(feature = "game-data-codecs")]
+const PI_V3_CODECS: &str = r#"{"type":"ProtocolInfo","data":{"capabilities":["compact_game_data","game_data_codecs"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"],"game_data_codecs":[0,1]}}"#;
+
+/// `compact_accountability_prefix` negotiated with codecs: every member of
+/// the roster (indexes 0, 1 and 2) lists both codecs in MessagePack.
+#[cfg(feature = "game-data-codecs")]
+fn codec_accountability_prefix(sender: PlayerId) -> Vec<TransportFrame> {
+    let mut frames = compact_accountability_prefix(sender, PI_V3_CODECS);
+    let TransportFrame::Text(room) = &frames[2] else {
+        unreachable!("the room baseline is text")
+    };
+    let ServerMessage::RoomJoined(mut payload) = serde_json::from_str(room).unwrap() else {
+        unreachable!("the prefix's third frame is RoomJoined")
+    };
+    for player in &mut payload.current_players {
+        player.game_data_codecs = Some(vec![0, 1]);
+        player.game_data_format = Some(GameDataEncoding::MessagePack);
+    }
+    frames[2] = text_server_frame(ServerMessage::RoomJoined(payload));
+    frames
+}
+
+#[cfg(feature = "game-data-codecs")]
+fn codec_frame(header: &[u8], body: &[u8]) -> TransportFrame {
+    let mut frame = header.to_vec();
+    frame.extend_from_slice(body);
+    TransportFrame::Binary(frame)
+}
+
+#[cfg(feature = "game-data-codecs")]
+fn repetitive_msgpack(len: usize) -> Vec<u8> {
+    COMPACT_MSGPACK.iter().copied().cycle().take(len).collect()
+}
+
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test]
+async fn codec_inbound_frames_have_complete_driver_parity() {
+    use signal_fish_codec::{encode_batch, encode_zstd_body, StreamEncoder};
+
+    let sender = uuid::Uuid::from_u128(373);
+    let payload = repetitive_msgpack(64);
+    let zstd = encode_zstd_body(&payload).unwrap();
+    let mut encoder = StreamEncoder::new().unwrap();
+    let reset = encoder.encode(&payload, true).unwrap();
+    let batch = encoder
+        .encode(
+            &encode_batch([&COMPACT_MSGPACK[..], &COMPACT_MSGPACK[..]]).unwrap(),
+            false,
+        )
+        .unwrap();
+    let lost = encoder.encode(&payload, false).unwrap();
+    let reset_again = StreamEncoder::new()
+        .unwrap()
+        .encode(&payload, true)
+        .unwrap();
+    for policy in [
+        ProtocolViolationPolicy::Quarantine,
+        ProtocolViolationPolicy::Disconnect,
+        ProtocolViolationPolicy::Observe,
+    ] {
+        let mut frames = codec_accountability_prefix(sender);
+        frames.extend([
+            // seq 1: zstd.
+            codec_frame(&[0x84, 0x01, 0x01, 0x00], &zstd),
+            // seq 2: a stream reset with basis 2.
+            codec_frame(&[0x84, 0x01, 0x02, 0x30, 0x02], &reset),
+            // seq 3: a batched continuation of two messages.
+            codec_frame(&[0x84, 0x01, 0x03, 0x28], &batch),
+            // seq 4: a corrupt continuation starts a recovery.
+            codec_frame(&[0x84, 0x01, 0x04, 0x20], &[0xff, 0xff, 0xff, 0xff]),
+            // seq 5: dropped until the sender resets.
+            codec_frame(&[0x84, 0x01, 0x05, 0x20], &lost),
+            // seq 6: the sender's next reset decodes.
+            codec_frame(&[0x84, 0x01, 0x06, 0x30, 0x02], &reset_again),
+            text_server_frame(ServerMessage::GameDataCodecResyncRequested { by: 2 }),
+            // A codec byte with a reserved bit set.
+            TransportFrame::Binary(vec![0x84, 0x01, 0x07, 0x01, 0x00]),
+        ]);
+        let events = assert_frame_trace_parity(frames, compact_config(policy)).await;
+        if policy != ProtocolViolationPolicy::Observe {
+            continue;
+        }
+        let kinds = events
+            .iter()
+            .map(|event| event.split('|').next().expect("event kind"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                "Authenticated",
+                "ProtocolInfo",
+                "RoomJoined",
+                "GameDataBinary",
+                "GameDataBinary",
+                "GameDataBinary",
+                "GameDataBinary",
+                "DecodeFailed",
+                "GameDataBinary",
+                "GameDataCodecResyncRequested",
+                "ProtocolViolation",
+                "Disconnected",
+            ],
+            "{events:#?}"
+        );
+        // The batch's two messages share seq 3.
+        assert!(events[5].contains("|Some(3)|"), "{}", events[5]);
+        assert!(events[6].contains("|Some(3)|"), "{}", events[6]);
+        assert!(events[8].contains("|Some(6)|"), "{}", events[8]);
+        assert!(events[10].contains("codec"), "{}", events[10]);
+    }
+}
+
+/// A `FrameMock` that plays `codec_accountability_prefix` and then a
+/// corrupt `zstd_stream` continuation from sender index 1.
+#[cfg(feature = "game-data-codecs")]
+fn codec_recovery_mock() -> FrameMock {
+    let mut frames = codec_accountability_prefix(uuid::Uuid::from_u128(374));
+    frames.push(codec_frame(
+        &[0x84, 0x01, 0x01, 0x20],
+        &[0xff, 0xff, 0xff, 0xff],
+    ));
+    FrameMock {
+        incoming: Arc::new(Mutex::new(frames.into())),
+        sent: Arc::new(Mutex::new(Vec::new())),
+        required_room_commands: Arc::new(Mutex::new(RoomCommandRequirements::default())),
+    }
+}
+
+#[cfg(feature = "game-data-codecs")]
+fn resyncs(sent: &Mutex<Vec<TransportFrame>>) -> usize {
+    sent.lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| {
+            matches!(
+                frame,
+                TransportFrame::Text(json) if json == r#"{"type":"GameDataCodecResync","data":{"sender_index":1}}"#
+            )
+        })
+        .count()
+}
+
+#[cfg(feature = "game-data-codecs")]
+fn codec_sends(client: &mut dyn SignalFishClientApi) {
+    let payload = repetitive_msgpack(256);
+    for delivery in [
+        GameDataDelivery::Reliable,
+        GameDataDelivery::Reliable,
+        GameDataDelivery::Latest { key: 7 },
+        GameDataDelivery::Volatile,
+    ] {
+        client
+            .send_binary_game_data_with_delivery(payload.clone(), delivery)
+            .expect("codec send must be admitted");
+    }
+    client
+        .send_binary_game_data(COMPACT_MSGPACK.to_vec())
+        .expect("small send must be admitted");
+}
+
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test]
+async fn codec_outbound_frames_and_resync_retries_have_driver_parity() {
+    let config = compact_config(ProtocolViolationPolicy::Quarantine);
+
+    let async_mock = codec_recovery_mock();
+    let async_sent = Arc::clone(&async_mock.sent);
+    let (mut async_client, _async_events) = SignalFishClient::start(async_mock, config.clone());
+    common::wait_for_authentication(&async_client).await;
+    admit_initial_room_operation(&mut async_client, Some(InitialRoomOperation::JoinPlayer));
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while resyncs(&async_sent) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("async resync timed out");
+    let first_async_resync = std::time::Instant::now();
+
+    let polling_mock = codec_recovery_mock();
+    let polling_sent = Arc::clone(&polling_mock.sent);
+    let mut polling_client = SignalFishPollingClient::new(polling_mock, config);
+    for _ in 0..16 {
+        if polling_client.is_authenticated() {
+            break;
+        }
+        let _ = polling_client.poll();
+    }
+    admit_initial_room_operation(&mut polling_client, Some(InitialRoomOperation::JoinPlayer));
+    for _ in 0..4 {
+        let _ = polling_client.poll();
+    }
+    assert_eq!(resyncs(&polling_sent), 1);
+    let first_polling_resync = std::time::Instant::now();
+    assert_eq!(
+        SignalFishClientApi::snapshot(&polling_client).game_data_codecs,
+        [0, 1]
+    );
+
+    // Each driver frames the same codec bytes.
+    async_sent.lock().unwrap().clear();
+    polling_sent.lock().unwrap().clear();
+    codec_sends(&mut async_client);
+    codec_sends(&mut polling_client);
+    let _ = polling_client.poll();
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while async_sent.lock().unwrap().len() < 5 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("async frames timed out");
+    let async_frames = async_sent.lock().unwrap().clone();
+    let polling_frames = polling_sent.lock().unwrap().clone();
+    assert_eq!(async_frames, polling_frames);
+    let binary = |index: usize| match &polling_frames[index] {
+        TransportFrame::Binary(bytes) => bytes.clone(),
+        TransportFrame::Text(json) => panic!("unexpected text frame {json}"),
+    };
+    // A stream reset with basis 2 (the highest index), a continuation,
+    // zstd for latest (key 7) and volatile, and the small payload plain.
+    assert_eq!(binary(0)[..3], [0x84, 0x30, 0x02]);
+    assert_eq!(binary(1)[..2], [0x84, 0x20]);
+    assert_eq!(binary(2)[..3], [0x85, 0x07, 0x00]);
+    assert_eq!(binary(3)[..2], [0x86, 0x00]);
+    assert_eq!(binary(4), [0x04, 0x81, 0xa1, 0x78, 0x01]);
+    assert_eq!(polling_frames.len(), 5);
+
+    // No reset frame arrives: each driver asks again one second later.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while resyncs(&async_sent) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("async resync retry timed out");
+    assert!(first_async_resync.elapsed() >= std::time::Duration::from_millis(900));
+    while first_polling_resync.elapsed() < std::time::Duration::from_millis(1_050) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let _ = polling_client.poll();
+    assert_eq!(resyncs(&polling_sent), 1);
+    async_client.shutdown().await;
 }

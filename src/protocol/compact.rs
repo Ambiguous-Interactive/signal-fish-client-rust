@@ -38,11 +38,12 @@ use crate::client::GameDataDelivery;
 
 use super::GameDataEncoding;
 
-// Items marked `allow(dead_code)` below are the shapes this client does not
-// send or accept yet: codec sections (server issue #2057) and addressed
-// frames. The codec tests and the fuzz facade exercise them; the slices of
-// #318 that negotiate `game_data_codecs` and `addressed_binary_game_data`
-// will use them.
+// Items marked `allow(dead_code)` below are shapes that not every build
+// uses: addressed frames, which this client does not send or accept yet, and
+// the codec-section helpers that only the `game-data-codecs` feature calls
+// (client issue #319). The codec tests and the fuzz facade exercise them; the
+// slice of #318 that negotiates `addressed_binary_game_data` will use the
+// addressed shapes.
 
 /// Largest server → client envelope: header, `sender_index` (u32), `seq`
 /// (u64) and `key` (u32), each varint at its longest.
@@ -191,6 +192,15 @@ impl GameDataCodec {
     #[must_use]
     pub const fn is_stateful(self) -> bool {
         matches!(self, Self::ZstdStream)
+    }
+
+    /// The codec name used in the protocol documentation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zstd => "zstd",
+            Self::ZstdStream => "zstd_stream",
+        }
     }
 }
 

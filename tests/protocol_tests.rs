@@ -59,6 +59,7 @@ fn client_message_authenticate_round_trip() {
         supported_topologies: None,
         requested_capabilities: None,
         connect_token: None,
+        game_data_codecs: None,
     };
     let json = serde_json::to_string(&msg).expect("serialize");
     let deser: ClientMessage = serde_json::from_str(&json).expect("deserialize");
@@ -72,6 +73,7 @@ fn client_message_authenticate_round_trip() {
         supported_topologies,
         requested_capabilities,
         connect_token,
+        game_data_codecs,
     } = deser
     {
         assert_eq!(app_id, "mb_app_test");
@@ -84,6 +86,7 @@ fn client_message_authenticate_round_trip() {
         assert!(supported_topologies.is_none());
         assert!(requested_capabilities.is_none());
         assert!(connect_token.is_none());
+        assert!(game_data_codecs.is_none());
     } else {
         panic!("expected Authenticate variant");
     }
@@ -493,6 +496,7 @@ fn server_message_protocol_info_round_trip() {
         max_protocol_version: None,
         transports: None,
         max_outbound_message_size: None,
+        game_data_codecs: None,
     });
     let deser = round_trip(&msg);
     if let ServerMessage::ProtocolInfo(payload) = deser {
@@ -544,6 +548,8 @@ fn server_message_room_joined_round_trip() {
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         }],
         is_authority: false,
         lobby_state: LobbyState::Lobby,
@@ -601,6 +607,8 @@ fn server_message_player_joined_round_trip() {
             epoch: None,
             seq: None,
             sender_index: None,
+            game_data_codecs: None,
+            game_data_format: None,
         },
     };
     let deser = round_trip(&msg);
@@ -877,6 +885,8 @@ fn server_message_player_reconnected_metadata_round_trip() {
         epoch: Some(2),
         seq: Some(0),
         sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     };
     let msg = ServerMessage::PlayerReconnected {
         player_id: test_uuid(60),
@@ -917,6 +927,9 @@ fn server_message_spectator_joined_round_trip() {
             id: test_uuid(71),
             name: "Spectator1".into(),
             connected_at: "2026-01-01T00:00:00Z".into(),
+            game_data_codecs: None,
+            game_data_format: None,
+            sender_index: None,
         }],
         lobby_state: LobbyState::Waiting,
         reason: Some(SpectatorStateChangeReason::Joined),
@@ -983,6 +996,9 @@ fn server_message_new_spectator_joined_round_trip() {
             id: test_uuid(90),
             name: "NewSpec".into(),
             connected_at: "2026-06-01T12:00:00Z".into(),
+            game_data_codecs: None,
+            game_data_format: None,
+            sender_index: None,
         },
         current_spectators: vec![],
         reason: None,
@@ -1660,6 +1676,7 @@ fn authenticate_relay_floor_omits_v3_fields() {
         supported_topologies: None,
         requested_capabilities: None,
         connect_token: None,
+        game_data_codecs: None,
     };
     let json = serde_json::to_string(&msg).expect("ser");
     assert!(
@@ -1684,6 +1701,7 @@ fn authenticate_connect_token_is_additive_and_omitted_when_unset() {
         supported_topologies: None,
         requested_capabilities: None,
         connect_token: None,
+        game_data_codecs: None,
     };
     let unset_json = serde_json::to_string(&unset).expect("ser");
     assert!(
@@ -1702,6 +1720,7 @@ fn authenticate_connect_token_is_additive_and_omitted_when_unset() {
         supported_topologies: None,
         requested_capabilities: None,
         connect_token: Some("sfct_v1.cGF5bG9hZA.c2lnbmF0dXJl".into()),
+        game_data_codecs: None,
     };
     let val: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&set).expect("ser")).expect("parse");
@@ -1755,6 +1774,7 @@ fn authenticate_mesh_includes_v3_fields_with_exact_strings() {
         supported_topologies: Some(vec![Topology::Mesh, Topology::Host, Topology::Relay]),
         requested_capabilities: Some(vec!["room_operation_ids".into()]),
         connect_token: None,
+        game_data_codecs: None,
     };
     let val: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&msg).expect("ser")).expect("parse");
@@ -1785,6 +1805,7 @@ fn protocol_info_v2_negotiation_omits_version_fields() {
         max_protocol_version: None,
         transports: None,
         max_outbound_message_size: None,
+        game_data_codecs: None,
     };
     let json = serde_json::to_string(&payload).expect("ser");
     assert!(!json.contains("protocol_version"), "{json}");
@@ -1833,6 +1854,7 @@ fn protocol_info_advertised_outbound_limit_round_trips_on_v3_only() {
         max_protocol_version: None,
         transports: None,
         max_outbound_message_size: Some(EIGHT_MIB),
+        game_data_codecs: None,
     };
     let json = serde_json::to_string(&advertised).expect("ser");
     assert!(
@@ -2649,6 +2671,8 @@ fn player_info_round_trip() {
         epoch: None,
         seq: None,
         sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     };
     let deser = round_trip(&info);
     assert_eq!(deser.name, "TestPlayer");
@@ -2669,6 +2693,8 @@ fn player_info_no_connection_info_skipped() {
         epoch: None,
         seq: None,
         sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     };
     let json = serde_json::to_string(&info).expect("serialize");
     // The "connection_info" field should be absent (skip_serializing_if).
@@ -2686,6 +2712,9 @@ fn spectator_info_round_trip() {
         id: test_uuid(200),
         name: "Watcher".into(),
         connected_at: "2026-03-01T15:00:00Z".into(),
+        game_data_codecs: None,
+        game_data_format: None,
+        sender_index: None,
     };
     let deser = round_trip(&info);
     assert_eq!(deser.id, test_uuid(200));
@@ -2798,6 +2827,7 @@ fn client_message_uses_type_and_content_tags() {
         supported_topologies: None,
         requested_capabilities: None,
         connect_token: None,
+        game_data_codecs: None,
     };
     let json = serde_json::to_string(&msg).expect("serialize");
     let val: serde_json::Value = serde_json::from_str(&json).expect("parse");
@@ -2960,6 +2990,7 @@ fn protocol_info_payload_round_trip_minimal() {
         max_protocol_version: None,
         transports: None,
         max_outbound_message_size: None,
+        game_data_codecs: None,
     };
     let deser = round_trip(&payload);
     assert!(deser.platform.is_none());
@@ -3096,6 +3127,8 @@ fn debug_redacts_credentials_signaling_and_application_payloads_transitively() {
         epoch: None,
         seq: None,
         sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     };
     let peer = PeerConnectionInfo {
         player_id: test_uuid(2),
@@ -3174,6 +3207,7 @@ fn debug_redacts_credentials_signaling_and_application_payloads_transitively() {
         supported_topologies: None,
         requested_capabilities: None,
         connect_token: Some("connect-token-secret".into()),
+        game_data_codecs: None,
     };
 
     for (debug, safe_marker) in [

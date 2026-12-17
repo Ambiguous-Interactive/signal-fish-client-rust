@@ -504,6 +504,16 @@ pub enum SignalFishEvent {
     /// Exact delivery-accountability report (protocol v3 only).
     DeliveryReport(DeliveryReportPayload),
 
+    /// A room member asked this client to reset its `zstd_stream` game-data
+    /// codec stream (server issue #2057). Informational: the client already
+    /// handled it, and its next stream frame is a reset whose basis is at
+    /// least `by`. Sent only on a connection that negotiated
+    /// [`GAME_DATA_CODECS_CAPABILITY`](crate::protocol::GAME_DATA_CODECS_CAPABILITY).
+    GameDataCodecResyncRequested {
+        /// The requester's room index.
+        by: u32,
+    },
+
     // ── Heartbeat ───────────────────────────────────────────────────
     /// Pong response to a ping.
     Pong,
@@ -693,6 +703,7 @@ impl std::fmt::Debug for SignalFishEvent {
             Self::RelayStats { .. } => "RelayStats",
             Self::GoingAway { .. } => "GoingAway",
             Self::DeliveryReport(_) => "DeliveryReport",
+            Self::GameDataCodecResyncRequested { .. } => "GameDataCodecResyncRequested",
             Self::Pong => "Pong",
             Self::Reconnected { .. } => "Reconnected",
             Self::ReconnectionFailed { .. } => "ReconnectionFailed",
@@ -1198,6 +1209,9 @@ impl From<ServerMessage> for SignalFishEvent {
                 retry_after_secs,
             },
             ServerMessage::DeliveryReport(payload) => Self::DeliveryReport(*payload),
+            ServerMessage::GameDataCodecResyncRequested { by } => {
+                Self::GameDataCodecResyncRequested { by }
+            }
         }
     }
 }

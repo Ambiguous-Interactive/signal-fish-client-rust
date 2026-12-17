@@ -104,6 +104,8 @@ fn player_info(
         epoch,
         seq,
         sender_index: None,
+        game_data_codecs: None,
+        game_data_format: None,
     }
 }
 
@@ -112,6 +114,9 @@ fn spectator_info(id: PlayerId, name: &str) -> SpectatorInfo {
         id,
         name: name.to_string(),
         connected_at: "2026-09-02T00:00:00Z".to_string(),
+        game_data_codecs: None,
+        game_data_format: None,
+        sender_index: None,
     }
 }
 
@@ -195,6 +200,7 @@ fn protocol_info(
             transports: v3_fields
                 .map(|_| vec![signal_fish_client::protocol::MessageTransport::Websocket]),
             max_outbound_message_size: max_outbound,
+            game_data_codecs: None,
         }),
         FrameMeta {
             stamp: StampMode::None,
@@ -2058,6 +2064,7 @@ pub fn canary_protocol_info() -> (ServerMessage, FrameMeta) {
                 signal_fish_client::protocol::MessageTransport::Websocket,
             ]),
             max_outbound_message_size: Some(8 * 1024 * 1024),
+            game_data_codecs: None,
         }),
         FrameMeta::default(),
     )

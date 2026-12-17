@@ -506,6 +506,252 @@ fn compact_sender_index_and_class_server_wire_fixtures_conform() {
     assert_conformance::<ServerMessage>("compact-game-data-fixtures", SERVER_MESSAGES);
 }
 
+/// Game-data codec negotiation and room-index faces (server issue #2057,
+/// `docs/protocol.md` "Game-data codecs"): `Authenticate.game_data_codecs`,
+/// `ProtocolInfo.game_data_codecs`, the codec fields of `PlayerInfo` and
+/// `SpectatorInfo`, and the resync pair.
+#[test]
+fn game_data_codec_resync_wire_fixture_conforms() {
+    const CLIENT_MESSAGES: &str = r#"
+{"type": "GameDataCodecResync", "data": {"sender_index": 3}}
+{"type": "Authenticate", "data": {"app_id": "app", "game_data_format": "message_pack", "protocol_version": 3, "requested_capabilities": ["room_operation_ids", "compact_game_data", "game_data_codecs"], "game_data_codecs": [0, 1]}}
+"#;
+    const SERVER_MESSAGES: &str = r#"
+{"type": "GameDataCodecResyncRequested", "data": {"by": 5}}
+{"type": "ProtocolInfo", "data": {"capabilities": ["compact_game_data", "game_data_codecs"], "game_data_formats": ["json", "message_pack"], "protocol_version": 3, "min_protocol_version": 2, "max_protocol_version": 3, "transports": ["websocket"], "game_data_codecs": [0, 1]}}
+{"type": "PlayerJoined", "data": {"player": {"id": "00000000-0000-0000-0000-00000000000b", "name": "Bob", "is_authority": false, "is_ready": false, "connected_at": "2024-01-02T03:04:05Z", "epoch": 1, "seq": 0, "sender_index": 4, "game_data_codecs": [0, 1], "game_data_format": "message_pack"}}}
+{"type": "PlayerJoined", "data": {"player": {"id": "00000000-0000-0000-0000-00000000000c", "name": "Carol", "is_authority": false, "is_ready": false, "connected_at": "2024-01-02T03:04:05Z", "epoch": 1, "seq": 0, "sender_index": 5, "game_data_codecs": [], "game_data_format": "json"}}}
+{"type": "NewSpectatorJoined", "data": {"spectator": {"id": "00000000-0000-0000-0000-00000000000d", "name": "Watcher", "sender_index": 6, "game_data_codecs": [1], "game_data_format": "message_pack"}, "current_spectators": [], "reason": "joined", "spectator_count": 1}}
+"#;
+    assert_conformance::<ClientMessage>("game-data-codec-client-fixtures", CLIENT_MESSAGES);
+    assert_conformance::<ServerMessage>("game-data-codec-server-fixtures", SERVER_MESSAGES);
+}
+
+/// The server's codec-frame goldens (server issue #2057, `docs/protocol.md`
+/// "Game-data codecs") through the polling driver, in both directions.
+///
+/// The goldens' codec body `28 b5 2f fd 00 01` is opaque: as a `zstd` body
+/// it does not decode (a length varint of 40 and no complete frame), and as
+/// a `zstd_stream` reset it decodes to an empty payload (the slice-A codec
+/// vector "server protocol.md golden bodies"). So the inbound goldens walk
+/// the failure paths: seq 43 fails its own frame only, seq 44 resets the
+/// stream, and seq 45's continuation `01 02` fails and starts a stream
+/// recovery, whose `GameDataCodecResync` names sender 3. No frame opens an
+/// accountability gap. Outbound, the first reliable binary send in a room
+/// whose highest index is 300 is the client golden's `84 30 ac 02` reset
+/// with a real stream body.
+#[cfg(all(feature = "polling-client", feature = "game-data-codecs"))]
+#[test]
+fn codec_frames_through_the_polling_driver_match_the_server_goldens() {
+    use signal_fish_client::protocol::{
+        GameDataEncoding, LobbyState, PlayerInfo, RoomJoinedPayload,
+    };
+    use signal_fish_client::transport::TransportFrame;
+    use signal_fish_client::{
+        JoinRoomParams, SignalFishConfig, SignalFishError, SignalFishEvent,
+        SignalFishPollingClient, Transport,
+    };
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    #[derive(Clone, Default)]
+    struct Script {
+        incoming: Arc<Mutex<VecDeque<TransportFrame>>>,
+        sent: Arc<Mutex<Vec<TransportFrame>>>,
+    }
+
+    impl Transport for Script {
+        fn poll_send(
+            &mut self,
+            _cx: &mut Context<'_>,
+            frame: &mut Option<TransportFrame>,
+        ) -> Poll<Result<(), SignalFishError>> {
+            if let Some(frame) = frame.take() {
+                self.sent.lock().unwrap().push(frame);
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<TransportFrame, SignalFishError>>> {
+            match self.incoming.lock().unwrap().pop_front() {
+                Some(frame) => Poll::Ready(Some(Ok(frame))),
+                None => Poll::Pending,
+            }
+        }
+
+        fn poll_close(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), SignalFishError>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn abort(&mut self) {}
+    }
+
+    fn text(json: &str) -> TransportFrame {
+        TransportFrame::Text(json.to_string())
+    }
+
+    fn hex(raw: &str) -> Vec<u8> {
+        let digits: Vec<u8> = raw.bytes().filter(u8::is_ascii_hexdigit).collect();
+        digits
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn player(id: u128, seq: u64, sender_index: u32) -> PlayerInfo {
+        PlayerInfo {
+            id: uuid::Uuid::from_u128(id),
+            name: format!("player-{id}"),
+            is_authority: id == 1,
+            is_ready: false,
+            connected_at: "2026-01-01T00:00:00Z".into(),
+            connection_info: None,
+            epoch: Some(1),
+            seq: Some(seq),
+            sender_index: Some(sender_index),
+            game_data_codecs: Some(vec![0, 1]),
+            game_data_format: Some(GameDataEncoding::MessagePack),
+        }
+    }
+
+    let script = Script::default();
+    script.incoming.lock().unwrap().extend([
+        text(r#"{"type":"Authenticated","data":{"app_name":"test","rate_limits":{"per_minute":60,"per_hour":1000,"per_day":10000}}}"#),
+        text(r#"{"type":"ProtocolInfo","data":{"capabilities":["compact_game_data","game_data_codecs"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"],"game_data_codecs":[0,1]}}"#),
+    ]);
+    let mut config = SignalFishConfig::new("app")
+        .enable_v3()
+        .enable_compact_game_data();
+    config.game_data_format = Some(GameDataEncoding::MessagePack);
+    let mut client = SignalFishPollingClient::new(script.clone(), config);
+    for _ in 0..8 {
+        let _ = client.poll();
+    }
+    assert!(client.is_authenticated());
+    assert_eq!(client.snapshot().game_data_codecs, [0, 1]);
+
+    let first_sent = script.sent.lock().unwrap()[0].clone();
+    let TransportFrame::Text(authenticate) = first_sent else {
+        panic!("Authenticate is a text frame");
+    };
+    let authenticate: serde_json::Value = serde_json::from_str(&authenticate).unwrap();
+    assert_eq!(
+        authenticate["data"]["requested_capabilities"],
+        serde_json::json!([
+            "room_operation_ids",
+            "compact_game_data",
+            "game_data_codecs"
+        ])
+    );
+    assert_eq!(
+        authenticate["data"]["game_data_codecs"],
+        serde_json::json!([0, 1])
+    );
+
+    client
+        .join_room(JoinRoomParams::new("game", "local"))
+        .expect("join must be admitted");
+    let _ = client.poll();
+    // Sender 3's baseline puts the goldens' seq 43 right after it; index
+    // 300 is the highest index in the room.
+    let room = ServerMessage::RoomJoined(Box::new(RoomJoinedPayload {
+        room_id: uuid::Uuid::from_u128(10),
+        room_code: "ROOM".into(),
+        player_id: uuid::Uuid::from_u128(1),
+        game_name: "game".into(),
+        max_players: 8,
+        supports_authority: true,
+        current_players: vec![player(1, 0, 0), player(3, 42, 3), player(300, 0, 300)],
+        is_authority: true,
+        lobby_state: LobbyState::Lobby,
+        ready_players: vec![],
+        relay_type: "websocket".into(),
+        current_spectators: vec![],
+        ice_servers: vec![],
+        reconnection_token: Some("token".into()),
+    }));
+    script.incoming.lock().unwrap().extend([
+        text(&serde_json::to_string(&room).unwrap()),
+        TransportFrame::Binary(hex("84 03 2b 00 28 b5 2f fd 00 01")),
+        TransportFrame::Binary(hex("84 03 2c 30 05 28 b5 2f fd 00 01")),
+        TransportFrame::Binary(hex("84 03 2d 20 01 02")),
+    ]);
+    script.sent.lock().unwrap().clear();
+    let mut events = Vec::new();
+    for _ in 0..8 {
+        events.extend(client.poll());
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SignalFishEvent::ProtocolViolation { .. })),
+        "{events:?}"
+    );
+    let game_data = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                SignalFishEvent::GameDataBinary { .. } | SignalFishEvent::DecodeFailed { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            game_data.as_slice(),
+            [
+                SignalFishEvent::DecodeFailed { message_type: Some(first), .. },
+                SignalFishEvent::GameDataBinary {
+                    from_player,
+                    encoding: GameDataEncoding::MessagePack,
+                    payload,
+                    seq: Some(44),
+                    epoch: Some(1),
+                    class: None,
+                    key: None,
+                },
+                SignalFishEvent::DecodeFailed { message_type: Some(third), .. },
+            ] if first == "CompactGameData"
+                && *from_player == uuid::Uuid::from_u128(3)
+                && payload.is_empty()
+                && third == "CompactGameData"
+        ),
+        "{game_data:?}"
+    );
+    assert_eq!(
+        *script.sent.lock().unwrap(),
+        [text(
+            r#"{"type":"GameDataCodecResync","data":{"sender_index":3}}"#
+        )],
+        "the failed stream body asks sender 3 for a reset"
+    );
+
+    // Outbound: the client golden's reset prefix, then a real stream body.
+    script.sent.lock().unwrap().clear();
+    let payload: Vec<u8> = b"\x81\xa4tick\xcd\x01\x2c"
+        .iter()
+        .copied()
+        .cycle()
+        .take(256)
+        .collect();
+    client
+        .send_binary_game_data(payload.clone())
+        .expect("a reliable binary send is admitted");
+    let _ = client.poll();
+    let sent = script.sent.lock().unwrap().clone();
+    let [TransportFrame::Binary(wire)] = sent.as_slice() else {
+        panic!("one binary frame, got {sent:?}");
+    };
+    assert_eq!(&wire[..4], hex("84 30 ac 02"));
+    let mut decoder = signal_fish_codec::StreamDecoder::new().unwrap();
+    assert_eq!(decoder.decode(&wire[4..], true, 4096).unwrap(), payload);
+    assert!(wire.len() < payload.len() / 4, "{} bytes", wire.len());
+}
+
 /// The server's compact goldens (server issue #2049, `docs/protocol.md`
 /// "Compact game data"; signal-fish-server `tests/v3_compact_wire_golden.rs`)
 /// through a real driver, in both directions.
@@ -587,6 +833,8 @@ fn compact_frames_through_the_polling_driver_match_the_server_goldens() {
             epoch: Some(1),
             seq: Some(seq),
             sender_index: Some(sender_index),
+            game_data_codecs: None,
+            game_data_format: None,
         }
     }
 
@@ -595,9 +843,12 @@ fn compact_frames_through_the_polling_driver_match_the_server_goldens() {
         text(r#"{"type":"Authenticated","data":{"app_name":"test","rate_limits":{"per_minute":60,"per_hour":1000,"per_day":10000}}}"#),
         text(r#"{"type":"ProtocolInfo","data":{"capabilities":["compact_game_data"],"game_data_formats":["json","message_pack"],"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"]}}"#),
     ]);
+    // This test pins the compact face without codecs; the codec face is
+    // `codec_frames_through_the_polling_driver_match_the_server_goldens`.
     let mut config = SignalFishConfig::new("app")
         .enable_v3()
-        .enable_compact_game_data();
+        .enable_compact_game_data()
+        .disable_game_data_codecs();
     config.game_data_format = Some(GameDataEncoding::MessagePack);
     let mut client = SignalFishPollingClient::new(script.clone(), config);
     for _ in 0..8 {
@@ -614,6 +865,7 @@ fn compact_frames_through_the_polling_driver_match_the_server_goldens() {
         authenticate["data"]["requested_capabilities"],
         serde_json::json!(["room_operation_ids", "compact_game_data"])
     );
+    assert!(authenticate["data"].get("game_data_codecs").is_none());
 
     client
         .join_room(JoinRoomParams::new("game", "local"))
@@ -764,7 +1016,9 @@ fn client_message_outbound_pin(message: &ClientMessage) -> &'static str {
         ClientMessage::Authenticate { .. } => {
             "v3-client corpus `Authenticate` line (both faces) plus the perf-lab lobby ledgers; \
              the compact-opt-in `requested_capabilities` face by \
-             `compact_frames_through_the_polling_driver_match_the_server_goldens`"
+             `compact_frames_through_the_polling_driver_match_the_server_goldens`; the \
+             `game_data_codecs` face by \
+             `codec_frames_through_the_polling_driver_match_the_server_goldens`"
         }
         ClientMessage::JoinRoom { .. } => {
             "`quick_match_join_room_omits_every_unset_optional_member` (omission and \
@@ -801,6 +1055,10 @@ fn client_message_outbound_pin(message: &ClientMessage) -> &'static str {
         ClientMessage::Signal { .. } => "v3-client corpus `Signal` lines (both faces)",
         ClientMessage::TransportStatus { .. } => {
             "v3-client corpus `TransportStatus` line (both faces)"
+        }
+        ClientMessage::GameDataCodecResync { .. } => {
+            "`game_data_codec_resync_wire_fixture_conforms` plus the resync sent in \
+             `codec_frames_through_the_polling_driver_match_the_server_goldens`"
         }
     }
 }

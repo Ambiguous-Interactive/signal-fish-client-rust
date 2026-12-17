@@ -504,6 +504,13 @@ impl EventAccumulator {
                         .into(),
                 );
             }
+            // The perf-lab fixtures never negotiate game-data codecs.
+            SignalFishEvent::GameDataCodecResyncRequested { .. } => {
+                return Err(
+                    "perf-lab ledger has no GameDataCodecResyncRequested slot; extend and re-pin the ledger"
+                        .into(),
+                );
+            }
         };
         let count = self
             .counts
@@ -1456,6 +1463,7 @@ fn protocol_info_message() -> ServerMessage {
         max_protocol_version: Some(3),
         transports: Some(vec![MessageTransport::Websocket]),
         max_outbound_message_size: Some(8 * 1024 * 1024),
+        game_data_codecs: None,
     })
 }
 
@@ -1543,6 +1551,8 @@ fn players_fixture(players: usize) -> Vec<PlayerInfo> {
                 epoch: Some(1),
                 seq: Some(0),
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             }
         })
         .collect()

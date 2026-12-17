@@ -927,6 +927,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2",
+ "signal-fish-codec",
  "syn 3.0.6",
  "thiserror",
  "tokio",

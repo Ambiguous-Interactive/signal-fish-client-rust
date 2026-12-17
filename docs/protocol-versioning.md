@@ -118,7 +118,8 @@ Negotiation is a single round trip layered onto the existing handshake:
    (`protocol_version`, `supported_transports`, `supported_topologies`, and
    additive `requested_capabilities`: `room_operation_ids` on every
    v3-requesting configuration, then `compact_game_data` when
-   `enable_compact_game_data()` opted in).
+   `enable_compact_game_data()` opted in, then `game_data_codecs` with
+   `Authenticate.game_data_codecs` unless codecs are off).
 2. The server caps the advertised version at its configured maximum and echoes
    the negotiated `protocol_version` (plus min/max) back in `ProtocolInfo`. If
    the client's maximum is below the server minimum, authentication fails with

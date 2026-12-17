@@ -349,6 +349,7 @@ pub fn msg_variant_name(msg: &ServerMessage) -> &'static str {
         ServerMessage::RelayStats { .. } => "RelayStats",
         ServerMessage::GoingAway { .. } => "GoingAway",
         ServerMessage::DeliveryReport(_) => "DeliveryReport",
+        ServerMessage::GameDataCodecResyncRequested { .. } => "GameDataCodecResyncRequested",
     }
 }
 

@@ -321,7 +321,7 @@ class PreparationTests(unittest.TestCase):
         self.assertNotIn("1.3.0", gitmain)
 
     def add_codec_member(self) -> None:
-        """Add a publishable codec crate that the Godot fixtures do not reach."""
+        """Add the publishable codec crate to the workspace and every lockstep lock."""
         cargo = self.root / "Cargo.toml"
         cargo.write_text(
             cargo.read_text(encoding="utf-8").replace(
@@ -339,33 +339,33 @@ class PreparationTests(unittest.TestCase):
         )
         (codec.parent / "src").mkdir()
         (codec.parent / "src/lib.rs").write_text("", encoding="utf-8")
-        root_lock = self.root / "Cargo.lock"
-        root_lock.write_text(
-            root_lock.read_text(encoding="utf-8")
-            + '\n[[package]]\nname = "signal-fish-codec"\nversion = "1.2.3"\n',
-            encoding="utf-8",
-        )
+        for relative in release.LOCKSTEP_LOCKFILES:
+            lock = self.root / relative
+            lock.write_text(
+                lock.read_text(encoding="utf-8")
+                + '\n[[package]]\nname = "signal-fish-codec"\nversion = "1.2.3"\n',
+                encoding="utf-8",
+            )
 
-    def test_godot_fixture_locks_may_omit_the_codec_crate(self) -> None:
-        self.assertTrue(
-            set(release.LOCKSTEP_ABSENT_MEMBERS) <= set(release.LOCKSTEP_LOCKFILES)
-        )
+    def test_the_codec_crate_is_stamped_in_every_lockstep_lock(self) -> None:
+        # The core depends on the codec crate (#319), so the Godot fixture
+        # locks reach it like the root lock.
         self.add_codec_member()
         release.prepare(self.root, "minor", "2026-07-13", allow_dirty=True)
         root_lock = (self.root / "Cargo.lock").read_text(encoding="utf-8")
         self.assertEqual(root_lock.count('version = "1.3.0"'), 3)
-        for relative in release.LOCKSTEP_ABSENT_MEMBERS:
+        for relative in release.LOCKSTEP_LOCKFILES[1:]:
             lock = (self.root / relative).read_text(encoding="utf-8")
-            self.assertEqual(lock.count('version = "1.3.0"'), 2)
-            self.assertNotIn("signal-fish-codec", lock)
+            self.assertEqual(lock.count('version = "1.3.0"'), 3)
 
-    def test_an_exempt_member_at_another_version_fails_closed(self) -> None:
+    def test_a_lockstep_lock_without_the_codec_crate_fails_closed(self) -> None:
         self.add_codec_member()
-        relative = next(iter(release.LOCKSTEP_ABSENT_MEMBERS))
+        relative = release.LOCKSTEP_LOCKFILES[1]
         lock = self.root / relative
         lock.write_text(
-            lock.read_text(encoding="utf-8")
-            + '\n[[package]]\nname = "signal-fish-codec"\nversion = "1.2.2"\n',
+            lock.read_text(encoding="utf-8").replace(
+                '\n[[package]]\nname = "signal-fish-codec"\nversion = "1.2.3"\n', ""
+            ),
             encoding="utf-8",
         )
         with self.assertRaisesRegex(release.ReleaseError, "signal-fish-codec"):

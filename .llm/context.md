@@ -42,15 +42,8 @@ GitHub hides ruleset bypass actors from workflow tokens, so maintainers verify a
 
 ## GitHub Tool Order
 
-For every GitHub operation, follow
-`skills/github-operations/SKILL.md`: prefer the VS Code GitHub
-connector/extension first, use local `git` second, and use GitHub CLI (`gh`)
-only as the final fallback. Missing `gh` authentication does not block a
-connector- or `git`-capable workflow: the connector brokers HTTPS credentials
-to local tools via the registered `git credential helper`, which is the
-documented bridge for running otherwise-blocked `gh` commands (see the
-skill's "Concretely reaching each layer" section for detection commands and
-secret-handling rules verified in session 070).
+For every GitHub operation, follow `skills/github-operations/SKILL.md`: prefer the VS Code GitHub connector/extension first, use local `git` second, and use GitHub CLI (`gh`) only as the final fallback.
+Missing `gh` authentication does not block a connector- or `git`-capable workflow: the connector brokers HTTPS credentials to local tools via the registered `git credential helper`, which is the documented bridge for running otherwise-blocked `gh` commands (see the skill's "Concretely reaching each layer" section for detection commands and secret-handling rules verified in session 070).
 
 ## CI/CD Action Reference Policy
 
@@ -100,6 +93,7 @@ Dependabot uses one root-workspace updater; minimum/latest Godot fixtures stay s
 | `src/error.rs` | `SignalFishError` error type |
 | `src/event.rs` | `SignalFishEvent` high-level event stream |
 | `src/client_core.rs` | Shared command construction, decoding, accountability, state, events, and statistics |
+| `src/game_data_codecs.rs` | Game-data codec state: room view, codec selection, stream resets, per-sender decoders, and stream recovery (feature `game-data-codecs` builds the codecs) |
 | `src/client_api.rs` | Object-safe `SignalFishClientApi` common synchronous surface |
 | `src/client.rs` | Thin async driver + `SignalFishConfig` + `JoinRoomParams` |
 | `src/polling_client.rs` | Thin caller-driven polling transport driver (feature: `polling-client`) |
@@ -329,6 +323,7 @@ See its README.
 | `polling-client` | off | `SignalFishPollingClient` — sync, polling-based client for any `Transport` |
 | `tokio-runtime` | off (on via `transport-websocket`) | Tokio `rt` + `time` + `sync` + `macros` features |
 | `mesh` | off | Protocol v3 mesh: `MeshSession` tracker + `WebRtcDriver` seam + `MeshController` |
+| `game-data-codecs` | on | Automatic `zstd`/`zstd_stream` game-data codecs on compact connections via `signal-fish-codec` (bundled C zstd; the Portability lanes build without it) |
 
 ## Dependencies
 
@@ -347,7 +342,7 @@ See its README.
 The core manifest must never depend on `godot` or expose godot-rust types.
 `signal-fish-client-godot` depends exactly on the same core version with
 an inherited workspace dependency, `default-features = false`, and
-`polling-client`, and declares
+`polling-client` (plus `game-data-codecs` by default), and declares
 `godot = ">=0.4.5, <0.6"` with no-thread WASM and lazy-function-table support.
 Its minimum 0.4.5 and latest 0.5.5 standalone fixtures must each lock exactly
 one `godot` and one version of every `godot-*` family crate.

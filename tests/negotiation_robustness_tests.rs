@@ -120,6 +120,8 @@ fn reconnected_with(missed: Vec<ServerMessage>, replay: ReplayStatus) -> String 
                 epoch: Some(1),
                 seq: Some(0),
                 sender_index: None,
+                game_data_codecs: None,
+                game_data_format: None,
             })
             .collect(),
         is_authority: true,

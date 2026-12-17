@@ -27,6 +27,12 @@ signal-fish-client = { version = "0.14.0", default-features = false, features = 
 signal-fish-client-godot = { version = "0.14.0" }
 ```
 
+The adapter's default `game-data-codecs` feature turns on the core's automatic
+game-data codecs: on a connection with compact game data, binary game data is
+compressed with zstd, also in web exports (the zstd C library builds with the
+Emscripten SDK's `emcc`). Depend on the adapter with `default-features = false`
+to build without it.
+
 ## Quick start
 
 Drive the polling client from a Node's `_process` callback:
