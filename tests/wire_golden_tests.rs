@@ -725,12 +725,13 @@ fn codec_frames_through_the_polling_driver_match_the_server_goldens() {
         ),
         "{game_data:?}"
     );
-    assert_eq!(
-        *script.sent.lock().unwrap(),
-        [text(
-            r#"{"type":"GameDataCodecResync","data":{"sender_index":3}}"#
-        )],
-        "the failed stream body asks sender 3 for a reset"
+    // The failed stream body asks sender 3 for a reset. A poll a second
+    // after the request (a slow runner) can add a valid retry of it.
+    let resync = text(r#"{"type":"GameDataCodecResync","data":{"sender_index":3}}"#);
+    let sent = script.sent.lock().unwrap().clone();
+    assert!(
+        !sent.is_empty() && sent.iter().all(|frame| *frame == resync),
+        "the failed stream body asks sender 3 for a reset: {sent:?}"
     );
 
     // Outbound: the client golden's reset prefix, then a real stream body.
@@ -746,7 +747,20 @@ fn codec_frames_through_the_polling_driver_match_the_server_goldens() {
         .expect("a reliable binary send is admitted");
     let _ = client.poll();
     let sent = script.sent.lock().unwrap().clone();
-    let [TransportFrame::Binary(wire)] = sent.as_slice() else {
+    // Text frames can only be retries of the pending resync request.
+    assert!(
+        sent.iter()
+            .all(|frame| matches!(frame, TransportFrame::Binary(_)) || *frame == resync),
+        "{sent:?}"
+    );
+    let binary = sent
+        .iter()
+        .filter_map(|frame| match frame {
+            TransportFrame::Binary(bytes) => Some(bytes),
+            TransportFrame::Text(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let [wire] = binary.as_slice() else {
         panic!("one binary frame, got {sent:?}");
     };
     assert_eq!(&wire[..4], hex("84 30 ac 02"));

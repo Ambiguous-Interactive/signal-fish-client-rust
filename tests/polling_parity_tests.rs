@@ -7528,39 +7528,38 @@ async fn codec_outbound_frames_and_resync_retries_have_driver_parity() {
 }
 
 /// The async driver times its codec resync retries on the tokio clock, so
-/// they follow paused (test) time instead of the wall clock.
+/// they follow paused (test) time instead of the wall clock: the retry
+/// comes exactly when virtual time reaches the deadline.
 #[cfg(feature = "game-data-codecs")]
 #[tokio::test(start_paused = true)]
 async fn async_codec_resync_retries_follow_the_tokio_clock() {
+    /// Let the client task run without advancing virtual time (a yield
+    /// keeps the runtime busy, so the paused clock does not auto-advance).
+    async fn settle(sent: &Mutex<Vec<TransportFrame>>, until: usize) -> usize {
+        for _ in 0..10_000 {
+            if resyncs(sent) >= until {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        resyncs(sent)
+    }
+
     let mock = codec_recovery_mock();
     let sent = Arc::clone(&mock.sent);
     let (mut client, _events) =
         SignalFishClient::start(mock, compact_config(ProtocolViolationPolicy::Quarantine));
     common::wait_for_authentication(&client).await;
     admit_initial_room_operation(&mut client, Some(InitialRoomOperation::JoinPlayer));
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while resyncs(&sent) == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the first resync timed out");
-    let virtual_start = tokio::time::Instant::now();
-    let real_start = std::time::Instant::now();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while resyncs(&sent) < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the resync retry timed out");
-    assert!(virtual_start.elapsed() >= std::time::Duration::from_millis(900));
-    // On the wall clock the retry would wait a real second.
-    assert!(
-        real_start.elapsed() < std::time::Duration::from_millis(500),
-        "the retry waited {:?} of wall-clock time",
-        real_start.elapsed()
-    );
+    // The corrupt stream frame starts a recovery: one request, sent at the
+    // current virtual time.
+    assert_eq!(settle(&sent, 1).await, 1, "the first resync request");
+    // Just before the one-second deadline: no retry yet.
+    tokio::time::advance(std::time::Duration::from_millis(999)).await;
+    assert_eq!(settle(&sent, 2).await, 1, "no retry before the deadline");
+    // At the deadline: the retry.
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    assert_eq!(settle(&sent, 2).await, 2, "the retry at the deadline");
     client.shutdown().await;
 }
 
