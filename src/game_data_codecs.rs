@@ -659,9 +659,11 @@ impl GameDataCodecs {
     }
 
     /// A `DeliveryReport` gap from the sender incarnation `index` up to
-    /// `to_seq`. While this client holds that sender's stream, a gap after
-    /// the stream's reset frame starts a recovery: a later stream frame can
-    /// depend on a missing one.
+    /// `to_seq` that can hide a stream frame (reason `unsupported_format`;
+    /// the caller skips the `latest` and `volatile` reasons). While this
+    /// client holds that sender's stream, a gap after the stream's reset
+    /// frame starts a recovery: a later stream frame can depend on a missing
+    /// one.
     pub(crate) fn delivery_gap(&mut self, index: u32, to_seq: u64) {
         let holds = self
             .senders

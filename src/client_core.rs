@@ -22,9 +22,9 @@ use crate::protocol::compact::{
     CompactCodecSection, CompactEncoding, CompactField, CompactFrameError, CompactServerFrame,
 };
 use crate::protocol::{
-    ClientMessage, ConnectionInfo, DeliveryClass, GameDataEncoding, PlayerId, RoomId,
-    RoomOperationId, RoomOperationRequest, RoomOperationResult, ServerMessage, SessionGeneration,
-    SessionPlanPayload, Topology, TransportKind, COMPACT_GAME_DATA_CAPABILITY,
+    ClientMessage, ConnectionInfo, DeliveryClass, DeliveryGapReason, GameDataEncoding, PlayerId,
+    RoomId, RoomOperationId, RoomOperationRequest, RoomOperationResult, ServerMessage,
+    SessionGeneration, SessionPlanPayload, Topology, TransportKind, COMPACT_GAME_DATA_CAPABILITY,
     GAME_DATA_CODECS_CAPABILITY, ROOM_OPERATION_IDS_CAPABILITY,
 };
 use crate::sender_index::SenderIndexTable;
@@ -3376,11 +3376,18 @@ impl ClientCore {
                 }
             }
             ServerMessage::DeliveryReport(report) if self.compact_game_data() => {
-                // A gap from a sender whose stream this client holds starts a
-                // stream recovery: a later stream frame can depend on a
-                // missing one.
+                // A gap that can hide a stream frame, from a sender whose
+                // stream this client holds, starts a stream recovery: a
+                // later stream frame can depend on a missing one. Only a
+                // withheld frame (`unsupported_format`) can be a stream
+                // frame: `zstd_stream` goes only on reliable broadcasts, and
+                // the other reasons omit `latest` and `volatile` values,
+                // which a coalescing key can supersede on every tick.
                 if self.codecs.negotiated() {
                     for gap in &report.gaps {
+                        if gap.reason != DeliveryGapReason::UnsupportedFormat {
+                            continue;
+                        }
                         if let Some(index) = self
                             .sender_indexes
                             .index_of(gap.from_player, Some(gap.epoch))
@@ -11275,7 +11282,9 @@ mod tests {
 
             use super::*;
             use crate::game_data_codecs::MAX_BATCH_MESSAGES;
-            use crate::protocol::SpectatorInfo;
+            use crate::protocol::{
+                LatestDeliveryCounters, ReliableDeliveryCounters, SpectatorInfo,
+            };
             use signal_fish_codec::{encode_batch, encode_zstd_body, StreamDecoder, StreamEncoder};
             use std::time::Duration;
 
@@ -11769,8 +11778,8 @@ mod tests {
                 assert_eq!(core.next_game_data_codec_deadline_for_tests(), None);
             }
 
-            #[test]
-            fn a_delivery_gap_from_a_held_stream_starts_a_recovery() {
+            /// A stream that receives the reset frame at seq 1.
+            fn held_stream() -> (ClientCore, StreamEncoder) {
                 let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
                 let mut encoder = StreamEncoder::new().unwrap();
                 let reset = encoder.encode(&repetitive(100), true).unwrap();
@@ -11781,23 +11790,33 @@ mod tests {
                     stream_section(Some(2)),
                     &reset,
                 )));
-                // A gap does not say which frames were stream frames.
+                (core, encoder)
+            }
+
+            fn gap(seq: u64, reason: DeliveryGapReason) -> DeliveryGap {
+                DeliveryGap {
+                    from_player: PlayerId::from_u128(PEER),
+                    epoch: 1,
+                    from_seq: seq,
+                    to_seq: seq,
+                    reason,
+                }
+            }
+
+            #[test]
+            fn a_withheld_frame_gap_from_a_held_stream_starts_a_recovery() {
+                let (mut core, mut encoder) = held_stream();
+                // A withheld frame can be a stream frame.
                 let report = ServerMessage::DeliveryReport(Box::new(DeliveryReportPayload {
                     per_class: DeliveryCountersByClass {
-                        volatile: VolatileDeliveryCounters {
-                            delivered: 0,
-                            dropped: 1,
-                            ..VolatileDeliveryCounters::default()
+                        reliable: ReliableDeliveryCounters {
+                            delivered: 1,
+                            unsupported_format: 1,
+                            ..ReliableDeliveryCounters::default()
                         },
                         ..DeliveryCountersByClass::default()
                     },
-                    gaps: vec![DeliveryGap {
-                        from_player: PlayerId::from_u128(PEER),
-                        epoch: 1,
-                        from_seq: 2,
-                        to_seq: 2,
-                        reason: DeliveryGapReason::VolatileDropped,
-                    }],
+                    gaps: vec![gap(2, DeliveryGapReason::UnsupportedFormat)],
                 }));
                 assert_clean(&process(&mut core, report));
                 assert!(matches!(
@@ -11816,6 +11835,50 @@ mod tests {
                     &continuation,
                 ));
                 assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+            }
+
+            #[test]
+            fn latest_and_volatile_gaps_leave_a_held_stream_alone() {
+                let (mut core, mut encoder) = held_stream();
+                // Superseded, full-slot and dropped values are `latest` or
+                // `volatile` frames, never `zstd_stream` ones: a coalescing
+                // key can supersede a value on every tick.
+                let report = ServerMessage::DeliveryReport(Box::new(DeliveryReportPayload {
+                    per_class: DeliveryCountersByClass {
+                        reliable: ReliableDeliveryCounters {
+                            delivered: 1,
+                            ..ReliableDeliveryCounters::default()
+                        },
+                        latest: LatestDeliveryCounters {
+                            superseded: 1,
+                            dropped_full: 1,
+                            ..LatestDeliveryCounters::default()
+                        },
+                        volatile: VolatileDeliveryCounters {
+                            dropped: 1,
+                            ..VolatileDeliveryCounters::default()
+                        },
+                    },
+                    gaps: vec![
+                        gap(2, DeliveryGapReason::LatestSuperseded),
+                        gap(3, DeliveryGapReason::LatestDroppedFull),
+                        gap(4, DeliveryGapReason::VolatileDropped),
+                    ],
+                }));
+                assert_clean(&process(&mut core, report));
+                assert!(core.take_internal_message(Instant::now()).is_none());
+                assert_eq!(core.next_game_data_codec_deadline_for_tests(), None);
+                // The stream goes on.
+                let continuation = encoder.encode(&repetitive(80), false).unwrap();
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    5,
+                    stream_section(None),
+                    &continuation,
+                ));
+                assert_clean(&outcome);
+                assert_eq!(binary_payloads(&outcome), [(repetitive(80), Some(5))]);
             }
 
             #[test]

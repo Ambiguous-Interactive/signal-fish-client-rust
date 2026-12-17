@@ -883,9 +883,10 @@ fault. The client drops the frame with `SignalFishEvent::DecodeFailed`
 accountability gap opens. A failed `zstd` body affects only its frame.
 
 **Stream recovery.** A failed `zstd_stream` body, or a `DeliveryReport` gap
-from a sender whose stream the client holds, starts a recovery: the client
-drops that sender's decoder, ignores its stream frames until its next reset
-frame, and sends `GameDataCodecResync { sender_index }`. The request repeats
+with reason `unsupported_format` from a sender whose stream the client holds,
+starts a recovery: the client drops that sender's decoder, ignores its stream
+frames until its next reset frame, and sends
+`GameDataCodecResync { sender_index }`. The request repeats
 every second until a reset frame arrives (the server relays at most one per
 second). A sender incarnation has at most one recovery, and the recovery ends
 at the sender's next reset frame or with its incarnation. The trailing
@@ -895,6 +896,15 @@ dropped as stale like plain trailing frames; a failure among them starts no
 recovery. Both drivers use the same timer: the async driver sleeps on the
 tokio clock until the next retry, and the polling driver checks it on each
 `poll()`.
+
+Only a withheld frame can be a stream frame: `zstd_stream` goes only on
+reliable broadcasts, while `latest_superseded`, `latest_dropped_full` and
+`volatile_dropped` gaps omit `latest` and `volatile` values. The client
+therefore ignores those gaps for recovery; a `latest` key that the sender
+updates faster than the server delivers it opens such a gap on every tick,
+and a recovery for each would drop the reliable stream frames that follow
+until the next reset. (The server's SDK rule names every gap; its reasons
+narrow it.)
 
 **Token binding.** A codec frame is still a compact frame: on a token-bound
 connection its 16-byte compact tag covers the codec section and the body.

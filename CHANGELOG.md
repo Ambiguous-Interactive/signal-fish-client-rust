@@ -54,7 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GameDataBinary` events. A body that does not decode surfaces as
   `DecodeFailed`; a broken compression stream recovers through
   `GameDataCodecResync` requests, repeated every second until the sender
-  resets. `SignalFishConfig::disable_game_data_codecs()` keeps compact
+  resets. Of the `DeliveryReport` gaps, only a withheld frame
+  (`unsupported_format`) starts a recovery: `latest` and `volatile` gaps
+  never hide a stream frame. `SignalFishConfig::disable_game_data_codecs()` keeps compact
   frames uncompressed, and `ClientSnapshot::game_data_codecs` reports the
   accepted codec ids. A payload above the recipients' decoded-size cap (the
   server's `max_outbound_message_size`) is sent uncompressed, an inbound
