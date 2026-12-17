@@ -3321,3 +3321,29 @@ fn debug_redacts_credentials_signaling_and_application_payloads_transitively() {
          {config_debug:?}"
     );
 }
+
+#[test]
+fn game_data_codec_set_keeps_known_ids_and_names_its_wire_form() {
+    use signal_fish_client::GameDataCodecSet;
+
+    let both = GameDataCodecSet::from_ids(&[1, 7, 0, 1, 255]);
+    assert_eq!(both.ids().collect::<Vec<_>>(), vec![0, 1]);
+    assert!(both.contains_id(0));
+    assert!(both.contains_id(1));
+    assert!(!both.contains_id(2), "a reserved id is never held");
+    assert!(!both.contains_id(255));
+
+    let stream = GameDataCodecSet::from_ids(&[1]);
+    assert!(!stream.contains_id(0));
+    assert!(stream.contains_id(1));
+    assert!(!GameDataCodecSet::EMPTY.contains_id(0));
+    assert!(GameDataCodecSet::from_ids(&[2, 7]).is_empty());
+
+    assert_eq!(serde_json::to_string(&both).unwrap(), "[0,1]");
+    let read: GameDataCodecSet = serde_json::from_str("[1,9,0]").unwrap();
+    assert_eq!(read, both, "an unknown id is skipped");
+    let error = serde_json::from_str::<GameDataCodecSet>("\"zstd\"")
+        .expect_err("a codec set is an array")
+        .to_string();
+    assert!(error.contains("an array of codec ids"), "{error}");
+}
