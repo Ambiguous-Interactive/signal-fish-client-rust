@@ -692,12 +692,16 @@ impl GameDataCodecs {
     }
 
     /// The sender incarnation `index` ended (left or superseded): its
-    /// recovery ends, and no new one starts.
+    /// recovery ends, and no new one starts. The marker is kept even before
+    /// the sender's first stream frame, since trailing frames can still
+    /// arrive; the core drops it with the index when the index retires.
     pub(crate) fn end_incarnation(&mut self, index: u32) {
-        if let Some(sender) = self.senders.get_mut(&index) {
-            sender.recovery = None;
-            sender.ended = true;
+        if !self.negotiated() {
+            return;
         }
+        let sender = self.senders.entry(index).or_default();
+        sender.recovery = None;
+        sender.ended = true;
         self.outbox.retain(|queued| *queued != index);
     }
 

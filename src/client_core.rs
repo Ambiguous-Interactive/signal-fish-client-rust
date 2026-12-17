@@ -12217,6 +12217,53 @@ mod tests {
             }
 
             #[test]
+            fn a_sender_that_left_before_its_first_stream_frame_starts_no_recovery() {
+                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                // The priority lane delivers PlayerLeft before any stream
+                // frame of the sender.
+                assert_clean(&process(
+                    &mut core,
+                    ServerMessage::PlayerLeft {
+                        player_id: PlayerId::from_u128(PEER),
+                        epoch: Some(1),
+                        final_seq: Some(3),
+                    },
+                ));
+                let mut encoder = StreamEncoder::new().unwrap();
+                let reset = encoder.encode(&repetitive(100), true).unwrap();
+                assert_clean(&core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    1,
+                    stream_section(Some(2)),
+                    &reset,
+                )));
+                // A failed trailing body starts no recovery for the
+                // departed index.
+                let outcome = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    2,
+                    stream_section(None),
+                    &[0xff, 0xff, 0xff, 0xff],
+                ));
+                assert_eq!(decode_failures(&outcome), 1);
+                assert!(core.take_internal_message(Instant::now()).is_none());
+                assert_eq!(core.next_game_data_codec_deadline_for_tests(), None);
+                // The index retires with its final frame, and its codec
+                // state with it.
+                let _ = core.process_frame(codec_frame(
+                    GameDataDelivery::Reliable,
+                    PEER_INDEX,
+                    3,
+                    stream_section(None),
+                    &[0xff, 0xff, 0xff, 0xff],
+                ));
+                assert!(core.take_internal_message(Instant::now()).is_none());
+                assert_eq!(core.codecs.tracked_senders(), 0);
+            }
+
+            #[test]
             fn a_replayed_stream_frame_never_reaches_the_decoder() {
                 let mut core = codec_room(ProtocolViolationPolicy::Observe);
                 let mut encoder = StreamEncoder::new().unwrap();
