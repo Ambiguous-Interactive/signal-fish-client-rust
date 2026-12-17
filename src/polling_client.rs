@@ -5776,6 +5776,49 @@ mod tests {
         );
     }
 
+    /// A window batch leaves in the first poll at or after its deadline,
+    /// on the clock that `poll` reads; before the deadline it waits. The
+    /// test sets the clock, so no check depends on the scheduler.
+    #[cfg(feature = "game-data-codecs")]
+    #[test]
+    fn a_window_batch_leaves_in_the_first_poll_at_its_deadline() {
+        use crate::client_core::codec_driver_fixtures as fixtures;
+
+        let transport = MockTransport::new().with_incoming(vec![
+            Some(Ok(fixtures::authenticated_json())),
+            Some(Ok(fixtures::protocol_info_json())),
+            Some(Ok(fixtures::room_joined_json())),
+        ]);
+        let window = crate::GameDataBatching::window(Duration::from_millis(20), 64 * 1024, 64)
+            .expect("a valid window");
+        let mut client = SignalFishPollingClient::new(
+            transport,
+            fixtures::config().with_game_data_batching(window),
+        );
+        admit_player_join(&mut client);
+        let _ = client.poll();
+        assert!(client.core.game_data_codecs());
+
+        for index in 0..2u8 {
+            client
+                .send_binary_game_data(vec![index; 256])
+                .expect("the send is admitted");
+        }
+        let base = Instant::now();
+        for queued in &mut client.cmd_queue {
+            queued.enqueued_at = base;
+        }
+        let _ = client.poll_at(base);
+        assert!(client.transport()._sent_binary.is_empty());
+        let _ = client.poll_at(base + Duration::from_millis(19));
+        assert!(client.transport()._sent_binary.is_empty());
+        assert_eq!(client.polling_stats().current_queue_depth, 2);
+        let _ = client.poll_at(base + Duration::from_millis(20));
+        assert_eq!(client.transport()._sent_binary.len(), 1);
+        assert_eq!(client.stats().game_data_sent, 2);
+        assert_eq!(client.polling_stats().current_queue_depth, 0);
+    }
+
     /// Delivers the scripted inbound frames of its inner mock and sends text
     /// through it, but takes the first binary frame and never completes it:
     /// every later send poll is `Pending`.

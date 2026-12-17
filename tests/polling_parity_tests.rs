@@ -8030,31 +8030,31 @@ fn batch_frame_messages(frames: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// Per tick, the async client sends at `flush_game_data`, the polling
 /// client at its next `poll`; a window sends the last held send once the
 /// window has passed.
+///
+/// No check depends on the wall clock. The async client runs on paused
+/// tokio time, so its window opens and closes on virtual time. The polling
+/// client reads the wall clock, so its window check compares results after
+/// an explicit flush; the polling unit tests check its deadline on a
+/// controlled clock.
 #[cfg(feature = "game-data-codecs")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn batching_modes_have_driver_parity() {
     use signal_fish_client::GameDataBatching;
 
-    // The window is long enough that a slow runner still polls inside it
-    // after the 5 ms pause below.
     for batching in [GameDataBatching::PerTick, batching_window(100)] {
         let window = batching != GameDataBatching::PerTick;
 
         let (mut polling, polling_mock) =
             polling_codec_room_with(batching_config(batching), PollingClientOptions::default());
         let sent = batch_sends(&mut polling);
-        let started = std::time::Instant::now();
         let _ = polling.poll();
         if window {
             // The class changes flushed three frames; the last send waits.
+            // The poll checks the window before it moves the queued sends
+            // into the batch, so this holds however slow the runner is.
             assert_eq!(binary_frames(&polling_mock.sent).len(), 3);
             assert_eq!(polling.polling_stats().current_queue_depth, 1);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            let _ = polling.poll();
-            assert_eq!(binary_frames(&polling_mock.sent).len(), 3);
-            while started.elapsed() < std::time::Duration::from_millis(101) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            polling.flush_game_data().unwrap();
             let _ = polling.poll();
         }
         let polling_frames = binary_frames(&polling_mock.sent);
@@ -8068,7 +8068,11 @@ async fn batching_modes_have_driver_parity() {
         // The class changes flush the first three frames at once.
         wait_for_binary_frames(&async_mock, 3).await;
         assert_eq!(binary_frames(&async_mock.sent).len(), 3);
-        if !window {
+        if window {
+            // Virtual time: the window is still open 1 ms before its end.
+            tokio::time::sleep_until(started + std::time::Duration::from_millis(99)).await;
+            assert_eq!(binary_frames(&async_mock.sent).len(), 3);
+        } else {
             // Per tick, the last send waits for the application's flush.
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             assert_eq!(binary_frames(&async_mock.sent).len(), 3);
@@ -8127,6 +8131,9 @@ async fn an_immediate_flush_skips_the_window_on_both_drivers() {
     polling.flush_game_data().unwrap();
     assert_eq!(polling.polling_stats().current_queue_depth, 0);
     send(&mut polling);
+    // The wall clock does not matter here: the poll checks the window
+    // before it moves the queued sends into the batch, and the last send
+    // flushes the batch in the same poll.
     let _ = polling.poll();
     check(&binary_frames(&mock.sent));
     polling.flush_game_data().unwrap();
@@ -8180,6 +8187,10 @@ async fn async_batch_windows_follow_the_tokio_clock() {
 
 /// The polling client counts held messages as queued work: in its queue
 /// depth and age, and as abandoned commands when a close drops them.
+///
+/// Only one poll runs, and it checks the window before it moves the sends
+/// into the batch, so the window cannot flush them however slow the runner
+/// is. A later command (a ping) refreshes the queue age without a poll.
 #[cfg(feature = "game-data-codecs")]
 #[test]
 fn held_messages_are_client_owned_polling_work() {
@@ -8196,13 +8207,14 @@ fn held_messages_are_client_owned_polling_work() {
     assert!(binary_frames(&mock.sent).is_empty());
     assert_eq!(client.polling_stats().current_queue_depth, 3);
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let _ = client.poll();
+    client.ping().unwrap();
+    assert_eq!(client.polling_stats().current_queue_depth, 4);
     assert!(
         client.queue_age_stats().current_oldest_queue_age >= std::time::Duration::from_millis(20)
     );
     let abandoned = client.polling_stats().abandoned_commands;
     client.close();
-    assert_eq!(client.polling_stats().abandoned_commands, abandoned + 3);
+    assert_eq!(client.polling_stats().abandoned_commands, abandoned + 4);
     assert_eq!(client.polling_stats().current_queue_depth, 0);
     assert!(binary_frames(&mock.sent).is_empty());
 }
@@ -8336,6 +8348,9 @@ fn a_flushing_close_sends_the_held_batch() {
     let payloads: Vec<Vec<u8>> = (0..3).map(|index| numbered_msgpack(index, 256)).collect();
     client.send_binary_game_data(payloads[0].clone()).unwrap();
     client.send_binary_game_data(payloads[1].clone()).unwrap();
+    // The poll checks the window before it moves the sends into the batch,
+    // and `close()` checks no window: the batch is held until the close
+    // however slow the runner is.
     let _ = client.poll();
     client.send_binary_game_data(payloads[2].clone()).unwrap();
     assert!(binary_frames(&mock.sent).is_empty());
