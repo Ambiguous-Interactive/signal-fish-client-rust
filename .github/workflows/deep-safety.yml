@@ -26,6 +26,8 @@ on:
       - .github/workflows/deep-safety.yml
       - Cargo.lock
       - Cargo.toml
+      # The codec crate's decoders are a fuzz subject.
+      - crates/signal-fish-codec/**
       - fuzz/**
       - scripts/cargo-retry.sh
       # Every production source change re-runs the analyzers: the drivers and
@@ -174,7 +176,9 @@ jobs:
   # token-binding target drives challenge validation, canonicalization, and
   # proof preparation through the internal-fuzz-facade feature. The compact
   # target pins the compact game-data frame codec's one-wire-form fixpoint
-  # through the same feature.
+  # through the same feature. The game-data codec target drives the
+  # signal-fish-codec zstd, zstd_stream, and batch decoders: bounded output,
+  # poisoning after a failed stream body, and round trips.
   # ──────────────────────────────────────────────────────────────
   fuzz:
     name: Fuzz smoke tests
@@ -216,7 +220,7 @@ jobs:
           fuzz_corpus=$(mktemp -d)
           trap 'rm -rf "$fuzz_corpus"' EXIT
           status=0
-          for target in fuzz_server_message fuzz_client_message fuzz_binary_game_data fuzz_token_binding fuzz_compact_frame; do
+          for target in fuzz_server_message fuzz_client_message fuzz_binary_game_data fuzz_token_binding fuzz_compact_frame fuzz_game_data_codec; do
             corpus="$fuzz_corpus/$target"
             mkdir -p "$corpus"
             seed_args=()

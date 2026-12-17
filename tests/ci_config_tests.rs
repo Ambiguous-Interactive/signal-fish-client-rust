@@ -1242,6 +1242,10 @@ mod workflow_existence {
             "portability.yml must run the check with --locked against the matrix target"
         );
         assert!(
+            workflow.contains("--exclude signal-fish-codec --all-targets"),
+            "portability.yml must exclude the codec crate (zstd-sys needs the target C toolchain)"
+        );
+        assert!(
             workflow.contains("cron: \"30 6 * * 1\""),
             "portability.yml must keep its Monday 06:30 UTC slot (staggered after \
              protocol-sync 05:30 and off security-supply-chain 06:00)"
@@ -4345,10 +4349,16 @@ mod safety_analysis_policy {
     fn production_crates_deny_unsafe_code_by_default() {
         let core = manifest("Cargo.toml");
         let adapter = manifest("crates/signal-fish-client-godot/Cargo.toml");
+        let codec = manifest("crates/signal-fish-codec/Cargo.toml");
 
         assert_eq!(core["lints"]["rust"]["unsafe_code"].as_str(), Some("deny"));
         assert_eq!(
             adapter["lints"]["rust"]["unsafe_code"].as_str(),
+            Some("forbid")
+        );
+        // The codec crate reaches the C zstd library only through zstd-safe.
+        assert_eq!(
+            codec["lints"]["rust"]["unsafe_code"].as_str(),
             Some("forbid")
         );
 
@@ -4367,6 +4377,7 @@ mod safety_analysis_policy {
             &root.join("crates/signal-fish-client-godot/src"),
             &mut sources,
         );
+        collect_rust_sources(&root.join("crates/signal-fish-codec/src"), &mut sources);
         collect_rust_sources(&root.join("tools/perf-lab/src"), &mut sources);
 
         for source in sources {
@@ -4494,6 +4505,7 @@ mod safety_analysis_policy {
         // outright, so the unsafe-documentation lint is intentionally absent.
         for member_manifest in [
             "crates/signal-fish-client-godot/Cargo.toml",
+            "crates/signal-fish-codec/Cargo.toml",
             "tools/perf-lab/Cargo.toml",
         ] {
             let member = manifest(member_manifest);
@@ -4552,6 +4564,7 @@ mod safety_analysis_policy {
             ".github/workflows/deep-safety.yml",
             "Cargo.lock",
             "Cargo.toml",
+            "crates/signal-fish-codec/**",
             "fuzz/**",
             "scripts/cargo-retry.sh",
             "tests/protocol_tests.rs",
@@ -4633,8 +4646,8 @@ mod safety_analysis_policy {
             .map(|name| format!("fuzz_{name}"))
             .collect();
         assert!(
-            declared_targets.len() >= 5,
-            "fuzz/Cargo.toml must declare at least the five protocol fuzz targets, found {declared_targets:?}"
+            declared_targets.len() >= 6,
+            "fuzz/Cargo.toml must declare at least the six protocol fuzz targets, found {declared_targets:?}"
         );
 
         for target in [
@@ -4643,6 +4656,7 @@ mod safety_analysis_policy {
             "fuzz_binary_game_data",
             "fuzz_token_binding",
             "fuzz_compact_frame",
+            "fuzz_game_data_codec",
         ] {
             assert!(
                 declared_targets.iter().any(|declared| declared == target),
@@ -4771,6 +4785,19 @@ mod safety_analysis_policy {
             assert!(
                 compact_target.contains(oracle),
                 "fuzz_compact_frame must pin the one-wire-form fixpoint: {oracle}"
+            );
+        }
+        let codec_target = read_project_file("fuzz/fuzz_targets/fuzz_game_data_codec.rs");
+        for oracle in [
+            "zstd body decoded above the cap",
+            "zstd_stream body decoded above the cap",
+            "a poisoned zstd_stream decoder accepted a continuation",
+            "batch decode/encode identity broken",
+            "zstd_stream encode/decode round trip broken",
+        ] {
+            assert!(
+                codec_target.contains(oracle),
+                "fuzz_game_data_codec must pin the bounded, poisoning codec oracles: {oracle}"
             );
         }
 
@@ -8327,9 +8354,10 @@ mod panic_script_cfg_handling {
         // this fails, a member moved and the script needs its paths updated.
         let root = project_root();
         let godot_sources = root.join("crates/signal-fish-client-godot/src");
+        let codec_sources = root.join("crates/signal-fish-codec/src");
         let perf_lab_sources = root.join("tools/perf-lab/src");
         assert!(
-            godot_sources.is_dir() && perf_lab_sources.is_dir(),
+            godot_sources.is_dir() && codec_sources.is_dir() && perf_lab_sources.is_dir(),
             "expected workspace members under crates/ and tools/; update \
              PROD_DIRS/TEST_DIRS in scripts/check-no-panics.sh when members move"
         );
@@ -8764,6 +8792,29 @@ mod emscripten_target_guard {
             ".github/workflows/wasm.yml must run `cargo +nightly clippy` for \
              the emscripten target. This catches nightly-only lints in \
              target-gated code that stable clippy never compiles."
+        );
+    }
+
+    /// The game-data codec crate compiles the bundled C zstd, so each WASM
+    /// lane builds it for its own target (the Emscripten lane is the Godot
+    /// web build's codec path), and the MSRV job tests it at the core MSRV.
+    #[test]
+    fn wasm_lanes_and_msrv_cover_the_game_data_codec_crate() {
+        let wasm = read_project_file(".github/workflows/wasm.yml");
+        assert!(
+            wasm.contains(
+                "cargo build --target wasm32-unknown-unknown -p signal-fish-codec --locked"
+            ),
+            "wasm.yml must build signal-fish-codec for wasm32-unknown-unknown"
+        );
+        assert!(
+            wasm.contains("--target wasm32-unknown-emscripten\n          -p signal-fish-codec"),
+            "wasm.yml must build signal-fish-codec for wasm32-unknown-emscripten"
+        );
+        let ci = read_project_file(".github/workflows/ci.yml");
+        assert!(
+            ci.contains("cargo +1.87.0 test --locked --package signal-fish-codec"),
+            "the msrv job must test signal-fish-codec at the core MSRV"
         );
     }
 }

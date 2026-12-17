@@ -18,6 +18,9 @@ path = ".."
 default-features = false
 features = ["token-binding", "internal-fuzz-facade"]
 
+[dependencies.signal-fish-codec]
+path = "../crates/signal-fish-codec"
+
 # Prevent this from interfering with workspace members.
 [workspace]
 members = ["."]
@@ -45,4 +48,9 @@ doc = false
 [[bin]]
 name = "fuzz_compact_frame"
 path = "fuzz_targets/fuzz_compact_frame.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_game_data_codec"
+path = "fuzz_targets/fuzz_game_data_codec.rs"
 doc = false
