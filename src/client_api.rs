@@ -63,8 +63,10 @@ pub trait SignalFishClientApi {
         self.send_binary_game_data_with_delivery(payload, delivery)
     }
     /// Send the held game-data batch: queue a flush behind the sends before
-    /// it. A no-op when no send that batching may hold was queued since the
-    /// last flush. The polling client sends the batch in the first `poll()`
+    /// it. On a connected client, a no-op when no send that batching may
+    /// hold was queued since the last flush. Both SDK drivers return
+    /// [`SignalFishError::NotConnected`](crate::SignalFishError::NotConnected)
+    /// when the client is not connected. The polling client sends the batch in the first `poll()`
     /// that reaches the flush. With
     /// [`GameDataBatching::PerTick`](crate::GameDataBatching::PerTick), the
     /// async client needs this call at the end of each tick; the polling

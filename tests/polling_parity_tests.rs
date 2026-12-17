@@ -8331,6 +8331,34 @@ fn a_flushing_close_reframes_a_pending_batch_for_the_room_of_the_close() {
     assert_eq!(client.stats().game_data_sent, 3);
 }
 
+/// `flush_game_data()` refuses with `NotConnected` after the connection
+/// ended on both drivers, also when no message is held.
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test(start_paused = true)]
+async fn a_flush_after_the_connection_ends_is_not_connected() {
+    let (mut polling, _mock) = polling_codec_room_with(
+        batching_config(signal_fish_client::GameDataBatching::PerTick),
+        PollingClientOptions::default(),
+    );
+    assert!(polling.flush_game_data().is_ok());
+    polling.close();
+    assert!(matches!(
+        polling.flush_game_data(),
+        Err(SignalFishError::NotConnected)
+    ));
+
+    let (mut client, _events, _mock) = async_codec_room(batching_config(
+        signal_fish_client::GameDataBatching::PerTick,
+    ))
+    .await;
+    assert!(client.flush_game_data().is_ok());
+    client.shutdown().await;
+    assert!(matches!(
+        client.flush_game_data(),
+        Err(SignalFishError::NotConnected)
+    ));
+}
+
 /// A graceful async `shutdown()` sends the held batch before the close, as
 /// a flushing `close()` of the polling client does: the application did
 /// not call `flush_game_data()` for its last tick.

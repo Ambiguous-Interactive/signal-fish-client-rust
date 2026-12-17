@@ -1943,17 +1943,20 @@ impl SignalFishClient {
     /// With [`GameDataBatching::PerTick`](crate::GameDataBatching::PerTick),
     /// call it at the end of each tick: this client has no tick of its own.
     /// The flush request is queued behind the sends before it and flushes
-    /// exactly those, so it never reorders anything. It returns `Ok(())`
-    /// without queuing anything when no send that batching may hold was
-    /// queued since the last flush request (batching off included).
+    /// exactly those, so it never reorders anything. On a connected client,
+    /// it returns `Ok(())` without queuing anything when no send that
+    /// batching may hold was queued since the last flush request (batching
+    /// off included).
     ///
     /// # Errors
     ///
     /// [`SignalFishError::SendBufferFull`] when the command queue is full
     /// (the held messages then wait for the next flush trigger), or
-    /// [`SignalFishError::NotConnected`] after the transport loop ended.
+    /// [`SignalFishError::NotConnected`] when the client is not connected
+    /// (the connection ended), also when no message is held.
     pub fn flush_game_data(&mut self) -> Result<()> {
         let mut core = lock_core(&self.state);
+        core.ensure_connected()?;
         if !core.wants_game_data_flush() {
             return Ok(());
         }

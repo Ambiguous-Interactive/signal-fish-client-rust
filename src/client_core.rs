@@ -915,7 +915,9 @@ impl ClientCore {
         self.snapshot.room_code.as_deref()
     }
 
-    pub(crate) fn validate(&self, operation: &ClientOperation) -> crate::error::Result<()> {
+    /// Refuse an outbound command when the connection ended, or when a send
+    /// failure stopped admission until it ends.
+    pub(crate) fn ensure_connected(&self) -> crate::error::Result<()> {
         #[cfg(feature = "tokio-runtime")]
         if self.admission_frozen {
             return Err(crate::SignalFishError::NotConnected);
@@ -923,6 +925,11 @@ impl ClientCore {
         if !self.is_connected() {
             return Err(crate::SignalFishError::NotConnected);
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, operation: &ClientOperation) -> crate::error::Result<()> {
+        self.ensure_connected()?;
         if matches!(
             operation,
             ClientOperation::JoinRoom(_)

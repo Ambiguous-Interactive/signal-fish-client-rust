@@ -673,15 +673,19 @@ impl<T: Transport> SignalFishPollingClient<T> {
     /// gets there. Every `poll` already flushes a
     /// [`GameDataBatching::PerTick`](crate::GameDataBatching::PerTick)
     /// batch; with a [`Window`](crate::GameDataBatching::Window), this sends
-    /// the held messages without waiting for the window. It returns `Ok(())`
-    /// without queuing anything when no send that batching may hold was
-    /// queued since the last flush request (batching off included).
+    /// the held messages without waiting for the window. On a connected
+    /// client, it returns `Ok(())` without queuing anything when no send
+    /// that batching may hold was queued since the last flush request
+    /// (batching off included).
     ///
     /// # Errors
     ///
     /// [`SignalFishError::SendBufferFull`] when the command queue is full,
-    /// or [`SignalFishError::NotConnected`] after the connection ended.
+    /// or [`SignalFishError::NotConnected`] when the client is not connected
+    /// (the connection ended, or `close()` was called), also when no
+    /// message is held.
     pub fn flush_game_data(&mut self) -> Result<()> {
+        self.core.ensure_connected()?;
         if !self.core.wants_game_data_flush() {
             return Ok(());
         }
