@@ -192,7 +192,9 @@ jobs:
 
   # ──────────────────────────────────────────────────────────────
   # Pinned server compatibility E2E — generation-less 0.4, Server 0.9 mesh,
-  # reconnect and liveness behavior, and required token-binding security cases.
+  # reconnect and liveness behavior, required token-binding security cases,
+  # and Server 0.16.3 compact game-data frames and codecs (the first release
+  # with them; each test turns on both server switches).
   # ──────────────────────────────────────────────────────────────
   server-mesh-e2e:
     name: Server compatibility E2E (${{ matrix.server_version }})
@@ -248,6 +250,12 @@ jobs:
           - server_version: "0.4.0"
             server_sha256: "971410b9503dd2f0c9f69c8a0a97e043e3979c79bf3d305e2ad03e21da8584e9"
             test_name: e2e_server_040_generationless_mesh_signal
+          - server_version: "0.16.3"
+            server_sha256: "4c1b3c530188a75618e9f98ebbaa7a328fb4a7fc835e014c57e72ebb9fec088f"
+            test_name: e2e_server_0163_compact_game_data_mixed_room
+          - server_version: "0.16.3"
+            server_sha256: "4c1b3c530188a75618e9f98ebbaa7a328fb4a7fc835e014c57e72ebb9fec088f"
+            test_name: e2e_server_0163_game_data_codecs_reset_and_batch
     env:
       SERVER_VERSION: ${{ matrix.server_version }}
       SERVER_SHA256: ${{ matrix.server_sha256 }}
@@ -262,9 +270,9 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2.9.2
         with:
-          # All 15 cells compile byte-identical inputs and already share the
+          # All 17 cells compile byte-identical inputs and already share the
           # job-id-keyed restore scope; saving from every cell would upload
-          # 15 near-identical archives. Only the first cell saves.
+          # 17 near-identical archives. Only the first cell saves.
           save-if: ${{ strategy.job-index == 0 }}
       - name: Download pinned Signal Fish server
         run: |

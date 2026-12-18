@@ -1797,7 +1797,7 @@ mod workflow_cache_and_download_hardening {
         );
     }
 
-    /// The 15 e2e cells compile byte-identical inputs inside one job, so
+    /// The 17 e2e cells compile byte-identical inputs inside one job, so
     /// rust-cache already shares a job-id-keyed restore scope across the
     /// matrix; saving from every cell would only upload near-identical
     /// archives. The rust-cache step inside each such shared-scope job must
@@ -2448,6 +2448,16 @@ mod ci_workflow_policy {
                 "0.4.0",
                 "e2e_server_040_generationless_mesh_signal",
             ),
+            (
+                "signal-fish-server-v0.16.3-x86_64-unknown-linux-gnu.tar.gz",
+                "0.16.3",
+                "e2e_server_0163_compact_game_data_mixed_room",
+            ),
+            (
+                "signal-fish-server-v0.16.3-x86_64-unknown-linux-gnu.tar.gz",
+                "0.16.3",
+                "e2e_server_0163_game_data_codecs_reset_and_batch",
+            ),
         ];
         for &(asset, version, test_name) in &pinned_seams {
             let digest = release_artifacts[asset]
@@ -2478,7 +2488,10 @@ mod ci_workflow_policy {
                 .unwrap_or_else(|| panic!("{asset} release digest must be a string"));
             let constant = match version {
                 "0.4.0" => "SERVER_SHA256_040",
-                _ => "SERVER_SHA256_091",
+                "0.9.1" => "SERVER_SHA256_091",
+                // The Godot web lane runs no compact-frame or codec server.
+                "0.16.3" => continue,
+                other => panic!("pin the Godot web digest of server {other}"),
             };
             assert!(
                 godot_web.contains(&format!("{constant}: \"{digest}\"")),

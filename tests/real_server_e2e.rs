@@ -27,6 +27,8 @@
 //! the server accepts any app id unless `require_websocket_auth` is on).
 
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 #[cfg(all(feature = "tls", feature = "token-binding"))]
@@ -36,7 +38,8 @@ use rustls::pki_types::pem::PemObject as _;
 #[cfg(all(feature = "tls", feature = "token-binding"))]
 use sha2::{Digest as _, Sha256};
 use signal_fish_client::protocol::{
-    ConnectionInfo, DeliveryClass, DeliveryGapReason, GameDataEncoding, RelayTransport,
+    ConnectionInfo, DeliveryClass, DeliveryGapReason, GameDataEncoding, PlayerId, PlayerInfo,
+    ProtocolInfoPayload, RelayTransport, COMPACT_GAME_DATA_CAPABILITY, GAME_DATA_CODECS_CAPABILITY,
 };
 #[cfg(all(feature = "tls", feature = "token-binding", feature = "polling-client"))]
 use signal_fish_client::SignalFishPollingClient;
@@ -44,7 +47,8 @@ use signal_fish_client::SignalFishPollingClient;
 use signal_fish_client::TokenBindingFailure;
 use signal_fish_client::{
     ErrorCode, GameDataDelivery, JoinRoomParams, SignalFishClient, SignalFishConfig,
-    SignalFishError, SignalFishEvent, SpectatorStateChangeReason, WebSocketTransport,
+    SignalFishError, SignalFishEvent, SpectatorStateChangeReason, Transport, TransportCloseInfo,
+    TransportDiagnostics, TransportFrame, WebSocketTransport,
 };
 #[cfg(all(feature = "tls", feature = "token-binding"))]
 use signal_fish_client::{TokenBindingMode, TokenBindingStatus, WebSocketConnectOptions};
@@ -570,6 +574,468 @@ async fn recv_next_event(
         Ok(None) => panic!("event stream ended while waiting for {what}"),
         Err(_) => panic!("timed out waiting for {what}"),
     }
+}
+
+// ── Compact frames and codecs (Server 0.16.3) ───────────────────────
+
+/// The server switches of compact frames (server #2049) and game-data
+/// codecs (server #2057). Both are off by default in Server 0.16.3, and
+/// codecs need compact frames.
+const COMPACT_AND_CODECS_ON: [(&str, &str); 2] = [
+    ("SIGNAL_FISH__PROTOCOL__ENABLE_COMPACT_GAME_DATA", "true"),
+    ("SIGNAL_FISH__PROTOCOL__ENABLE_GAME_DATA_CODECS", "true"),
+];
+
+/// Compact header `enc` and `class` bits, and the codec ids (server
+/// `docs/protocol.md`, "Compact game data" and "Game-data codecs").
+const ENC_JSON: u8 = 0b00;
+const ENC_MESSAGE_PACK: u8 = 0b01;
+const CLASS_RELIABLE: u8 = 0b00;
+const CLASS_LATEST: u8 = 0b01;
+const CLASS_VOLATILE: u8 = 0b10;
+#[cfg(feature = "game-data-codecs")]
+const CODEC_ZSTD: u8 = 0;
+#[cfg(feature = "game-data-codecs")]
+const CODEC_ZSTD_STREAM: u8 = 1;
+
+/// The binary frames that one client's transport moved, in order.
+#[derive(Clone, Default)]
+struct FrameLog {
+    /// Frames that the transport took from the client.
+    sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Frames that the transport read from the server.
+    received: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl FrameLog {
+    fn sent(&self) -> Vec<Vec<u8>> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    fn received(&self) -> Vec<Vec<u8>> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+/// A `WebSocketTransport` that copies each binary frame into a
+/// [`FrameLog`], so that a test can read the compact header and the codec
+/// section that crossed the wire.
+struct RecordingTransport {
+    inner: WebSocketTransport,
+    log: FrameLog,
+}
+
+impl Transport for RecordingTransport {
+    fn begin_poll_cycle(&mut self) {
+        Transport::begin_poll_cycle(&mut self.inner);
+    }
+
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        frame: &mut Option<TransportFrame>,
+    ) -> Poll<Result<(), SignalFishError>> {
+        let binary = match frame.as_ref() {
+            Some(TransportFrame::Binary(bytes)) => Some(bytes.clone()),
+            _ => None,
+        };
+        let polled = Transport::poll_send(&mut self.inner, cx, frame);
+        // The transport owns a frame once it takes it from the slot.
+        if frame.is_none() {
+            if let Some(bytes) = binary {
+                self.log.sent.lock().unwrap().push(bytes);
+            }
+        }
+        polled
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<TransportFrame, SignalFishError>>> {
+        let polled = Transport::poll_recv(&mut self.inner, cx);
+        if let Poll::Ready(Some(Ok(TransportFrame::Binary(bytes)))) = &polled {
+            self.log.received.lock().unwrap().push(bytes.clone());
+        }
+        polled
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SignalFishError>> {
+        Transport::poll_close(&mut self.inner, cx)
+    }
+
+    fn abort(&mut self) {
+        Transport::abort(&mut self.inner);
+    }
+
+    fn is_ready(&self) -> bool {
+        Transport::is_ready(&self.inner)
+    }
+
+    fn close_info(&self) -> Option<TransportCloseInfo> {
+        Transport::close_info(&self.inner)
+    }
+
+    fn diagnostics(&self) -> TransportDiagnostics {
+        Transport::diagnostics(&self.inner)
+    }
+
+    fn max_frame_hint(&self) -> Option<usize> {
+        Transport::max_frame_hint(&self.inner)
+    }
+
+    fn set_compact_game_data(&mut self, enabled: bool) {
+        Transport::set_compact_game_data(&mut self.inner, enabled);
+    }
+}
+
+/// The codec section of a compact frame: `codec(3) reset(1) batch(1)
+/// reserved(3)`, then a `basis` varint on a reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodecSection {
+    codec: u8,
+    reset: bool,
+    batch: bool,
+    basis: Option<u32>,
+}
+
+/// A compact room-broadcast frame. This test reads the bytes itself, with
+/// the layout of the server's `docs/protocol.md`, so that it does not trust
+/// the client's own codec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactBroadcast {
+    enc: u8,
+    class: u8,
+    /// `sender_index` and `seq`, on server-to-client frames only.
+    stamp: Option<(u32, u64)>,
+    key: Option<u32>,
+    codec: Option<CodecSection>,
+    body: Vec<u8>,
+}
+
+fn read_varint(frame: &[u8], at: &mut usize) -> u64 {
+    let mut value = 0_u64;
+    for shift in (0..64).step_by(7) {
+        let byte = frame[*at];
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return value;
+        }
+    }
+    panic!("a compact varint is at most 10 bytes");
+}
+
+fn read_u32_varint(frame: &[u8], at: &mut usize) -> u32 {
+    u32::try_from(read_varint(frame, at)).expect("a u32 varint")
+}
+
+/// Read a compact broadcast frame. Server-to-client frames carry
+/// `sender_index` and `seq` after the header byte; client frames do not.
+fn parse_compact_broadcast(frame: &[u8], from_server: bool) -> CompactBroadcast {
+    let header = frame[0];
+    assert_eq!(
+        (header >> 4) & 0b111,
+        0,
+        "expected a compact room broadcast, got header {header:#04x}"
+    );
+    let mut at = 1;
+    let stamp = if from_server {
+        let sender_index = read_u32_varint(frame, &mut at);
+        let seq = read_varint(frame, &mut at);
+        Some((sender_index, seq))
+    } else {
+        None
+    };
+    let class = header & 0b11;
+    let key = (class == CLASS_LATEST).then(|| read_u32_varint(frame, &mut at));
+    let codec = if header & 0x80 == 0 {
+        None
+    } else {
+        let byte = frame[at];
+        at += 1;
+        assert_eq!(byte & 0b111, 0, "the codec byte's reserved bits must be 0");
+        let reset = byte & 0b1_0000 != 0;
+        Some(CodecSection {
+            codec: byte >> 5,
+            reset,
+            batch: byte & 0b1000 != 0,
+            basis: reset.then(|| read_u32_varint(frame, &mut at)),
+        })
+    };
+    CompactBroadcast {
+        enc: (header >> 2) & 0b11,
+        class,
+        stamp,
+        key,
+        codec,
+        body: frame[at..].to_vec(),
+    }
+}
+
+/// The compact header `class` bits and `key` of a delivery.
+fn class_bits(delivery: GameDataDelivery) -> (u8, Option<u32>) {
+    match delivery {
+        GameDataDelivery::Reliable => (CLASS_RELIABLE, None),
+        GameDataDelivery::Latest { key } => (CLASS_LATEST, Some(key)),
+        GameDataDelivery::Volatile => (CLASS_VOLATILE, None),
+    }
+}
+
+/// The `class` and `key` that a compact recipient's event carries for a
+/// delivery: `None` for reliable data.
+fn event_class(delivery: GameDataDelivery) -> (Option<DeliveryClass>, Option<u32>) {
+    match delivery {
+        GameDataDelivery::Reliable => (None, None),
+        GameDataDelivery::Latest { key } => (Some(DeliveryClass::Latest), Some(key)),
+        GameDataDelivery::Volatile => (Some(DeliveryClass::Volatile), None),
+    }
+}
+
+/// A MessagePack `bin 16` value whose body repeats a short pattern mixed
+/// with `tag`: like a game snapshot, it compresses well.
+fn snapshot_payload(tag: u8, len: u16) -> Vec<u8> {
+    let mut payload = vec![0xc5];
+    payload.extend_from_slice(&len.to_be_bytes());
+    payload.extend((0..len).map(|i| (i % 32) as u8 ^ tag));
+    payload
+}
+
+/// A MessagePack-format v3 configuration with compact frames requested.
+fn compact_config() -> SignalFishConfig {
+    let mut config = SignalFishConfig::new(app_id())
+        .enable_v3()
+        .enable_compact_game_data();
+    config.game_data_format = Some(GameDataEncoding::MessagePack);
+    config
+}
+
+/// Connect a client through a [`RecordingTransport`], and drain events
+/// until both `Authenticated` and `ProtocolInfo` arrive.
+async fn connect_recorded(
+    url: &str,
+    config: SignalFishConfig,
+) -> (
+    SignalFishClient,
+    tokio::sync::mpsc::Receiver<SignalFishEvent>,
+    FrameLog,
+    ProtocolInfoPayload,
+) {
+    let inner = WebSocketTransport::connect_with_timeout(url, Duration::from_secs(10))
+        .await
+        .expect("connect to real server");
+    let log = FrameLog::default();
+    let transport = RecordingTransport {
+        inner,
+        log: log.clone(),
+    };
+    let (client, mut events) = SignalFishClient::start(transport, config);
+    let mut authenticated = false;
+    let mut protocol_info = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !authenticated || protocol_info.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Some(SignalFishEvent::Authenticated { .. })) => authenticated = true,
+            Ok(Some(SignalFishEvent::ProtocolInfo(info))) => protocol_info = Some(info),
+            Ok(Some(SignalFishEvent::AuthenticationError { error, error_code })) => {
+                panic!("authentication failed: {error} ({error_code:?})")
+            }
+            Ok(Some(event)) if is_failure(&event) => {
+                panic!("unexpected {event:?} before Authenticated and ProtocolInfo")
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("event stream ended before Authenticated and ProtocolInfo"),
+            Err(_) => panic!("timed out waiting for Authenticated and ProtocolInfo"),
+        }
+    }
+    (client, events, log, protocol_info.unwrap())
+}
+
+/// Join a room (by code when given) and return its code, the local player
+/// id, and the `current_players` snapshot.
+async fn join_and_wait(
+    client: &mut SignalFishClient,
+    events: &mut tokio::sync::mpsc::Receiver<SignalFishEvent>,
+    game: &str,
+    name: &str,
+    room_code: Option<&str>,
+) -> (String, PlayerId, Vec<PlayerInfo>) {
+    let mut params = JoinRoomParams::new(game, name);
+    if let Some(code) = room_code {
+        params = params.with_room_code(code);
+    }
+    client.join_room(params).expect("queue JoinRoom");
+    let what = format!("{name} RoomJoined");
+    let joined = wait_for_event(events, &what, Duration::from_secs(5), |event| {
+        assert!(!is_failure(event), "{what}: unexpected {event:?}");
+        matches!(event, SignalFishEvent::RoomJoined { .. })
+    })
+    .await;
+    let SignalFishEvent::RoomJoined {
+        room_code,
+        player_id,
+        current_players,
+        ..
+    } = joined
+    else {
+        unreachable!()
+    };
+    (room_code, player_id, current_players)
+}
+
+/// Wait for the `PlayerJoined` of `player`, and return its `PlayerInfo`.
+async fn wait_player_joined(
+    events: &mut tokio::sync::mpsc::Receiver<SignalFishEvent>,
+    what: &str,
+    player: PlayerId,
+) -> PlayerInfo {
+    let joined = wait_for_event(events, what, Duration::from_secs(5), |event| {
+        assert!(!is_failure(event), "{what}: unexpected {event:?}");
+        matches!(event, SignalFishEvent::PlayerJoined { player: info } if info.id == player)
+    })
+    .await;
+    let SignalFishEvent::PlayerJoined { player } = joined else {
+        unreachable!()
+    };
+    player
+}
+
+fn sender_index_of(players: &[PlayerInfo], player: PlayerId) -> u32 {
+    players
+        .iter()
+        .find(|info| info.id == player)
+        .unwrap_or_else(|| panic!("{player} must be in the snapshot"))
+        .sender_index
+        .unwrap_or_else(|| panic!("a compact snapshot must give {player} a sender_index"))
+}
+
+/// One received game-data message.
+#[derive(Debug)]
+struct Delivery {
+    from: PlayerId,
+    /// The binary payload, or `None` for JSON game data.
+    payload: Option<Vec<u8>>,
+    json: Option<serde_json::Value>,
+    seq: Option<u64>,
+    class: Option<DeliveryClass>,
+    key: Option<u32>,
+}
+
+/// A decode failure, protocol violation, server error, or disconnect: an
+/// event that fails a compact-frame or codec test wherever it shows up.
+fn is_failure(event: &SignalFishEvent) -> bool {
+    matches!(
+        event,
+        SignalFishEvent::DecodeFailed { .. }
+            | SignalFishEvent::ProtocolViolation { .. }
+            | SignalFishEvent::Error { .. }
+            | SignalFishEvent::Disconnected { .. }
+    )
+}
+
+fn is_game_data(event: &SignalFishEvent) -> bool {
+    matches!(
+        event,
+        SignalFishEvent::GameData { .. } | SignalFishEvent::GameDataBinary { .. }
+    )
+}
+
+/// Fail if any game-data message, or a failure event, arrives within
+/// `quiet`: the expected deliveries are all in, so another one is a
+/// surplus. Other events are skipped.
+#[cfg(feature = "game-data-codecs")]
+async fn assert_no_more_game_data(
+    events: &mut tokio::sync::mpsc::Receiver<SignalFishEvent>,
+    who: &str,
+    quiet: Duration,
+) {
+    let end = Instant::now() + quiet;
+    loop {
+        let remaining = end.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Some(event)) if is_game_data(&event) => {
+                panic!("{who}: surplus game data {event:?}")
+            }
+            Ok(Some(event)) if is_failure(&event) => panic!("{who}: unexpected {event:?}"),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("{who}: event stream ended"),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Wait for the next game-data message. Other events are skipped, but a
+/// decode failure, protocol violation, server error, or disconnect fails
+/// the test. Both callers negotiate MessagePack, so binary game data must
+/// carry that label.
+async fn next_delivery(
+    events: &mut tokio::sync::mpsc::Receiver<SignalFishEvent>,
+    what: &str,
+) -> Delivery {
+    let event = wait_for_event(events, what, Duration::from_secs(5), |event| {
+        is_game_data(event) || is_failure(event)
+    })
+    .await;
+    match event {
+        SignalFishEvent::GameDataBinary {
+            from_player,
+            encoding,
+            payload,
+            seq,
+            class,
+            key,
+            ..
+        } => {
+            assert_eq!(encoding, GameDataEncoding::MessagePack, "{what}: encoding");
+            Delivery {
+                from: from_player,
+                payload: Some(payload),
+                json: None,
+                seq,
+                class,
+                key,
+            }
+        }
+        SignalFishEvent::GameData {
+            from_player,
+            data,
+            seq,
+            class,
+            key,
+            ..
+        } => Delivery {
+            from: from_player,
+            payload: None,
+            json: Some(data),
+            seq,
+            class,
+            key,
+        },
+        other => panic!("{what}: expected game data, got {other:?}"),
+    }
+}
+
+/// Fail on any queued decode failure, protocol violation, server error, or
+/// disconnect, and on any undecodable frame.
+fn assert_clean(
+    client: &SignalFishClient,
+    events: &mut tokio::sync::mpsc::Receiver<SignalFishEvent>,
+    who: &str,
+) {
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                SignalFishEvent::DecodeFailed { .. }
+                    | SignalFishEvent::ProtocolViolation { .. }
+                    | SignalFishEvent::Error { .. }
+                    | SignalFishEvent::Disconnected { .. }
+            ),
+            "{who}: unexpected {event:?}"
+        );
+    }
+    assert_eq!(client.stats().messages_undecodable, 0, "{who}");
 }
 
 // ── Tests ───────────────────────────────────────────────────────────
@@ -2334,4 +2800,477 @@ async fn e2e_server_091_authority_handoff_and_latest_delivery() {
 
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// Compact game-data frames in a mixed room against the first release with
+/// the capability, Server 0.16.3 with both switches on (issue #318). Two
+/// compact clients (codecs off, so every frame is plain compact) and one
+/// v3 binary-map client exchange binary data in all three classes and JSON
+/// data. The test reads the compact header bytes on the wire and the
+/// events, so it fails when the server does not echo `compact_game_data`.
+#[tokio::test]
+#[ignore = "requires Signal Fish Server 0.16.3; set SIGNAL_FISH_SERVER_BIN"]
+async fn e2e_server_0163_compact_game_data_mixed_room() {
+    let Some((_guard, url)) = spawn_server(&COMPACT_AND_CODECS_ON).await else {
+        eprintln!("skipping: SIGNAL_FISH_SERVER_BIN not set");
+        return;
+    };
+    const GAME: &str = "e2e-compact-mixed";
+
+    // ── Negotiation: two compact clients and one v3 binary-map client ──
+    let (mut a, mut a_events, a_log, a_info) =
+        connect_recorded(&url, compact_config().disable_game_data_codecs()).await;
+    let (mut b, mut b_events, b_log, _) =
+        connect_recorded(&url, compact_config().disable_game_data_codecs()).await;
+    // Compact frames are the v3 default (#327), so the legacy client opts out.
+    let mut legacy_config = SignalFishConfig::new(app_id())
+        .enable_v3()
+        .disable_compact_game_data();
+    legacy_config.game_data_format = Some(GameDataEncoding::MessagePack);
+    let (mut l, mut l_events, _, l_info) = connect_recorded(&url, legacy_config).await;
+
+    assert!(
+        a_info
+            .capabilities
+            .iter()
+            .any(|token| token == COMPACT_GAME_DATA_CAPABILITY),
+        "the server must echo compact_game_data; got {:?}",
+        a_info.capabilities
+    );
+    assert!(
+        !a_info
+            .capabilities
+            .iter()
+            .any(|token| token == GAME_DATA_CODECS_CAPABILITY),
+        "a client with codecs off must not get game_data_codecs"
+    );
+    assert!(a.snapshot().compact_game_data);
+    assert!(b.snapshot().compact_game_data);
+    assert!(
+        !l_info
+            .capabilities
+            .iter()
+            .any(|token| token == COMPACT_GAME_DATA_CAPABILITY),
+        "a client that did not request compact frames must not get them"
+    );
+    assert!(!l.snapshot().compact_game_data);
+
+    // ── Room: compact recipients get sender indexes, others do not ────
+    let (room_code, player_a, _) = join_and_wait(&mut a, &mut a_events, GAME, "a", None).await;
+    let (_, player_b, b_players) =
+        join_and_wait(&mut b, &mut b_events, GAME, "b", Some(&room_code)).await;
+    let index_a = sender_index_of(&b_players, player_a);
+    wait_player_joined(&mut a_events, "A PlayerJoined(B)", player_b).await;
+    let (_, player_l, l_players) =
+        join_and_wait(&mut l, &mut l_events, GAME, "l", Some(&room_code)).await;
+    assert!(
+        l_players.iter().all(|info| info.sender_index.is_none()),
+        "a non-compact recipient never gets sender_index; got {l_players:?}"
+    );
+    wait_player_joined(&mut a_events, "A PlayerJoined(L)", player_l).await;
+    let index_l = wait_player_joined(&mut b_events, "B PlayerJoined(L)", player_l)
+        .await
+        .sender_index
+        .expect("a compact recipient gets the joiner's sender_index");
+
+    // ── A sends binary data in all three classes, then JSON ───────────
+    let sends = [
+        (GameDataDelivery::Reliable, snapshot_payload(1, 40)),
+        (GameDataDelivery::Latest { key: 7 }, snapshot_payload(2, 40)),
+        (GameDataDelivery::Volatile, snapshot_payload(3, 40)),
+    ];
+    let mut a_seq = None;
+    for (delivery, payload) in &sends {
+        a.send_binary_game_data_with_delivery(payload.clone(), *delivery)
+            .expect("queue compact binary game data");
+
+        let got = next_delivery(&mut b_events, "B binary game data from A").await;
+        assert_eq!(got.from, player_a);
+        assert_eq!(got.payload.as_ref(), Some(payload), "exact payload to B");
+        assert_eq!(
+            (got.class, got.key),
+            event_class(*delivery),
+            "B keeps class and key"
+        );
+        let seq = got.seq.expect("a compact frame carries seq");
+        if let Some(previous) = a_seq {
+            assert_eq!(seq, previous + 1, "A's seq stays continuous");
+        }
+        a_seq = Some(seq);
+
+        // A v3 binary-map recipient gets every class as reliable.
+        let got = next_delivery(&mut l_events, "L binary game data from A").await;
+        assert_eq!(got.from, player_a);
+        assert_eq!(got.payload.as_ref(), Some(payload), "exact payload to L");
+        assert_eq!(got.class, None);
+    }
+    let json = serde_json::json!({"tick": 4, "pos": [15, -20]});
+    a.send_game_data(json.clone())
+        .expect("queue JSON game data");
+    for (events, who) in [(&mut b_events, "B"), (&mut l_events, "L")] {
+        let got = next_delivery(events, &format!("{who} JSON game data from A")).await;
+        assert_eq!(got.from, player_a);
+        assert_eq!(got.json.as_ref(), Some(&json), "exact JSON to {who}");
+        assert_eq!(got.seq, a_seq.map(|seq| seq + 1), "{who} sees A's next seq");
+    }
+
+    // ── The binary-map client sends; compact clients get compact frames
+    let from_l = snapshot_payload(4, 40);
+    l.send_binary_game_data(from_l.clone())
+        .expect("queue binary-map game data");
+    let mut l_seq = None;
+    for (events, who) in [(&mut a_events, "A"), (&mut b_events, "B")] {
+        let got = next_delivery(events, &format!("{who} binary game data from L")).await;
+        assert_eq!(got.from, player_l);
+        assert_eq!(
+            got.payload.as_ref(),
+            Some(&from_l),
+            "exact payload to {who}"
+        );
+        assert_eq!(got.class, None);
+        let seq = got.seq.expect("a frame from L carries seq");
+        assert_eq!(
+            *l_seq.get_or_insert(seq),
+            seq,
+            "one seq for every recipient"
+        );
+    }
+
+    // ── The wire: A sent plain compact frames, B read compact frames ──
+    let sent = a_log.sent();
+    assert_eq!(sent.len(), sends.len(), "A sends one frame per binary send");
+    for (frame, (delivery, payload)) in sent.iter().zip(&sends) {
+        let (class, key) = class_bits(*delivery);
+        assert_eq!(
+            parse_compact_broadcast(frame, false),
+            CompactBroadcast {
+                enc: ENC_MESSAGE_PACK,
+                class,
+                stamp: None,
+                key,
+                codec: None,
+                body: payload.clone(),
+            },
+            "A's {delivery:?} frame"
+        );
+    }
+    let received: Vec<_> = b_log
+        .received()
+        .iter()
+        .map(|frame| parse_compact_broadcast(frame, true))
+        .collect();
+    assert_eq!(received.len(), 5, "B reads one compact frame per message");
+    let first_seq = a_seq.unwrap() - 2;
+    for (i, (frame, (delivery, payload))) in received.iter().zip(&sends).enumerate() {
+        let (class, key) = class_bits(*delivery);
+        assert_eq!(
+            frame,
+            &CompactBroadcast {
+                enc: ENC_MESSAGE_PACK,
+                class,
+                stamp: Some((index_a, first_seq + i as u64)),
+                key,
+                codec: None,
+                body: payload.clone(),
+            },
+            "B's {delivery:?} frame from A"
+        );
+    }
+    // A text `GameData` reaches a compact recipient as an `enc=json` frame.
+    let json_frame = &received[3];
+    assert_eq!(
+        (
+            json_frame.enc,
+            json_frame.class,
+            json_frame.stamp,
+            json_frame.codec
+        ),
+        (
+            ENC_JSON,
+            CLASS_RELIABLE,
+            Some((index_a, first_seq + 3)),
+            None
+        )
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json_frame.body).unwrap(),
+        json
+    );
+    assert_eq!(
+        received[4],
+        CompactBroadcast {
+            enc: ENC_MESSAGE_PACK,
+            class: CLASS_RELIABLE,
+            stamp: Some((index_l, l_seq.unwrap())),
+            key: None,
+            codec: None,
+            body: from_l.clone(),
+        },
+        "B's frame from L"
+    );
+
+    assert_clean(&a, &mut a_events, "A");
+    assert_clean(&b, &mut b_events, "B");
+    assert_clean(&l, &mut l_events, "L");
+    println!(
+        "COMPACT DATA: A sent {} B in {} compact frames for {} B of payload",
+        sent.iter().map(Vec::len).sum::<usize>(),
+        sent.len(),
+        sends
+            .iter()
+            .map(|(_, payload)| payload.len())
+            .sum::<usize>(),
+    );
+    a.shutdown().await;
+    b.shutdown().await;
+    l.shutdown().await;
+}
+
+/// Game-data codecs against the first release with the capability, Server
+/// 0.16.3 with both switches on (issue #319). Two codec clients negotiate
+/// `zstd` and `zstd_stream`; reliable data uses the stream, `latest` and
+/// `volatile` data use `zstd`, a late joiner makes the sender reset its
+/// stream with the joiner's index as the basis, and a per-tick batch goes
+/// as one frame that the receivers split into messages. The test reads the
+/// codec section on the wire and the events, so it fails when the server
+/// does not echo `game_data_codecs`.
+#[cfg(feature = "game-data-codecs")]
+#[tokio::test]
+#[ignore = "requires Signal Fish Server 0.16.3; set SIGNAL_FISH_SERVER_BIN"]
+async fn e2e_server_0163_game_data_codecs_reset_and_batch() {
+    let Some((_guard, url)) = spawn_server(&COMPACT_AND_CODECS_ON).await else {
+        eprintln!("skipping: SIGNAL_FISH_SERVER_BIN not set");
+        return;
+    };
+    const GAME: &str = "e2e-codecs";
+    const SNAPSHOT_LEN: u16 = 657;
+    let stream = |reset: bool, batch: bool, basis: Option<u32>| CodecSection {
+        codec: CODEC_ZSTD_STREAM,
+        reset,
+        batch,
+        basis,
+    };
+
+    // ── Negotiation: both codecs accepted ─────────────────────────────
+    let (mut a, mut a_events, a_log, a_info) = connect_recorded(&url, compact_config()).await;
+    let (mut b, mut b_events, b_log, _) = connect_recorded(
+        &url,
+        compact_config().with_game_data_batching(signal_fish_client::GameDataBatching::PerTick),
+    )
+    .await;
+    for token in [COMPACT_GAME_DATA_CAPABILITY, GAME_DATA_CODECS_CAPABILITY] {
+        assert!(
+            a_info.capabilities.iter().any(|echoed| echoed == token),
+            "the server must echo {token}; got {:?}",
+            a_info.capabilities
+        );
+    }
+    let accepted = a_info
+        .game_data_codecs
+        .expect("ProtocolInfo lists the accepted codecs");
+    assert!(accepted.contains_id(CODEC_ZSTD) && accepted.contains_id(CODEC_ZSTD_STREAM));
+    for client in [&a, &b] {
+        let snapshot = client.snapshot();
+        assert!(snapshot.compact_game_data);
+        assert!(
+            snapshot.game_data_codecs.contains_id(CODEC_ZSTD)
+                && snapshot.game_data_codecs.contains_id(CODEC_ZSTD_STREAM),
+            "both codecs must be negotiated; got {:?}",
+            snapshot.game_data_codecs
+        );
+    }
+
+    // ── Room: members announce their codecs and format ────────────────
+    let (room_code, player_a, _) = join_and_wait(&mut a, &mut a_events, GAME, "a", None).await;
+    let (_, player_b, b_players) =
+        join_and_wait(&mut b, &mut b_events, GAME, "b", Some(&room_code)).await;
+    let index_a = sender_index_of(&b_players, player_a);
+    let b_info = wait_player_joined(&mut a_events, "A PlayerJoined(B)", player_b).await;
+    let index_b = b_info.sender_index.expect("B's sender_index");
+    assert!(b_info
+        .game_data_codecs
+        .is_some_and(|codecs| codecs.contains_id(CODEC_ZSTD_STREAM)));
+    assert_eq!(b_info.game_data_format, Some(GameDataEncoding::MessagePack));
+
+    // ── Reliable data: one reset, then stream frames ──────────────────
+    let mut a_payloads = Vec::new();
+    let mut a_seqs = Vec::new();
+    for tag in 0..4 {
+        let payload = snapshot_payload(tag, SNAPSHOT_LEN);
+        a.send_binary_game_data(payload.clone())
+            .expect("queue reliable binary game data");
+        let got = next_delivery(&mut b_events, "B reliable data from A").await;
+        assert_eq!(got.from, player_a);
+        assert_eq!(got.payload.as_ref(), Some(&payload), "exact payload to B");
+        assert_eq!(got.class, None);
+        a_seqs.push(got.seq.expect("seq"));
+        a_payloads.push(payload);
+    }
+    assert!(
+        a_seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "A's seq stays continuous: {a_seqs:?}"
+    );
+    let sent: Vec<_> = a_log
+        .sent()
+        .iter()
+        .map(|frame| parse_compact_broadcast(frame, false))
+        .collect();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(
+        sent[0].codec,
+        Some(stream(true, false, Some(index_b))),
+        "A's first stream frame resets with the newest index as its basis"
+    );
+    for frame in &sent[1..] {
+        assert_eq!(frame.codec, Some(stream(false, false, None)));
+    }
+    let stream_bytes: usize = a_log.sent().iter().map(Vec::len).sum();
+    let plain_bytes: usize = a_payloads.iter().map(Vec::len).sum();
+    assert!(
+        stream_bytes * 4 < plain_bytes,
+        "zstd_stream must shrink the snapshots: {stream_bytes} B on the wire for {plain_bytes} B"
+    );
+    // The server relays the codec section and body unchanged.
+    let relayed: Vec<_> = b_log
+        .received()
+        .iter()
+        .map(|frame| parse_compact_broadcast(frame, true))
+        .collect();
+    assert_eq!(relayed.len(), 4);
+    for ((relayed, sent), seq) in relayed.iter().zip(&sent).zip(&a_seqs) {
+        assert_eq!(relayed.stamp, Some((index_a, *seq)));
+        assert_eq!(relayed.codec, sent.codec);
+        assert_eq!(relayed.body, sent.body);
+    }
+
+    // ── latest and volatile data: stateless zstd ──────────────────────
+    let classed = [
+        (GameDataDelivery::Latest { key: 7 }, 10_u8),
+        (GameDataDelivery::Volatile, 11_u8),
+    ];
+    for (delivery, tag) in classed {
+        let payload = snapshot_payload(tag, SNAPSHOT_LEN);
+        a.send_binary_game_data_with_delivery(payload.clone(), delivery)
+            .expect("queue classed binary game data");
+        let got = next_delivery(&mut b_events, "B classed data from A").await;
+        assert_eq!(got.payload.as_ref(), Some(&payload), "exact payload to B");
+        assert_eq!((got.class, got.key), event_class(delivery));
+        let frame = parse_compact_broadcast(a_log.sent().last().unwrap(), false);
+        assert_eq!((frame.class, frame.key), class_bits(delivery));
+        assert_eq!(
+            frame.codec,
+            Some(CodecSection {
+                codec: CODEC_ZSTD,
+                reset: false,
+                batch: false,
+                basis: None,
+            }),
+            "{delivery:?} uses zstd, never the stream"
+        );
+        assert!(
+            frame.body.len() < payload.len(),
+            "zstd must shrink {delivery:?}"
+        );
+    }
+
+    // ── A late joiner: the next stream frame resets with its index ────
+    let (mut c, mut c_events, c_log, _) = connect_recorded(&url, compact_config()).await;
+    let (_, player_c, c_players) =
+        join_and_wait(&mut c, &mut c_events, GAME, "c", Some(&room_code)).await;
+    let index_c = sender_index_of(&c_players, player_c);
+    assert!(
+        index_c > index_b,
+        "a new incarnation takes a new, higher index"
+    );
+    wait_player_joined(&mut a_events, "A PlayerJoined(C)", player_c).await;
+    wait_player_joined(&mut b_events, "B PlayerJoined(C)", player_c).await;
+
+    let payload = snapshot_payload(20, SNAPSHOT_LEN);
+    a.send_binary_game_data(payload.clone())
+        .expect("queue reliable binary game data after the join");
+    for (events, who) in [(&mut b_events, "B"), (&mut c_events, "C")] {
+        let got = next_delivery(events, &format!("{who} data from A after the join")).await;
+        assert_eq!(got.from, player_a);
+        assert_eq!(
+            got.payload.as_ref(),
+            Some(&payload),
+            "exact payload to {who}"
+        );
+    }
+    let frame = parse_compact_broadcast(a_log.sent().last().unwrap(), false);
+    assert_eq!(
+        frame.codec,
+        Some(stream(true, false, Some(index_c))),
+        "the join resets A's stream with C's index as the basis"
+    );
+    let c_frame = parse_compact_broadcast(c_log.received().last().unwrap(), true);
+    assert_eq!(c_frame.stamp.map(|(index, _)| index), Some(index_a));
+    assert_eq!(c_frame.codec, frame.codec, "C gets A's reset frame");
+
+    // ── A per-tick batch from B: one frame, three messages ────────────
+    let batch: Vec<_> = (30..33)
+        .map(|tag| snapshot_payload(tag, SNAPSHOT_LEN))
+        .collect();
+    for payload in &batch {
+        b.send_binary_game_data(payload.clone())
+            .expect("hold binary game data in the batch");
+    }
+    // Per-tick batching holds the messages until the flush.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(b_log.sent().is_empty(), "B sent before the flush");
+    b.flush_game_data().expect("flush the batch");
+    let mut batch_seqs = Vec::new();
+    for (events, who) in [(&mut a_events, "A"), (&mut c_events, "C")] {
+        let mut batch_seq = None;
+        for (i, payload) in batch.iter().enumerate() {
+            let got = next_delivery(events, &format!("{who} batch message {i} from B")).await;
+            assert_eq!(got.from, player_b);
+            assert_eq!(got.payload.as_ref(), Some(payload), "{who} message {i}");
+            let seq = got.seq.expect("seq");
+            assert_eq!(*batch_seq.get_or_insert(seq), seq, "one batch, one seq");
+        }
+        batch_seqs.push(batch_seq);
+    }
+    // One quiet period for both recipients: a surplus delivery to either fails.
+    tokio::join!(
+        assert_no_more_game_data(
+            &mut a_events,
+            "A after B's batch",
+            Duration::from_millis(500)
+        ),
+        assert_no_more_game_data(
+            &mut c_events,
+            "C after B's batch",
+            Duration::from_millis(500)
+        ),
+    );
+    // Each recipient's events carry the server's stamp on the batch frame.
+    for ((log, who), batch_seq) in [(&a_log, "A"), (&c_log, "C")].into_iter().zip(batch_seqs) {
+        let received = log.received();
+        let frame = parse_compact_broadcast(received.last().expect("the batch frame"), true);
+        assert_eq!(
+            frame.stamp,
+            batch_seq.map(|seq| (index_b, seq)),
+            "{who}'s batch events carry the frame's stamp"
+        );
+    }
+    let b_sent = b_log.sent();
+    assert_eq!(b_sent.len(), 1, "the batch is one frame");
+    assert_eq!(
+        parse_compact_broadcast(&b_sent[0], false).codec,
+        Some(stream(true, true, Some(index_c))),
+        "B's first stream frame is a reset, and it carries the batch bit"
+    );
+    assert_eq!(b.stats().game_data_sent, 3, "a batch counts each message");
+
+    assert_clean(&a, &mut a_events, "A");
+    assert_clean(&b, &mut b_events, "B");
+    assert_clean(&c, &mut c_events, "C");
+    println!(
+        "CODEC DATA: {} reliable snapshots: {stream_bytes} B of zstd_stream frames for {plain_bytes} B of payload",
+        a_payloads.len()
+    );
+    a.shutdown().await;
+    b.shutdown().await;
+    c.shutdown().await;
 }
