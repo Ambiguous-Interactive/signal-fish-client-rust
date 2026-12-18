@@ -186,6 +186,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Under `ProtocolViolationPolicy::Observe`, a `DeliveryReport` that delivery
   accountability refuses no longer starts a `zstd_stream` recovery. Only an
   accepted report records gaps, as in the C# SDK.
+- A `DeliveryReport` that reaches the 1,024 pending-gap bound is no longer
+  refused when it completes the tail of a departed sender: the client counts
+  the ranges left after that sender retires, so a valid report keeps the
+  connection. A report that leaves more than the bound is still refused, with
+  no state change.
 - Under `ProtocolViolationPolicy::Observe`, a `PlayerJoined`,
   `PlayerReconnected` or `PlayerLeft` that delivery accountability refuses no
   longer changes the compact sender-index table or the game-data codec state.
