@@ -708,8 +708,15 @@ impl EventAccumulator {
 }
 
 pub fn prepare_and_warm(spec: WorkloadSpec) -> Result<WorkloadFixture, String> {
+    // A v3 configuration requests compact frames by default (client issue
+    // #327), and game-data codecs with them only in a build with the
+    // `game-data-codecs` feature. The fixture echoes neither. The codec
+    // request would only make the Authenticate bytes, and so every digest,
+    // depend on the build: `perf-smoke` builds the core without the feature,
+    // and the workspace test build with it. So the lab turns codecs off.
     let mut config = SignalFishConfig::new("perf_lab")
         .enable_v3()
+        .disable_game_data_codecs()
         .with_command_channel_capacity(256);
     // The default sdk_version would embed the crate version in the
     // Authenticate wire bytes and invalidate every pinned protocol-ledger

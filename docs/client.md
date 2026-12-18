@@ -47,7 +47,7 @@ let config = SignalFishConfig::new("mb_app_abc123");
 | `shutdown_timeout` | `Duration` | `1 second` | Deadline for async shutdown and polling-client close (including optional queued-work flush). A zero timeout aborts immediately. |
 | `protocol_violation_policy` | `ProtocolViolationPolicy` | `Quarantine` | Response to invalid v3 delivery-accountability state: quarantine room data, disconnect, or observe. |
 | `reconnect_policy` | `Option<ReconnectPolicy>` | `None` | Opt the async client into automatic reconnection with backoff (`None` keeps recovery fully manual). See [Automatic reconnection](#automatic-reconnection-opt-in). |
-| `compact_game_data` | `bool` | `false` | Request compact game-data frames on a protocol-v3 configuration. Has no effect without v3 or when the server does not offer the capability. See [Compact game data](#compact-game-data). |
+| `compact_game_data` | `bool` | `true` | Request compact game-data frames on a protocol-v3 configuration. Has no effect without v3. A server that does not offer the capability keeps ordinary v3 frames, with no error. Turn it off with `.disable_compact_game_data()`. See [Compact game data](#compact-game-data). |
 | `game_data_codecs` | `bool` | `true` | Request automatic game-data codecs along with compact game data. Has no effect without `compact_game_data`, without the `game-data-codecs` cargo feature, or when the server does not offer the capability. See [Game-data codecs](#game-data-codecs). |
 | `game_data_batching` | `GameDataBatching` | `Off` | Send several binary game-data messages in one codec frame: `Off`, `PerTick`, or `Window`. Takes effect only on a connection that negotiated game-data codecs. See [Game-data batching](#game-data-batching). |
 
@@ -68,7 +68,8 @@ All builder methods are `#[must_use]` — you must chain or assign the return va
 | `.with_protocol_violation_policy(policy)` | `ProtocolViolationPolicy` | Select `Quarantine` (default), `Disconnect`, or `Observe`. |
 | `.with_reconnect_policy(policy)` | `ReconnectPolicy` | Automate fresh transports, backoff, re-authentication, and player-room reconnects after retryable disconnects. Async client only. |
 | `.with_connect_token(token)` | `impl Into<String>` | Present a control-plane-minted tenant token on `Authenticate`. Secret: redacted from `Debug`/tracing; rotate by issuing a fresh token and starting a new client. |
-| `.enable_compact_game_data()` | — | Request compact game-data frames (with `enable_v3()`). See [Compact game data](#compact-game-data). |
+| `.disable_compact_game_data()` | — | Do not request compact game-data frames (or codecs, which need them): keep ordinary v3 frames. See [Compact game data](#compact-game-data). |
+| `.enable_compact_game_data()` | — | Request compact game-data frames again after `.disable_compact_game_data()`. The request is on by default. |
 | `.disable_game_data_codecs()` | — | Keep compact frames uncompressed: do not request `game_data_codecs`. See [Game-data codecs](#game-data-codecs). |
 | `.with_game_data_batching(mode)` | `GameDataBatching` | Batch binary game data per tick or in a time window. See [Game-data batching](#game-data-batching). |
 
@@ -490,15 +491,13 @@ frame carries a class for a binary payload; elsewhere they return
 
 #### Compact game data
 
-Compact frames (server issue #2049) carry game data in fewer bytes. Opt in on a
-protocol-v3 configuration:
+Compact frames (server issue #2049) carry game data in fewer bytes. A
+protocol-v3 configuration requests them by default (client issue #327):
 
 ```rust,ignore
 use signal_fish_client::{GameDataDelivery, GameDataEncoding, SignalFishConfig};
 
-let mut config = SignalFishConfig::new("mb_app_abc123")
-    .enable_v3()
-    .enable_compact_game_data();
+let mut config = SignalFishConfig::new("mb_app_abc123").enable_v3();
 config.game_data_format = Some(GameDataEncoding::MessagePack);
 
 // Later, in a room:
@@ -510,9 +509,20 @@ client.send_binary_game_data_with_delivery(
 
 `Authenticate` then requests the `compact_game_data` capability. It takes
 effect only when the server's `ProtocolInfo` echoes it;
-`ClientSnapshot::compact_game_data` reports the result. Without the echo, or
-without v3, the connection keeps its ordinary frames, and the default
-configuration changes nothing on the wire.
+`ClientSnapshot::compact_game_data` reports the result. A server that does
+not echo it keeps the connection on its ordinary v3 frames, with no error:
+for example, Server 0.16.3 with `protocol.enable_compact_game_data` off (its
+default), or a server older than the capability. A configuration without v3
+never requests it.
+
+To keep ordinary v3 frames on every server, turn the request off. Codecs
+need compact frames, so this also turns them off:
+
+```rust,ignore
+let config = SignalFishConfig::new("mb_app_abc123")
+    .enable_v3()
+    .disable_compact_game_data();
+```
 
 Once negotiated:
 
@@ -578,7 +588,6 @@ list the features you need, such as `transport-websocket`):
 ```rust,ignore
 let config = SignalFishConfig::new("mb_app_abc123")
     .enable_v3()
-    .enable_compact_game_data()
     .disable_game_data_codecs();
 ```
 
@@ -608,7 +617,6 @@ use std::time::Duration;
 // Godot or any game loop that polls once per frame.
 let config = SignalFishConfig::new("mb_app_abc123")
     .enable_v3()
-    .enable_compact_game_data()
     .with_game_data_batching(GameDataBatching::PerTick);
 
 // At most 20 ms of added delay.

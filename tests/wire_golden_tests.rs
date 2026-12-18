@@ -1032,7 +1032,7 @@ fn client_message_outbound_pin(message: &ClientMessage) -> &'static str {
     match message {
         ClientMessage::Authenticate { .. } => {
             "v3-client corpus `Authenticate` line (both faces) plus the perf-lab lobby ledgers; \
-             the compact-opt-in `requested_capabilities` face by \
+             the compact (v3 default) `requested_capabilities` face by \
              `compact_frames_through_the_polling_driver_match_the_server_goldens`; the \
              `game_data_codecs` face by \
              `codec_frames_through_the_polling_driver_match_the_server_goldens`"

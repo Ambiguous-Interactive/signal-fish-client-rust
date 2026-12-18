@@ -603,7 +603,7 @@ impl<T: Transport> SignalFishPollingClient<T> {
     ///
     /// The payload must already be in the negotiated binary format. On a
     /// connection that negotiated compact game data (see
-    /// [`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data))
+    /// [`SignalFishConfig::compact_game_data`](crate::SignalFishConfig::compact_game_data))
     /// the client sends it as a compact `reliable` frame; otherwise as a
     /// plain binary frame.
     ///
@@ -623,7 +623,7 @@ impl<T: Transport> SignalFishPollingClient<T> {
     /// [`send_binary_game_data`](Self::send_binary_game_data) does.
     /// [`GameDataDelivery::Latest`] and [`GameDataDelivery::Volatile`] need a
     /// connection that negotiated compact game data (see
-    /// [`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data)
+    /// [`SignalFishConfig::compact_game_data`](crate::SignalFishConfig::compact_game_data)
     /// and [`ClientSnapshot::compact_game_data`](crate::ClientSnapshot::compact_game_data)):
     /// only a compact frame carries a class for a binary payload.
     ///

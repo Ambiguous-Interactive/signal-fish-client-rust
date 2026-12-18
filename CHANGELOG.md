@@ -18,14 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RoomOperationIdsUnsupported`; add arms to exhaustive matches. The fresh plan
   arrives as the usual replacement `SessionPlan`, and refusals surface as
   `RoomOperationFailed`. (#313)
-- Opt-in compact game-data frames (server #2049).
-  `SignalFishConfig::enable_compact_game_data()` requests the
-  `compact_game_data` capability (exported as `COMPACT_GAME_DATA_CAPABILITY`)
-  on a protocol-v3 configuration. Once the server's `ProtocolInfo` echoes it,
-  binary sends and all received game data use compact frames. Received frames
-  still surface as `GameData` and `GameDataBinary` with the same
-  accountability. The default configuration sends the same bytes as
-  before. (#318)
+- Compact game-data frames (server #2049). A protocol-v3 configuration
+  requests the `compact_game_data` capability (exported as
+  `COMPACT_GAME_DATA_CAPABILITY`); see the #327 entry under Changed for the
+  default. Once the server's `ProtocolInfo` echoes it, binary sends and all
+  received game data use compact frames. Received frames still surface as
+  `GameData` and `GameDataBinary` with the same accountability. A
+  configuration without v3 sends the same bytes as before. (#318)
 - `send_binary_game_data_with_delivery(payload, delivery)` on both drivers and
   the `SignalFishClientApi` trait, plus the async
   `send_binary_game_data_with_delivery_reliable`. `Latest` and `Volatile` need
@@ -113,7 +112,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   roster before the event, and duplicate protocol-v3 notifications do not emit
   a second event. (#294)
 - **Breaking:** `SignalFishConfig` adds the public `compact_game_data: bool`
-  field. Struct literals must add `compact_game_data: false`, or build the
+  field (default `true`, #327). Struct literals must add it, or build the
   config with `SignalFishConfig::new`. (#318)
 - **Breaking:** `ClientSnapshot` adds the public `compact_game_data: bool`
   field. Exhaustive struct literals must add it, or use
@@ -133,8 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SDK must add it. (#318)
 - **Breaking:** a default build now includes the game-data codecs feature,
   so it compiles the bundled C zstd and needs a C compiler for the target,
-  and a configuration that calls `enable_compact_game_data()` now also
-  requests codecs. A `wasm32-unknown-emscripten` side module (the Godot web
+  and a configuration that requests compact frames now also requests
+  codecs. A `wasm32-unknown-emscripten` side module (the Godot web
   GDExtension) must compile that C code position-independent: set
   `CFLAGS_wasm32_unknown_emscripten=-fPIC` (see `docs/wasm.md`). To keep the
   previous build, depend with
@@ -159,6 +158,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `ServerMessage` and `SignalFishEvent` add
   `GameDataCodecResyncRequested { by }`. Exhaustive matches must add arms.
   (#319)
+- **Breaking:** a protocol-v3 configuration now requests compact game-data
+  frames by default, and game-data codecs with them in a build with the
+  `game-data-codecs` feature. `SignalFishConfig::new` sets
+  `compact_game_data: true`, and the new
+  `SignalFishConfig::disable_compact_game_data()` turns the request off
+  (codecs need compact frames, so it turns them off too);
+  `enable_compact_game_data()` turns it on again. A server that does not echo
+  the capability keeps the connection on ordinary v3 frames with no error:
+  Server 0.16.3 with `protocol.enable_compact_game_data` off (its default),
+  or a server older than the capability. To keep the previous wire on every
+  server, call `disable_compact_game_data()`. The `ProtocolUnsupported`
+  message no longer names `enable_compact_game_data()`. (#327)
 - **Breaking:** `SignalFishConfig` adds the public
   `game_data_batching: GameDataBatching` field (default `Off`), and
   `ProtocolInfoPayload` adds

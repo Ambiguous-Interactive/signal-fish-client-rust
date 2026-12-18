@@ -332,19 +332,23 @@ pub struct SignalFishConfig {
     /// on the [`SignalFishEvent::AuthenticationError`] event — issue a fresh
     /// token and start a new client.
     pub connect_token: Option<String>,
-    /// Opt into compact game-data frames (server issue #2049).
+    /// Request compact game-data frames (server issue #2049).
     ///
-    /// `false` (the default) keeps every frame unchanged. When `true` and the
-    /// configuration requests protocol v3, `Authenticate` also requests the
+    /// `true` by default. It takes effect only on a configuration that
+    /// requests protocol v3 (see [`enable_v3`](Self::enable_v3)):
+    /// `Authenticate` then also requests the
     /// [`compact_game_data`](crate::protocol::COMPACT_GAME_DATA_CAPABILITY)
     /// capability. A server that echoes it in `ProtocolInfo` then sends all
     /// relayed game data to this client as compact binary frames, and this
     /// client sends its binary game data as compact frames, which can carry a
     /// delivery class
     /// ([`send_binary_game_data_with_delivery`](SignalFishClient::send_binary_game_data_with_delivery)).
-    /// Events and APIs are otherwise unchanged; read
-    /// [`ClientSnapshot::compact_game_data`] for the negotiated state. Set it
-    /// with [`enable_compact_game_data`](Self::enable_compact_game_data).
+    /// A server that does not echo it (the capability is off, or the server
+    /// is older than the capability) keeps the connection on ordinary v3
+    /// frames, with no error. Events and APIs are otherwise unchanged; read
+    /// [`ClientSnapshot::compact_game_data`] for the negotiated state. Turn
+    /// the request off with
+    /// [`disable_compact_game_data`](Self::disable_compact_game_data).
     pub compact_game_data: bool,
     /// Use automatic game-data codecs on compact connections (server issues
     /// #2051 and #2057).
@@ -461,9 +465,9 @@ impl SignalFishConfig {
     }
 
     /// The capability tokens `Authenticate` requests: `room_operation_ids`
-    /// for every v3-requesting configuration, `compact_game_data` when the
-    /// caller also opted into compact frames, and `game_data_codecs` with
-    /// compact frames unless codecs are off (or the build lacks the
+    /// for every v3-requesting configuration, `compact_game_data` unless the
+    /// caller turned compact frames off, and `game_data_codecs` with compact
+    /// frames unless codecs are off (or the build lacks the
     /// `game-data-codecs` feature).
     #[cfg(any(feature = "tokio-runtime", feature = "polling-client"))]
     pub(crate) fn requested_capabilities(&self) -> crate::client_core::CapabilitySet {
@@ -498,7 +502,7 @@ impl SignalFishConfig {
             protocol_violation_policy: ProtocolViolationPolicy::Quarantine,
             reconnect_policy: None,
             connect_token: None,
-            compact_game_data: false,
+            compact_game_data: true,
             game_data_codecs: true,
             game_data_batching: crate::GameDataBatching::Off,
         }
@@ -587,15 +591,18 @@ impl SignalFishConfig {
         self
     }
 
-    /// Opt into compact game-data frames (server issue #2049).
+    /// Request compact game-data frames (server issue #2049).
+    ///
+    /// The request is on by default (see
+    /// [`compact_game_data`](Self::compact_game_data)), so this call only
+    /// undoes [`disable_compact_game_data`](Self::disable_compact_game_data).
     ///
     /// Compact frames carry game data in fewer bytes: one header byte and a
     /// few varints instead of a MessagePack map or a JSON envelope. They take
     /// effect only on a protocol-v3 configuration (see
     /// [`enable_v3`](Self::enable_v3)) and only when the server offers the
     /// capability; otherwise the connection keeps its ordinary frames and
-    /// nothing changes on the wire. The default configuration does not
-    /// request it.
+    /// nothing changes on the wire.
     ///
     /// On a compact connection, received JSON and binary game data still
     /// arrive as [`GameData`](crate::SignalFishEvent::GameData) and
@@ -611,11 +618,35 @@ impl SignalFishConfig {
         self
     }
 
+    /// Do not request compact game-data frames (client issue #327).
+    ///
+    /// A protocol-v3 configuration requests compact frames by default (see
+    /// [`compact_game_data`](Self::compact_game_data)). With this call,
+    /// `Authenticate` requests neither `compact_game_data` nor
+    /// `game_data_codecs`, because codecs need compact frames. The
+    /// connection then keeps ordinary v3 frames: binary game data in a
+    /// MessagePack envelope, and JSON game data in a JSON envelope. Use it
+    /// when a custom transport or proxy cannot carry compact frames, or to
+    /// compare bandwidth.
+    ///
+    /// ```
+    /// use signal_fish_client::SignalFishConfig;
+    ///
+    /// let config = SignalFishConfig::new("mb_app_abc123")
+    ///     .enable_v3()
+    ///     .disable_compact_game_data();
+    /// assert!(!config.compact_game_data);
+    /// ```
+    #[must_use]
+    pub fn disable_compact_game_data(mut self) -> Self {
+        self.compact_game_data = false;
+        self
+    }
+
     /// Turn off automatic game-data codecs (server issues #2051 and #2057).
     ///
     /// Codecs are on by default but take effect only on a compact
-    /// connection (see
-    /// [`enable_compact_game_data`](Self::enable_compact_game_data)). With
+    /// connection (see [`compact_game_data`](Self::compact_game_data)). With
     /// this call, `Authenticate` never requests the `game_data_codecs`
     /// capability: the client sends its game data uncompressed and the
     /// server never sends it a codec frame. Use it to compare bandwidth, or
@@ -633,7 +664,7 @@ impl SignalFishConfig {
     /// frame, charged once against the server's rate limits. Receivers get
     /// each message as its own event. It takes effect on a compact
     /// connection with game-data codecs (see
-    /// [`enable_compact_game_data`](Self::enable_compact_game_data)); JSON
+    /// [`compact_game_data`](Self::compact_game_data)); JSON
     /// game data and other connections are never batched. Held messages
     /// wait, so the default is [`GameDataBatching::Off`](crate::GameDataBatching::Off).
     ///
@@ -643,14 +674,12 @@ impl SignalFishConfig {
     ///
     /// let per_tick = SignalFishConfig::new("mb_app_abc123")
     ///     .enable_v3()
-    ///     .enable_compact_game_data()
     ///     .with_game_data_batching(GameDataBatching::PerTick);
     ///
     /// let window = GameDataBatching::window(Duration::from_millis(20), 16 * 1024, 64)
     ///     .expect("a valid window");
     /// let windowed = SignalFishConfig::new("mb_app_abc123")
     ///     .enable_v3()
-    ///     .enable_compact_game_data()
     ///     .with_game_data_batching(window);
     /// # let _ = (per_tick, windowed);
     /// ```
@@ -1469,8 +1498,8 @@ pub struct ClientSnapshot {
     ///
     /// `true` once the server's
     /// [`ProtocolInfo`](SignalFishEvent::ProtocolInfo) echoes the
-    /// `compact_game_data` capability that
-    /// [`SignalFishConfig::enable_compact_game_data`] requests; `false`
+    /// `compact_game_data` capability that a v3 configuration requests (see
+    /// [`SignalFishConfig::compact_game_data`]); `false`
     /// before negotiation, when the server does not offer it, and after the
     /// connection ends.
     pub compact_game_data: bool,
@@ -1879,7 +1908,7 @@ impl SignalFishClient {
     ///
     /// The payload must already be in the negotiated binary format. On a
     /// connection that negotiated compact game data (see
-    /// [`SignalFishConfig::enable_compact_game_data`]) the client sends it
+    /// [`SignalFishConfig::compact_game_data`]) the client sends it
     /// as a compact `reliable` frame; otherwise as a plain binary frame.
     ///
     /// # Errors
@@ -1898,7 +1927,7 @@ impl SignalFishClient {
     /// [`send_binary_game_data`](Self::send_binary_game_data) does.
     /// [`GameDataDelivery::Latest`] and [`GameDataDelivery::Volatile`] need a
     /// connection that negotiated compact game data (see
-    /// [`SignalFishConfig::enable_compact_game_data`] and
+    /// [`SignalFishConfig::compact_game_data`] and
     /// [`ClientSnapshot::compact_game_data`]): only a compact frame carries a
     /// class for a binary payload.
     ///
@@ -4333,7 +4362,7 @@ mod tests {
     use super::*;
     use crate::protocol::{
         LobbyState, RateLimitInfo, RoomJoinedPayload, RoomOperationRequest,
-        ROOM_OPERATION_IDS_CAPABILITY,
+        COMPACT_GAME_DATA_CAPABILITY, ROOM_OPERATION_IDS_CAPABILITY,
     };
     use std::collections::VecDeque;
     use std::future::Future;
@@ -5603,9 +5632,14 @@ mod tests {
                 val["data"]["supported_topologies"],
                 serde_json::json!(["mesh", "host", "relay"])
             );
+            // Compact frames are requested by default (client issue #327).
+            let mut requested = vec![ROOM_OPERATION_IDS_CAPABILITY, COMPACT_GAME_DATA_CAPABILITY];
+            if cfg!(feature = "game-data-codecs") {
+                requested.push(crate::protocol::GAME_DATA_CODECS_CAPABILITY);
+            }
             assert_eq!(
                 val["data"]["requested_capabilities"],
-                serde_json::json!([ROOM_OPERATION_IDS_CAPABILITY])
+                serde_json::json!(requested)
             );
         }
 
@@ -5912,6 +5946,15 @@ mod tests {
             ),
         ];
 
+        // Compact frames, and codecs with them, are requested by default
+        // on v3 (client issue #327).
+        let mut v3_request = vec![
+            ROOM_OPERATION_IDS_CAPABILITY.to_string(),
+            COMPACT_GAME_DATA_CAPABILITY.to_string(),
+        ];
+        if cfg!(feature = "game-data-codecs") {
+            v3_request.push(crate::protocol::GAME_DATA_CODECS_CAPABILITY.to_string());
+        }
         for (name, config, expected) in cases {
             assert_eq!(config.requests_room_operation_ids(), expected, "{name}");
             let ClientCommand::Message(ClientMessage::Authenticate {
@@ -5923,7 +5966,7 @@ mod tests {
             };
             assert_eq!(
                 requested_capabilities,
-                expected.then(|| vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()]),
+                expected.then(|| v3_request.clone()),
                 "{name}"
             );
         }

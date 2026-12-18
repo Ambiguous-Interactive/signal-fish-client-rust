@@ -7078,7 +7078,13 @@ struct CompactHookMock {
 
 impl CompactHookMock {
     fn new(protocol_info: &str) -> Self {
-        let frames = compact_accountability_prefix(uuid::Uuid::from_u128(372), protocol_info);
+        Self::with_frames(compact_accountability_prefix(
+            uuid::Uuid::from_u128(372),
+            protocol_info,
+        ))
+    }
+
+    fn with_frames(frames: Vec<TransportFrame>) -> Self {
         Self {
             inner: FrameMock {
                 incoming: Arc::new(Mutex::new(frames.into())),
@@ -7105,7 +7111,28 @@ impl Transport for CompactHookMock {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<TransportFrame, SignalFishError>>> {
-        self.inner.poll_recv(cx)
+        let polled = self.inner.poll_recv(cx);
+        // A server that echoed `room_operation_ids` answers a correlated
+        // join with a correlated result, as the real servers do.
+        if let std::task::Poll::Ready(Some(Ok(TransportFrame::Text(json)))) = &polled {
+            if let Ok(ServerMessage::RoomJoined(payload)) = serde_json::from_str(json) {
+                let operation_id = self.inner.sent.lock().unwrap().iter().find_map(|frame| {
+                    let TransportFrame::Text(json) = frame else {
+                        return None;
+                    };
+                    room_operation_id(json)
+                });
+                if let Some(operation_id) = operation_id {
+                    return std::task::Poll::Ready(Some(Ok(text_server_frame(
+                        ServerMessage::RoomOperationResult {
+                            operation_id,
+                            result: Box::new(RoomOperationResult::RoomJoined(payload)),
+                        },
+                    ))));
+                }
+            }
+        }
+        polled
     }
 
     fn poll_close(
@@ -7264,6 +7291,175 @@ async fn compact_outbound_frames_and_transport_hook_have_driver_parity() {
             );
             assert!(text_game_data(&polling_frames[1]));
         }
+        async_client.shutdown().await;
+    }
+}
+
+/// The `ProtocolInfo` that real servers send to a v3 client that requests
+/// `compact_game_data` and `game_data_codecs` (client issue #327),
+/// captured from the release binaries. Server 0.16.3 has
+/// `protocol.enable_compact_game_data` off by default, and Server 0.9.1
+/// predates the capability, so neither echoes the request.
+const PI_SERVER_0163_COMPACT_OFF: &str = r#"{"type":"ProtocolInfo","data":{"sdk_version":"0.14.0","capabilities":["reconnection","spectator-mode","rate-limits-v2","spectator_relay","room_operation_ids"],"game_data_formats":["json","message_pack"],"player_name_rules":{"max_length":32,"min_length":1,"allow_unicode_alphanumeric":true,"allow_spaces":true,"allow_leading_trailing_whitespace":false,"allowed_symbols":["-","_"]},"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"],"max_outbound_message_size":8388608,"implementation_version":"0.16.3"}}"#;
+const PI_SERVER_091: &str = r#"{"type":"ProtocolInfo","data":{"sdk_version":"0.14.0","capabilities":["reconnection","spectator-mode","rate-limits-v2","room_operation_ids"],"game_data_formats":["json","message_pack"],"player_name_rules":{"max_length":32,"min_length":1,"allow_unicode_alphanumeric":true,"allow_spaces":true,"allow_leading_trailing_whitespace":false,"allowed_symbols":["-","_"]},"protocol_version":3,"min_protocol_version":2,"max_protocol_version":3,"transports":["websocket"],"max_outbound_message_size":8388608}}"#;
+
+/// A default v3 configuration requests compact frames, and codecs with them
+/// in a build with the `game-data-codecs` feature (client issue #327). A
+/// server that does not echo the request leaves the connection on v3
+/// frames with no error: binary data in both directions, and the same
+/// events from both drivers.
+#[tokio::test]
+async fn default_v3_compact_request_keeps_v3_frames_when_unechoed() {
+    let sender = uuid::Uuid::from_u128(374);
+    let mut expected_request = vec![
+        "room_operation_ids".to_string(),
+        "compact_game_data".to_string(),
+    ];
+    if cfg!(feature = "game-data-codecs") {
+        expected_request.push("game_data_codecs".to_string());
+    }
+    for (server, protocol_info) in [
+        (
+            "Server 0.16.3, compact switch off",
+            PI_SERVER_0163_COMPACT_OFF,
+        ),
+        ("Server 0.9.1", PI_SERVER_091),
+    ] {
+        // The default v3 configuration: no compact opt-in.
+        let mut config = SignalFishConfig::new("app").enable_v3();
+        config.game_data_format = Some(GameDataEncoding::MessagePack);
+        let mut frames = binary_accountability_prefix(sender);
+        frames[1] = TransportFrame::Text(protocol_info.into());
+        frames.push(TransportFrame::Binary(
+            rmp_serde::to_vec_named(&V3BinaryGameDataFrame {
+                from_player: sender,
+                encoding: GameDataEncoding::MessagePack,
+                payload: COMPACT_MSGPACK.to_vec(),
+                seq: 1,
+                epoch: 1,
+            })
+            .expect("v3 binary fixture should serialize"),
+        ));
+
+        // Inbound: a v3 binary frame, with no violation on either driver.
+        let events = assert_frame_trace_parity(frames.clone(), config.clone()).await;
+        let kinds = events
+            .iter()
+            .map(|event| event.split('|').next().expect("event kind"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                "Authenticated",
+                "ProtocolInfo",
+                "RoomJoined",
+                "GameDataBinary",
+                "Disconnected"
+            ],
+            "{server}: {events:?}"
+        );
+
+        // The request, and v3 outbound frames, on both drivers.
+        let async_mock = CompactHookMock::with_frames(frames.clone());
+        let async_sent = Arc::clone(&async_mock.inner.sent);
+        let async_calls = Arc::clone(&async_mock.compact_calls);
+        let (mut async_client, mut async_events) =
+            SignalFishClient::start(async_mock, config.clone());
+        common::wait_for_authentication(&async_client).await;
+        admit_initial_room_operation(&mut async_client, Some(InitialRoomOperation::JoinPlayer));
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !matches!(
+                async_events.recv().await,
+                Some(SignalFishEvent::RoomJoined { .. })
+            ) {}
+        })
+        .await
+        .expect("async RoomJoined timed out");
+        let async_handshake = async_sent.lock().unwrap().clone();
+        async_sent.lock().unwrap().clear();
+        let async_results = compact_sends(&mut async_client);
+        let expected_frames = async_results.iter().filter(|result| result.is_ok()).count();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while async_sent.lock().unwrap().len() < expected_frames {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("async frames timed out");
+        let async_frames = async_sent.lock().unwrap().clone();
+
+        let polling_mock = CompactHookMock::with_frames(frames);
+        let polling_sent = Arc::clone(&polling_mock.inner.sent);
+        let polling_calls = Arc::clone(&polling_mock.compact_calls);
+        let mut polling_client = SignalFishPollingClient::new(polling_mock, config);
+        for _ in 0..16 {
+            if polling_client.is_authenticated() {
+                break;
+            }
+            let _ = polling_client.poll();
+        }
+        admit_initial_room_operation(&mut polling_client, Some(InitialRoomOperation::JoinPlayer));
+        for _ in 0..4 {
+            let _ = polling_client.poll();
+        }
+        assert_eq!(polling_client.room_role(), Some(RoomRole::Player));
+        let polling_handshake = polling_sent.lock().unwrap().clone();
+        polling_sent.lock().unwrap().clear();
+        let polling_results = compact_sends(&mut polling_client);
+        let _ = polling_client.poll();
+        let polling_frames = polling_sent.lock().unwrap().clone();
+
+        for (driver, handshake) in [("async", &async_handshake), ("polling", &polling_handshake)] {
+            let Some(TransportFrame::Text(json)) = handshake.first() else {
+                panic!("{server}: the {driver} driver must send Authenticate first")
+            };
+            let Ok(ClientMessage::Authenticate {
+                requested_capabilities,
+                game_data_codecs,
+                ..
+            }) = serde_json::from_str::<ClientMessage>(json)
+            else {
+                panic!("{server}: the {driver} driver's first frame must be Authenticate")
+            };
+            assert_eq!(
+                requested_capabilities.as_ref(),
+                Some(&expected_request),
+                "{server}: the {driver} driver requests compact frames by default"
+            );
+            assert_eq!(
+                game_data_codecs.is_some(),
+                cfg!(feature = "game-data-codecs"),
+                "{server}: the {driver} driver lists its codecs with the request"
+            );
+        }
+        assert_eq!(
+            compact_send_results(&async_results),
+            compact_send_results(&polling_results)
+        );
+        assert_eq!(async_frames, polling_frames, "{server}");
+        let snapshot = SignalFishClientApi::snapshot(&polling_client);
+        assert_eq!(snapshot, SignalFishClientApi::snapshot(&async_client));
+        assert!(!snapshot.compact_game_data, "{server}");
+        assert!(snapshot.game_data_codecs.ids().next().is_none(), "{server}");
+        assert!(async_calls.lock().unwrap().is_empty(), "{server}");
+        assert!(polling_calls.lock().unwrap().is_empty(), "{server}");
+        // Only a compact frame carries a `latest` or `volatile` binary
+        // class; a reliable binary send stays the raw v3 payload.
+        assert_eq!(
+            compact_send_results(&polling_results),
+            [
+                "unsupported:legacy-binary",
+                "ok",
+                "unsupported:legacy-binary",
+                "ok"
+            ],
+            "{server}"
+        );
+        assert_eq!(
+            polling_frames[0],
+            TransportFrame::Binary(COMPACT_MSGPACK.to_vec()),
+            "{server}"
+        );
         async_client.shutdown().await;
     }
 }

@@ -700,7 +700,7 @@ safely ignores any of these it doesn't recognize.
 
 | Message | New field(s) | Purpose |
 |---------|--------------|---------|
-| `ClientMessage::Authenticate` | `protocol_version`, `supported_transports`, `supported_topologies`, `requested_capabilities` | Advertise the highest version, data-path transports, topologies, and additive tokens the client can fulfill. V3-capable configurations request `room_operation_ids`, then `compact_game_data` when `SignalFishConfig::enable_compact_game_data()` opted in, then `game_data_codecs` unless codecs are off; default and explicit-v2 configurations omit the field. |
+| `ClientMessage::Authenticate` | `protocol_version`, `supported_transports`, `supported_topologies`, `requested_capabilities` | Advertise the highest version, data-path transports, topologies, and additive tokens the client can fulfill. V3-capable configurations request `room_operation_ids`, then `compact_game_data` unless `SignalFishConfig::disable_compact_game_data()` turned it off, then `game_data_codecs` with it unless codecs are off; default and explicit-v2 configurations omit the field. |
 | `ClientMessage::Authenticate` | `game_data_codecs` | **(game-data codecs)** The codec ids the client decodes, `[0, 1]`, sent exactly when it requests `game_data_codecs`. |
 | `ClientMessage::JoinRoom` / `JoinAsSpectator` (and their negotiated forms) | `password` | Join password for password-protected rooms (upstream access-control tier). Required for a sealed room; a password presented to an open room is refused (`PASSWORD_REQUIRED`). Omitted when unset, so existing joins keep byte-identical wire behavior; set it with `JoinRoomParams::with_password` for players and `join_as_spectator_with_password` for spectators. |
 | `ServerMessage::NewSpectatorJoined` / `SpectatorDisconnected` | `spectator_count` | Total spectators after the change on servers with the v3 spectator fan-out slimming tier (where `current_spectators` is an empty delta); absent on the full-roster face. |
@@ -735,12 +735,15 @@ closure remain top-level `SpectatorLeft` messages.
 
 Compact frames (server issue #2049) carry game data in fewer bytes: one header
 byte and a few varints replace the MessagePack envelope or the JSON relay
-object. They are opt-in. A protocol-v3 configuration that calls
-`SignalFishConfig::enable_compact_game_data()` requests the
-`compact_game_data` token; the default configuration does not, and its wire
-is unchanged. The capability applies only after `ProtocolInfo.capabilities`
-echoes it, which `ClientSnapshot::compact_game_data` reports. An echo of the
-token without the request is a protocol violation.
+object. A protocol-v3 configuration requests the `compact_game_data` token
+by default (client issue #327);
+`SignalFishConfig::disable_compact_game_data()` turns the request off, and a
+configuration without v3 never sends it. The capability applies only after
+`ProtocolInfo.capabilities` echoes it, which
+`ClientSnapshot::compact_game_data` reports. A server that does not echo it
+(the capability is off, or the server is older than it) leaves the
+connection on its ordinary v3 frames, with no error. An echo of the token
+without the request is a protocol violation.
 
 Once negotiated, every binary WebSocket frame in both directions is a compact
 frame. Control messages stay JSON text, and JSON game-data sends stay text
