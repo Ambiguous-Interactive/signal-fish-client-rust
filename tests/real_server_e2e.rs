@@ -841,6 +841,9 @@ async fn connect_recorded(
             Ok(Some(SignalFishEvent::AuthenticationError { error, error_code })) => {
                 panic!("authentication failed: {error} ({error_code:?})")
             }
+            Ok(Some(event)) if is_failure(&event) => {
+                panic!("unexpected {event:?} before Authenticated and ProtocolInfo")
+            }
             Ok(Some(_)) => {}
             Ok(None) => panic!("event stream ended before Authenticated and ProtocolInfo"),
             Err(_) => panic!("timed out waiting for Authenticated and ProtocolInfo"),
@@ -863,12 +866,11 @@ async fn join_and_wait(
         params = params.with_room_code(code);
     }
     client.join_room(params).expect("queue JoinRoom");
-    let joined = wait_for_event(
-        events,
-        &format!("{name} RoomJoined"),
-        Duration::from_secs(5),
-        |event| matches!(event, SignalFishEvent::RoomJoined { .. }),
-    )
+    let what = format!("{name} RoomJoined");
+    let joined = wait_for_event(events, &what, Duration::from_secs(5), |event| {
+        assert!(!is_failure(event), "{what}: unexpected {event:?}");
+        matches!(event, SignalFishEvent::RoomJoined { .. })
+    })
     .await;
     let SignalFishEvent::RoomJoined {
         room_code,
@@ -889,6 +891,7 @@ async fn wait_player_joined(
     player: PlayerId,
 ) -> PlayerInfo {
     let joined = wait_for_event(events, what, Duration::from_secs(5), |event| {
+        assert!(!is_failure(event), "{what}: unexpected {event:?}");
         matches!(event, SignalFishEvent::PlayerJoined { player: info } if info.id == player)
     })
     .await;
@@ -919,6 +922,48 @@ struct Delivery {
     key: Option<u32>,
 }
 
+/// A decode failure, protocol violation, server error, or disconnect: an
+/// event that fails a compact-frame or codec test wherever it shows up.
+fn is_failure(event: &SignalFishEvent) -> bool {
+    matches!(
+        event,
+        SignalFishEvent::DecodeFailed { .. }
+            | SignalFishEvent::ProtocolViolation { .. }
+            | SignalFishEvent::Error { .. }
+            | SignalFishEvent::Disconnected { .. }
+    )
+}
+
+fn is_game_data(event: &SignalFishEvent) -> bool {
+    matches!(
+        event,
+        SignalFishEvent::GameData { .. } | SignalFishEvent::GameDataBinary { .. }
+    )
+}
+
+/// Fail if any game-data message, or a failure event, arrives within
+/// `quiet`: the expected deliveries are all in, so another one is a
+/// surplus. Other events are skipped.
+async fn assert_no_more_game_data(
+    events: &mut tokio::sync::mpsc::Receiver<SignalFishEvent>,
+    who: &str,
+    quiet: Duration,
+) {
+    let end = Instant::now() + quiet;
+    loop {
+        let remaining = end.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Some(event)) if is_game_data(&event) => {
+                panic!("{who}: surplus game data {event:?}")
+            }
+            Ok(Some(event)) if is_failure(&event) => panic!("{who}: unexpected {event:?}"),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("{who}: event stream ended"),
+            Err(_) => return,
+        }
+    }
+}
+
 /// Wait for the next game-data message. Other events are skipped, but a
 /// decode failure, protocol violation, server error, or disconnect fails
 /// the test.
@@ -927,15 +972,7 @@ async fn next_delivery(
     what: &str,
 ) -> Delivery {
     let event = wait_for_event(events, what, Duration::from_secs(5), |event| {
-        matches!(
-            event,
-            SignalFishEvent::GameData { .. }
-                | SignalFishEvent::GameDataBinary { .. }
-                | SignalFishEvent::DecodeFailed { .. }
-                | SignalFishEvent::ProtocolViolation { .. }
-                | SignalFishEvent::Error { .. }
-                | SignalFishEvent::Disconnected { .. }
-        )
+        is_game_data(event) || is_failure(event)
     })
     .await;
     match event {
@@ -3179,6 +3216,12 @@ async fn e2e_server_0163_game_data_codecs_reset_and_batch() {
             let seq = got.seq.expect("seq");
             assert_eq!(*batch_seq.get_or_insert(seq), seq, "one batch, one seq");
         }
+        assert_no_more_game_data(
+            events,
+            &format!("{who} after B's batch"),
+            Duration::from_millis(500),
+        )
+        .await;
     }
     let b_sent = b_log.sent();
     assert_eq!(b_sent.len(), 1, "the batch is one frame");
