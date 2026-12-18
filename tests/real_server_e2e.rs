@@ -967,7 +967,8 @@ async fn assert_no_more_game_data(
 
 /// Wait for the next game-data message. Other events are skipped, but a
 /// decode failure, protocol violation, server error, or disconnect fails
-/// the test.
+/// the test. Both callers negotiate MessagePack, so binary game data must
+/// carry that label.
 async fn next_delivery(
     events: &mut tokio::sync::mpsc::Receiver<SignalFishEvent>,
     what: &str,
@@ -979,19 +980,23 @@ async fn next_delivery(
     match event {
         SignalFishEvent::GameDataBinary {
             from_player,
+            encoding,
             payload,
             seq,
             class,
             key,
             ..
-        } => Delivery {
-            from: from_player,
-            payload: Some(payload),
-            json: None,
-            seq,
-            class,
-            key,
-        },
+        } => {
+            assert_eq!(encoding, GameDataEncoding::MessagePack, "{what}: encoding");
+            Delivery {
+                from: from_player,
+                payload: Some(payload),
+                json: None,
+                seq,
+                class,
+                key,
+            }
+        }
         SignalFishEvent::GameData {
             from_player,
             data,
@@ -3210,7 +3215,11 @@ async fn e2e_server_0163_game_data_codecs_reset_and_batch() {
         b.send_binary_game_data(payload.clone())
             .expect("hold binary game data in the batch");
     }
+    // Per-tick batching holds the messages until the flush.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(b_log.sent().is_empty(), "B sent before the flush");
     b.flush_game_data().expect("flush the batch");
+    let mut batch_seqs = Vec::new();
     for (events, who) in [(&mut a_events, "A"), (&mut c_events, "C")] {
         let mut batch_seq = None;
         for (i, payload) in batch.iter().enumerate() {
@@ -3220,12 +3229,30 @@ async fn e2e_server_0163_game_data_codecs_reset_and_batch() {
             let seq = got.seq.expect("seq");
             assert_eq!(*batch_seq.get_or_insert(seq), seq, "one batch, one seq");
         }
+        batch_seqs.push(batch_seq);
+    }
+    // One quiet period for both recipients: a surplus delivery to either fails.
+    tokio::join!(
         assert_no_more_game_data(
-            events,
-            &format!("{who} after B's batch"),
-            Duration::from_millis(500),
-        )
-        .await;
+            &mut a_events,
+            "A after B's batch",
+            Duration::from_millis(500)
+        ),
+        assert_no_more_game_data(
+            &mut c_events,
+            "C after B's batch",
+            Duration::from_millis(500)
+        ),
+    );
+    // Each recipient's events carry the server's stamp on the batch frame.
+    for ((log, who), batch_seq) in [(&a_log, "A"), (&c_log, "C")].into_iter().zip(batch_seqs) {
+        let received = log.received();
+        let frame = parse_compact_broadcast(received.last().expect("the batch frame"), true);
+        assert_eq!(
+            frame.stamp,
+            batch_seq.map(|seq| (index_b, seq)),
+            "{who}'s batch events carry the frame's stamp"
+        );
     }
     let b_sent = b_log.sent();
     assert_eq!(b_sent.len(), 1, "the batch is one frame");
