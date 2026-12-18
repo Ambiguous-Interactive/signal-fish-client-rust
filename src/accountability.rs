@@ -66,7 +66,7 @@ pub enum GameDataDisposition {
 }
 
 /// Stateful validator for server-stamped relay delivery.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeliveryAccountability {
     protocol_v3: bool,
     senders: BTreeMap<PlayerId, SenderProgress>,
@@ -555,16 +555,36 @@ impl DeliveryAccountability {
                 report.gaps.len()
             ));
         }
-        let outstanding_gaps = self
-            .pending_gaps
-            .values()
-            .fold(0usize, |total, gaps| total.saturating_add(gaps.len()));
-        if outstanding_gaps.saturating_add(report.gaps.len()) > MAX_TOTAL_PENDING_GAPS {
+        let outstanding_gaps = self.outstanding_gaps();
+        if outstanding_gaps.saturating_add(report.gaps.len()) <= MAX_TOTAL_PENDING_GAPS {
+            return self.apply_report(report);
+        }
+        // Near the bound, a report can still fit: when it covers the tail of
+        // a departed sender, the retirement drops that sender's ranges. Apply
+        // it to a copy, and keep the copy only when the ranges left fit. A
+        // refused report leaves this state unchanged.
+        let mut projected = self.clone();
+        projected.apply_report(report)?;
+        let left = projected.outstanding_gaps();
+        if left > MAX_TOTAL_PENDING_GAPS {
             return Err(format!(
-                "delivery accountability violation: DeliveryReport would exceed the {MAX_TOTAL_PENDING_GAPS} exact-gap retention bound ({outstanding_gaps} outstanding plus {} new)",
+                "delivery accountability violation: DeliveryReport would exceed the {MAX_TOTAL_PENDING_GAPS} exact-gap retention bound ({outstanding_gaps} outstanding plus {} new; {left} would remain)",
                 report.gaps.len()
             ));
         }
+        *self = projected;
+        Ok(())
+    }
+
+    /// The exact gap ranges retained across all senders.
+    fn outstanding_gaps(&self) -> usize {
+        self.pending_gaps
+            .values()
+            .fold(0usize, |total, gaps| total.saturating_add(gaps.len()))
+    }
+
+    /// Validate and apply one report whose size checks passed.
+    fn apply_report(&mut self, report: &DeliveryReportPayload) -> Result<(), String> {
         let previous = self.counters.unwrap_or_default();
         validate_monotonic_counters(previous, report.per_class)?;
 
@@ -2625,6 +2645,73 @@ mod tests {
         let error = state.record_report(&overflow).unwrap_err();
         assert!(error.contains("retention bound"), "{error}");
         assert_eq!(outstanding(&state), MAX_TOTAL_PENDING_GAPS);
+    }
+
+    #[test]
+    fn a_report_at_the_retention_bound_passes_when_it_retires_a_departed_tail() {
+        let departed = id(30);
+        let live = id(31);
+        let mut state = DeliveryAccountability::default();
+        state
+            .rebaseline_snapshot(&[player_at(departed, 1, 0), player_at(live, 1, 0)])
+            .unwrap();
+        state
+            .note_player_left(departed, Some(1), Some(512))
+            .unwrap();
+
+        // The departed tail waits for its even sequences: 256 pending ranges.
+        let mut units = 0u64;
+        let odd: Vec<DeliveryGap> = (0..256u64)
+            .map(|index| gap(departed, 2 * index + 1, 2 * index + 1))
+            .collect();
+        units += 256;
+        state
+            .record_report(&DeliveryReportPayload {
+                gaps: odd,
+                per_class: counters_with_superseded(units),
+            })
+            .unwrap();
+        // A live sender fills the rest of the bound.
+        for batch in 0..3u64 {
+            let gaps: Vec<DeliveryGap> = (0..256u64)
+                .map(|index| {
+                    let seq = batch * 256 + index + 1;
+                    gap(live, seq, seq)
+                })
+                .collect();
+            units += 256;
+            state
+                .record_report(&DeliveryReportPayload {
+                    gaps,
+                    per_class: counters_with_superseded(units),
+                })
+                .unwrap();
+        }
+        let outstanding = |state: &DeliveryAccountability| {
+            state
+                .pending_gaps
+                .values()
+                .map(Vec::len)
+                .fold(0usize, usize::saturating_add)
+        };
+        assert_eq!(outstanding(&state), MAX_TOTAL_PENDING_GAPS);
+
+        // The even sequences complete the departed tail. The report adds 256
+        // ranges, but the retirement then drops all 512 of that sender, so
+        // 768 ranges are left: the report is within the bound.
+        let even: Vec<DeliveryGap> = (1..=256u64)
+            .map(|index| gap(departed, 2 * index, 2 * index))
+            .collect();
+        units += 256;
+        state
+            .record_report(&DeliveryReportPayload {
+                gaps: even,
+                per_class: counters_with_superseded(units),
+            })
+            .unwrap();
+        assert_eq!(outstanding(&state), 768);
+        assert!(state.departed_senders.is_empty());
+        assert!(!state.senders.contains_key(&departed));
     }
 
     #[test]
