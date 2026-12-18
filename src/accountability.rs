@@ -568,7 +568,7 @@ impl DeliveryAccountability {
         let left = projected.outstanding_gaps();
         if left > MAX_TOTAL_PENDING_GAPS {
             return Err(format!(
-                "delivery accountability violation: DeliveryReport would exceed the {MAX_TOTAL_PENDING_GAPS} exact-gap retention bound ({outstanding_gaps} outstanding plus {} new; {left} left after retirement)",
+                "delivery accountability violation: DeliveryReport would exceed the {MAX_TOTAL_PENDING_GAPS} exact-gap retention bound ({outstanding_gaps} outstanding plus {} new; {left} would remain)",
                 report.gaps.len()
             ));
         }
