@@ -38,7 +38,9 @@ With codecs, the game can also batch its binary game data per engine frame:
 `SignalFishConfig::with_game_data_batching(GameDataBatching::PerTick)` holds
 the binary sends of a frame and sends them as one compressed frame at the
 next `poll()`. Because the polling client sends only in `poll()`, this adds
-no delay when the game polls once per `_process`. See
+no delay when the game polls once per `_process`. Use it if the game can let
+a message wait until the end of its frame: on real browser play, it cut 41% to
+53% of the bytes per room on the server (server issue #2050). See
 [Game-data batching](https://Ambiguous-Interactive.github.io/signal-fish-client-rust/client/#game-data-batching).
 
 ## Quick start
