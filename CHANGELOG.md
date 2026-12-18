@@ -183,6 +183,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Under `ProtocolViolationPolicy::Observe`, a `DeliveryReport` that delivery
+  accountability refuses no longer starts a `zstd_stream` recovery. Only an
+  accepted report records gaps, as in the C# SDK.
 - Under `ProtocolViolationPolicy::Observe`, a `PlayerJoined`,
   `PlayerReconnected` or `PlayerLeft` that delivery accountability refuses no
   longer changes the compact sender-index table or the game-data codec state.

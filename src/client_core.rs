@@ -4046,8 +4046,10 @@ impl ClientCore {
                 // withheld frame (`unsupported_format`) can be a stream
                 // frame: `zstd_stream` goes only on reliable broadcasts, and
                 // the other reasons omit `latest` and `volatile` values,
-                // which a coalescing key can supersede on every tick.
-                if self.codecs.negotiated() {
+                // which a coalescing key can supersede on every tick. Only
+                // a report that accountability accepted has gaps: a refused
+                // one (Observe) records none, so it starts no recovery.
+                if accepted && self.codecs.negotiated() {
                     for gap in &report.gaps {
                         if gap.reason != DeliveryGapReason::UnsupportedFormat {
                             continue;
@@ -12620,7 +12622,11 @@ mod tests {
 
             /// A stream that receives the reset frame at seq 1.
             fn held_stream() -> (ClientCore, StreamEncoder) {
-                let mut core = codec_room(ProtocolViolationPolicy::Disconnect);
+                held_stream_with(ProtocolViolationPolicy::Disconnect)
+            }
+
+            fn held_stream_with(policy: ProtocolViolationPolicy) -> (ClientCore, StreamEncoder) {
+                let mut core = codec_room(policy);
                 let mut encoder = StreamEncoder::new().unwrap();
                 let reset = encoder.encode(&repetitive(100), true).unwrap();
                 assert_clean(&core.process_frame(codec_frame(
@@ -12675,6 +12681,27 @@ mod tests {
                     &continuation,
                 ));
                 assert!(outcome.events.is_empty(), "{:?}", outcome.events);
+            }
+
+            #[test]
+            fn a_refused_report_starts_no_recovery() {
+                let (mut core, _encoder) = held_stream_with(ProtocolViolationPolicy::Observe);
+                // The gap names a withheld frame, but the counters do not
+                // count it: accountability refuses the report.
+                let report = ServerMessage::DeliveryReport(Box::new(DeliveryReportPayload {
+                    per_class: DeliveryCountersByClass {
+                        reliable: ReliableDeliveryCounters {
+                            delivered: 1,
+                            ..ReliableDeliveryCounters::default()
+                        },
+                        ..DeliveryCountersByClass::default()
+                    },
+                    gaps: vec![gap(2, DeliveryGapReason::UnsupportedFormat)],
+                }));
+                let outcome = process(&mut core, report);
+                assert!(!violation_kinds(&outcome).is_empty());
+                assert!(core.take_internal_message(Instant::now()).is_none());
+                assert_eq!(core.next_game_data_codec_deadline_for_tests(), None);
             }
 
             #[test]
