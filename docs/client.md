@@ -623,6 +623,13 @@ let config = SignalFishConfig::new("mb_app_abc123")
 let window = GameDataBatching::window(Duration::from_millis(20), 16 * 1024, 64)?;
 ```
 
+Use `PerTick` if your game can let a message wait until the end of its tick. A
+server benchmark replayed captured browser play (about 1.6 to 1.9 messages per
+tick, with `zstd_stream`). With per-tick batches, the server sent 41% to 53%
+fewer bytes per room and received 43% to 46% fewer, and a t4g.micro sustained
+up to twice the games. No measured cell had fewer games
+([server #2050 result](https://github.com/Ambiguous-Interactive/signal-fish-server/issues/2050#issuecomment-7834761973)).
+
 What the client batches, and when a batch flushes early:
 
 - Only binary game data on a connection that negotiated
