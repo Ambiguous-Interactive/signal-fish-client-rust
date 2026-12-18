@@ -944,6 +944,7 @@ fn is_game_data(event: &SignalFishEvent) -> bool {
 /// Fail if any game-data message, or a failure event, arrives within
 /// `quiet`: the expected deliveries are all in, so another one is a
 /// surplus. Other events are skipped.
+#[cfg(feature = "game-data-codecs")]
 async fn assert_no_more_game_data(
     events: &mut tokio::sync::mpsc::Receiver<SignalFishEvent>,
     who: &str,
@@ -2816,7 +2817,10 @@ async fn e2e_server_0163_compact_game_data_mixed_room() {
         connect_recorded(&url, compact_config().disable_game_data_codecs()).await;
     let (mut b, mut b_events, b_log, _) =
         connect_recorded(&url, compact_config().disable_game_data_codecs()).await;
-    let mut legacy_config = SignalFishConfig::new(app_id()).enable_v3();
+    // Compact frames are the v3 default (#327), so the legacy client opts out.
+    let mut legacy_config = SignalFishConfig::new(app_id())
+        .enable_v3()
+        .disable_compact_game_data();
     legacy_config.game_data_format = Some(GameDataEncoding::MessagePack);
     let (mut l, mut l_events, _, l_info) = connect_recorded(&url, legacy_config).await;
 
