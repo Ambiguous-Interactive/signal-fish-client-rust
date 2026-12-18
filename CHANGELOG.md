@@ -176,6 +176,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `game_data_limits: Option<Vec<GameDataLimitPayload>>`. Struct literals must
   add them, as `GameDataBatching::Off` and `None`, or build the config with
   `SignalFishConfig::new`. (#319)
+- The Game-data batching docs recommend `GameDataBatching::PerTick` for games
+  that can let a message wait until the end of the tick, with the server's
+  benchmark result: 41% to 53% fewer bytes per room from the server. Batching
+  stays off by default. (server #2050)
 
 ### Fixed
 
