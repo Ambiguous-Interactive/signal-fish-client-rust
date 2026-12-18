@@ -206,3 +206,13 @@ authorized-gap cells; 28 columns in 12 cells) were refreshed to observed plus
 10% on Rust 1.96.1 in both profiles. Boxing the `ProtocolInfo` payload in
 both enums would shrink every event instead, at the cost of a breaking
 pattern change.
+
+A protocol-v3 configuration then started to request compact game-data frames
+by default (client issue #327), so the v3 `Authenticate` bytes of every
+workload now also request `compact_game_data`, and all 28 protocol digests
+were refreshed. The `ProtocolInfo` fixture does not echo it, so every frame
+after `Authenticate` is unchanged. The lab turns game-data codecs off: their
+request depends on the `game-data-codecs` feature, which `perf-smoke` builds
+without and the workspace test build with, and one digest must hold for
+both. `Authenticate` is outside every measured region, and the debug and
+release allocation ceilings hold on Rust 1.96.1 without a change.

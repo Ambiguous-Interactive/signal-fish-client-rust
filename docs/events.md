@@ -317,7 +317,8 @@ Carry arbitrary payloads between players. JSON payloads arrive as
 `GameDataEncoding` is one of `Json`, `MessagePack`, or `Rkyv`.
 
 On a connection that negotiated compact game data
-([`SignalFishConfig::enable_compact_game_data`](client.md#compact-game-data)),
+([`SignalFishConfig::compact_game_data`](client.md#compact-game-data), on by
+default for v3),
 both events come from compact binary frames. An `enc=json` frame arrives as
 `GameData` and a frame in the negotiated binary format as `GameDataBinary`.
 Each carries the frame's relay `seq`, the sender's `epoch`, and its class:

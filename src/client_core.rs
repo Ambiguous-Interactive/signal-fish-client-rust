@@ -11079,7 +11079,7 @@ mod tests {
         }
 
         #[test]
-        fn compact_game_data_is_requested_only_by_an_opted_in_v3_config() {
+        fn compact_game_data_is_requested_by_default_only_on_v3() {
             let requested =
                 |config: &SignalFishConfig| match ClientCore::authenticate_message(config) {
                     ClientMessage::Authenticate {
@@ -11088,29 +11088,57 @@ mod tests {
                     } => requested_capabilities,
                     other => panic!("authenticate_message must build Authenticate, got {other:?}"),
                 };
+            let room_and_compact = Some(vec![
+                ROOM_OPERATION_IDS_CAPABILITY.to_string(),
+                COMPACT_GAME_DATA_CAPABILITY.to_string(),
+            ]);
+            // Client issue #327: the request is on by default.
+            assert!(SignalFishConfig::new("app").compact_game_data);
             assert_eq!(requested(&SignalFishConfig::new("app")), None);
             assert_eq!(
-                requested(&SignalFishConfig::new("app").enable_compact_game_data()),
+                requested(
+                    &SignalFishConfig::new("app")
+                        .with_protocol_version(2)
+                        .with_transports([crate::protocol::TransportKind::Relay])
+                ),
                 None,
                 "compact frames need a v3 configuration"
             );
+            let mut default_v3 = room_and_compact.clone().unwrap();
+            if cfg!(feature = "game-data-codecs") {
+                default_v3.push(crate::protocol::GAME_DATA_CODECS_CAPABILITY.to_string());
+            }
             assert_eq!(
                 requested(&SignalFishConfig::new("app").enable_v3()),
+                Some(default_v3)
+            );
+            assert_eq!(
+                requested(
+                    &SignalFishConfig::new("app")
+                        .enable_v3()
+                        .disable_game_data_codecs()
+                ),
+                room_and_compact
+            );
+            // The app can turn the request off, and on again.
+            assert_eq!(
+                requested(
+                    &SignalFishConfig::new("app")
+                        .enable_v3()
+                        .disable_compact_game_data()
+                ),
                 Some(vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()])
             );
             assert_eq!(
                 requested(
                     &SignalFishConfig::new("app")
                         .enable_v3()
+                        .disable_compact_game_data()
                         .enable_compact_game_data()
                         .disable_game_data_codecs()
                 ),
-                Some(vec![
-                    ROOM_OPERATION_IDS_CAPABILITY.to_string(),
-                    COMPACT_GAME_DATA_CAPABILITY.to_string(),
-                ])
+                room_and_compact
             );
-            assert!(!SignalFishConfig::new("app").compact_game_data);
         }
 
         #[test]
@@ -12257,34 +12285,41 @@ mod tests {
 
             #[test]
             fn codecs_are_requested_only_with_compact_frames_on_v3() {
+                // A default v3 configuration requests both (client issue #327).
+                let both = (
+                    Some(vec![
+                        ROOM_OPERATION_IDS_CAPABILITY.to_string(),
+                        COMPACT_GAME_DATA_CAPABILITY.to_string(),
+                        GAME_DATA_CODECS_CAPABILITY.to_string(),
+                    ]),
+                    Some(vec![0, 1]),
+                );
+                assert_eq!(requested(&SignalFishConfig::new("app").enable_v3()), both);
                 assert_eq!(
                     requested(
                         &SignalFishConfig::new("app")
                             .enable_v3()
                             .enable_compact_game_data()
                     ),
-                    (
-                        Some(vec![
-                            ROOM_OPERATION_IDS_CAPABILITY.to_string(),
-                            COMPACT_GAME_DATA_CAPABILITY.to_string(),
-                            GAME_DATA_CODECS_CAPABILITY.to_string(),
-                        ]),
-                        Some(vec![0, 1])
-                    )
+                    both
                 );
                 assert_eq!(
                     requested(
                         &SignalFishConfig::new("app")
                             .enable_v3()
-                            .enable_compact_game_data()
                             .disable_game_data_codecs()
                     )
                     .1,
                     None
                 );
                 assert_eq!(
-                    requested(&SignalFishConfig::new("app").enable_v3()),
-                    (Some(vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()]), None)
+                    requested(
+                        &SignalFishConfig::new("app")
+                            .enable_v3()
+                            .disable_compact_game_data()
+                    ),
+                    (Some(vec![ROOM_OPERATION_IDS_CAPABILITY.to_string()]), None),
+                    "codecs need compact frames"
                 );
                 assert_eq!(
                     requested(&SignalFishConfig::new("app").enable_compact_game_data()),

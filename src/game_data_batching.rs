@@ -49,7 +49,7 @@ use crate::error::{Result, SignalFishError};
 /// the server charges the frame once against its rate limits. It takes
 /// effect only on a connection that negotiated compact game data and
 /// game-data codecs (see
-/// [`SignalFishConfig::enable_compact_game_data`](crate::SignalFishConfig::enable_compact_game_data)),
+/// [`SignalFishConfig::compact_game_data`](crate::SignalFishConfig::compact_game_data)),
 /// and only for binary game data. Each held message waits, so batching adds
 /// delay; it is off by default.
 ///
