@@ -600,6 +600,51 @@ fn a_new_offer_on_an_established_connection_reports_the_down_edge_first() {
 }
 
 #[test]
+fn a_refused_replacement_offer_keeps_the_live_connection() {
+    let mut pair = Pair::new(loopback(), loopback());
+    pair.connect_and_wait(true);
+    let (a, b) = (pair.a.id, pair.b.id);
+    let generation = pair.generation;
+
+    // An offer that parses but that str0m refuses (it has no DTLS
+    // fingerprint) reaches B as A's. B must keep the working connection.
+    let mut other = Side::new(loopback());
+    other.driver.connect(PlayerId::new_v4(), generation, true);
+    let Some(DriverEvent::Signal {
+        signal: PeerSignal::Offer(sdp),
+        ..
+    }) = other.driver.poll()
+    else {
+        panic!("an offer")
+    };
+    let refused: String = sdp
+        .split_inclusive("\r\n")
+        .filter(|line| !line.starts_with("a=fingerprint"))
+        .collect();
+    assert_ne!(refused, sdp, "the offer had a fingerprint to remove");
+    pair.b
+        .driver
+        .on_signal(a, generation, PeerSignal::Offer(refused));
+    pair.poll();
+    assert!(
+        !pair
+            .signals
+            .iter()
+            .any(|(from, signal)| *from == Who::B && matches!(signal, PeerSignal::Answer(_))),
+        "B answered a refused offer"
+    );
+
+    pair.a.driver.send(b, b"still-here");
+    pair.b.driver.send(a, b"me-too");
+    pair.run_until("data both ways", Duration::from_secs(10), |pair| {
+        pair.data(Who::B).contains(&b"still-here".to_vec())
+            && pair.data(Who::A).contains(&b"me-too".to_vec())
+    });
+    assert_eq!(pair.disconnected(Who::B), 0);
+    assert_eq!(pair.connected(Who::B), 1);
+}
+
+#[test]
 fn a_disconnect_is_reported_on_the_other_side_at_once() {
     // The side that disconnects sends a DTLS close notification, so the
     // other side reports the peer disconnected at once instead of after its
@@ -671,9 +716,43 @@ fn disconnect_retires_queued_output_for_the_peer() {
     );
 }
 
+/// What a fake STUN server sends before its real reply.
+#[derive(Clone, Copy)]
+enum Decoy {
+    None,
+    /// A success response with the request's transaction id and no mapped
+    /// address.
+    Damaged,
+    /// A success response with the request's transaction id and this mapped
+    /// address, sent from another socket.
+    OtherSource(SocketAddr),
+}
+
+/// A binding success response for `request` with this XOR-MAPPED-ADDRESS.
+fn binding_success(request: &[u8], mapped: SocketAddr) -> Vec<u8> {
+    let SocketAddr::V4(mapped) = mapped else {
+        panic!("an IPv4 test address")
+    };
+    let mut reply = vec![0x01, 0x01, 0x00, 0x0c];
+    reply.extend_from_slice(&request[4..20]);
+    reply.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+    reply.extend_from_slice(&(mapped.port() ^ 0x2112).to_be_bytes());
+    for (octet, key) in mapped.ip().octets().iter().zip([0x21, 0x12, 0xa4, 0x42]) {
+        reply.push(octet ^ key);
+    }
+    reply
+}
+
 /// Answers each STUN binding request with this XOR-MAPPED-ADDRESS.
 fn fake_stun_server(mapped: SocketAddr) -> SocketAddr {
+    fake_stun_server_with(mapped, Decoy::None)
+}
+
+/// Answers each STUN binding request with `decoy`, then (a moment later) with
+/// this XOR-MAPPED-ADDRESS.
+fn fake_stun_server_with(mapped: SocketAddr, decoy: Decoy) -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buffer = [0_u8; 1500];
@@ -681,20 +760,52 @@ fn fake_stun_server(mapped: SocketAddr) -> SocketAddr {
             if length < 20 || buffer[0..2] != [0x00, 0x01] {
                 continue;
             }
-            let SocketAddr::V4(mapped) = mapped else {
-                panic!("an IPv4 test address")
-            };
-            let mut reply = vec![0x01, 0x01, 0x00, 0x0c];
-            reply.extend_from_slice(&buffer[4..20]);
-            reply.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
-            reply.extend_from_slice(&(mapped.port() ^ 0x2112).to_be_bytes());
-            for (octet, key) in mapped.ip().octets().iter().zip([0x21, 0x12, 0xa4, 0x42]) {
-                reply.push(octet ^ key);
+            let request = &buffer[..length];
+            match decoy {
+                Decoy::None => {}
+                Decoy::Damaged => {
+                    let mut damaged = vec![0x01, 0x01, 0x00, 0x00];
+                    damaged.extend_from_slice(&request[4..20]);
+                    let _ = socket.send_to(&damaged, from);
+                }
+                Decoy::OtherSource(decoy_mapped) => {
+                    let _ = other.send_to(&binding_success(request, decoy_mapped), from);
+                }
             }
-            let _ = socket.send_to(&reply, from);
+            if !matches!(decoy, Decoy::None) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = socket.send_to(&binding_success(request, mapped), from);
         }
     });
     address
+}
+
+/// Gathers with `server` until a server-reflexive candidate trickles, and
+/// returns its candidate line.
+fn first_reflexive_candidate(server: SocketAddr) -> String {
+    let mut side = Side::new(loopback());
+    side.driver.connect(PlayerId::new_v4(), None, true);
+    side.driver
+        .set_ice_servers(&[ice_server(format!("stun:{server}"))]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        while let Some(event) = side.driver.poll() {
+            if let DriverEvent::Signal {
+                signal: PeerSignal::IceCandidate(payload),
+                ..
+            } = event
+            {
+                let init: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                let line = init["candidate"].as_str().unwrap().to_owned();
+                if line.contains("typ srflx") {
+                    return line;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "no server-reflexive candidate");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn ice_server(url: String) -> IceServer {
@@ -743,6 +854,23 @@ fn stun_gathering_trickles_a_server_reflexive_candidate() {
         assert!(Instant::now() < deadline, "no server-reflexive candidate");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn a_damaged_stun_reply_does_not_end_the_query() {
+    let mapped: SocketAddr = "192.0.2.52:7777".parse().unwrap();
+    let server = fake_stun_server_with(mapped, Decoy::Damaged);
+    let line = first_reflexive_candidate(server);
+    assert!(line.contains("192.0.2.52 7777"), "{line}");
+}
+
+#[test]
+fn a_stun_reply_from_another_address_does_not_count() {
+    let mapped: SocketAddr = "192.0.2.53:8888".parse().unwrap();
+    let decoy: SocketAddr = "198.51.100.9:9999".parse().unwrap();
+    let server = fake_stun_server_with(mapped, Decoy::OtherSource(decoy));
+    let line = first_reflexive_candidate(server);
+    assert!(line.contains("192.0.2.53 8888"), "{line}");
 }
 
 #[test]

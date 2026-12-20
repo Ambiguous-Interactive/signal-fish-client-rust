@@ -91,6 +91,11 @@ Signal Fish reference engines:
 | `reliable` | yes | reliable | `MeshController::send_to` or `DriverHandle::send` |
 | `unreliable` | no | no retransmissions | `DriverHandle::send` |
 
+The driver refuses a `reliable` channel from the other side that is not
+ordered and reliable, because `send_to` relies on that mode. The peer then
+does not connect, and the game uses the relay. Any mode is accepted for
+`unreliable`.
+
 On the first connection, the driver reports a peer connected when both
 channels are open. After the reliable channel closes and opens again, it
 reports the peer connected when the reliable channel is open; the

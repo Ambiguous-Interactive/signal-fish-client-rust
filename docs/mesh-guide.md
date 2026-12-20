@@ -126,6 +126,10 @@ reference engines:
 | `reliable` | yes | reliable | `MeshController::send_to` or `DriverHandle::send` |
 | `unreliable` | no | no retransmissions | `DriverHandle::send` |
 
+The driver refuses a `reliable` channel from the other side that is not
+ordered and reliable, so `send_to` never uses a channel that can lose
+messages. Such a peer does not connect, and the game uses the relay.
+
 On the first connection, `MeshEvent::PeerConnected` arrives when both
 channels are open. `DriverHandle` also reads a channel's negotiated mode,
 closes a channel and opens it again. Closing the reliable channel reports the

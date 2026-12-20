@@ -129,6 +129,7 @@ impl Str0mDriver {
             events: VecDeque::new(),
             data_events: 0,
             data_limit: EVENT_DATA_LIMIT,
+            channel_configs: channel_config,
             reflexive: Vec::new(),
             stun: Vec::new(),
             stun_epoch: 0,
@@ -382,6 +383,9 @@ struct Core {
     data_events: usize,
     /// The limit for `data_events` ([`EVENT_DATA_LIMIT`]; tests lower it).
     data_limit: usize,
+    /// The modes this side opens its channels with ([`channel_config`];
+    /// tests change them).
+    channel_configs: fn(Channel) -> ChannelConfig,
     reflexive: Vec<Candidate>,
     stun: Vec<StunQuery>,
     stun_epoch: u64,
@@ -405,6 +409,23 @@ fn channel_config(channel: Channel) -> ChannelConfig {
             reliability: Reliability::MaxRetransmits { retransmits: 0 },
             ..ChannelConfig::default()
         },
+    }
+}
+
+/// Whether a channel's negotiated mode keeps the promise of its label. The
+/// `reliable` channel must be ordered with no retransmission or lifetime
+/// limit. The `unreliable` channel promises nothing, so any mode serves.
+fn keeps_its_promise(rtc: &mut Rtc, channel_id: ChannelId, channel: Channel) -> bool {
+    match channel {
+        Channel::Unreliable => true,
+        Channel::Reliable => rtc
+            .channel(channel_id)
+            .and_then(|handle| {
+                handle
+                    .config()
+                    .map(|config| config.ordered && config.reliability == Reliability::Reliable)
+            })
+            .unwrap_or(false),
     }
 }
 
@@ -510,9 +531,10 @@ impl Core {
         self.disconnect(id);
         let mut peer = self.new_peer(generation, initiate, now);
         if initiate {
+            let configs = self.channel_configs;
             let mut api = peer.rtc.sdp_api();
-            let reliable = api.add_channel_with_config(channel_config(Channel::Reliable));
-            let unreliable = api.add_channel_with_config(channel_config(Channel::Unreliable));
+            let reliable = api.add_channel_with_config(configs(Channel::Reliable));
+            let unreliable = api.add_channel_with_config(configs(Channel::Unreliable));
             let Some((offer, pending)) = api.apply() else {
                 tracing::warn!("signal-fish-webrtc: str0m made no offer");
                 return;
@@ -590,19 +612,34 @@ impl Core {
             .get(&id)
             .is_some_and(|peer| peer.pending_offer.is_none() && !peer.described && !peer.done);
         let initiate = self.peers.get(&id).is_some_and(|peer| peer.initiate);
-        let early = if reuse {
-            Vec::new()
-        } else {
-            let early = self
+        // A replacement connection takes the offer first, so an offer that
+        // str0m refuses leaves the current connection in place.
+        let mut replacement = (!reuse).then(|| self.new_peer(generation, initiate, now));
+        let accepted = match replacement.as_mut() {
+            Some(peer) => peer.rtc.sdp_api().accept_offer(offer),
+            None => match self.peers.get_mut(&id) {
+                Some(peer) => peer.rtc.sdp_api().accept_offer(offer),
+                None => return,
+            },
+        };
+        let answer = match accepted {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::debug!(%error, "signal-fish-webrtc: an offer was refused");
+                return;
+            }
+        };
+        if let Some(mut peer) = replacement {
+            peer.early_candidates = self
                 .peers
                 .get_mut(&id)
-                .map(|peer| std::mem::take(&mut peer.early_candidates))
+                .map(|old| std::mem::take(&mut old.early_candidates))
                 .unwrap_or_default();
             let replaced = self
                 .peers
                 .get(&id)
-                .filter(|peer| peer.connected && !peer.done)
-                .map(|peer| peer.generation);
+                .filter(|old| old.connected && !old.done)
+                .map(|old| old.generation);
             // The remote side started again, so its old connection is gone:
             // end this one without a close notification.
             self.remove_peer(id, false);
@@ -614,20 +651,10 @@ impl Core {
                     generation: old_generation,
                 });
             }
-            let peer = self.new_peer(generation, initiate, now);
             self.peers.insert(id, peer);
-            early
-        };
+        }
         let Some(peer) = self.peers.get_mut(&id) else {
             return;
-        };
-        peer.early_candidates.extend(early);
-        let answer = match peer.rtc.sdp_api().accept_offer(offer) {
-            Ok(answer) => answer,
-            Err(error) => {
-                tracing::debug!(%error, "signal-fish-webrtc: an offer was refused");
-                return;
-            }
         };
         peer.mid = sdp_mid(sdp);
         peer.described = true;
@@ -742,16 +769,14 @@ impl Core {
     }
 
     fn open_channel(&mut self, id: PlayerId, channel: Channel, now: Instant) -> bool {
+        let configs = self.channel_configs;
         let Some(peer) = self.peers.get_mut(&id) else {
             return false;
         };
         if !peer.described || peer.done || peer.slot(channel).id.is_some() {
             return false;
         }
-        let channel_id = peer
-            .rtc
-            .direct_api()
-            .create_data_channel(channel_config(channel));
+        let channel_id = peer.rtc.direct_api().create_data_channel(configs(channel));
         let slot = peer.slot_mut(channel);
         slot.id = Some(channel_id);
         slot.local = true;
@@ -990,13 +1015,19 @@ impl Core {
         let Some(id) = stun::transaction_id(&datagram.bytes) else {
             return false;
         };
-        let Some(position) = self.stun.iter().position(|query| query.id == id) else {
+        // Only the queried server, answering on the socket that asked, can
+        // end a query.
+        let Some(position) = self.stun.iter().position(|query| {
+            query.id == id && query.server == datagram.source && query.socket == datagram.local
+        }) else {
             return false;
         };
-        let query = self.stun.swap_remove(position);
+        // A reply without a mapped address (an error response, or a damaged
+        // one) ends nothing: the query sends again and waits for a usable one.
         let Some(mapped) = stun::mapped_address(&datagram.bytes) else {
             return true;
         };
+        let query = self.stun.swap_remove(position);
         self.add_reflexive(mapped, query.socket);
         true
     }
@@ -1041,6 +1072,16 @@ fn map_event(
                 _ => return false,
             };
             if peer.discarded.contains(&channel_id) {
+                return false;
+            }
+            if !keeps_its_promise(&mut peer.rtc, channel_id, channel) {
+                // `send` relies on the reliable channel, so a `reliable`
+                // channel that can drop or reorder messages never counts.
+                // It is not tracked, so data on it is dropped.
+                tracing::debug!(
+                    "signal-fish-webrtc: a reliable channel without ordered, reliable delivery was refused"
+                );
+                peer.rtc.direct_api().close_data_channel(channel_id);
                 return false;
             }
             let (current, local) = {
@@ -1187,6 +1228,56 @@ mod tests {
         let config =
             DriverConfig::default().with_local_addresses(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         Str0mDriver::new(config).unwrap()
+    }
+
+    #[test]
+    fn a_reliable_channel_that_can_lose_messages_does_not_count() {
+        // A peer opens `reliable` unordered with no retransmissions. `send`
+        // would lose or reorder messages on it, so neither side may report
+        // the peer connected, and the answerer keeps no reliable channel.
+        fn lossy(channel: Channel) -> ChannelConfig {
+            ChannelConfig {
+                ordered: false,
+                reliability: Reliability::MaxRetransmits { retransmits: 0 },
+                ..channel_config(channel)
+            }
+        }
+        let (mut a, mut b) = (loopback(), loopback());
+        lock(&a.core).channel_configs = lossy;
+        let (a_id, b_id) = (PlayerId::new_v4(), PlayerId::new_v4());
+        let generation = Some(SessionGeneration::new_v4());
+        a.connect(b_id, generation, true);
+        b.connect(a_id, generation, false);
+        let deadline = Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+        let mut settled: Option<Instant> = None;
+        loop {
+            while let Some(event) = a.poll() {
+                match event {
+                    DriverEvent::Signal { signal, .. } => b.on_signal(a_id, generation, signal),
+                    DriverEvent::Connected { .. } => panic!("A connected on a lossy channel"),
+                    _ => {}
+                }
+            }
+            while let Some(event) = b.poll() {
+                match event {
+                    DriverEvent::Signal { signal, .. } => a.on_signal(b_id, generation, signal),
+                    DriverEvent::Connected { .. } => panic!("B connected on a lossy channel"),
+                    _ => {}
+                }
+            }
+            // The unreliable channel opening shows the connection works; the
+            // reliable open travels with it, so wait a little longer for it.
+            if settled.is_none() && b.handle().is_open(a_id, Channel::Unreliable) {
+                settled = Instant::now().checked_add(Duration::from_millis(500));
+            }
+            if settled.is_some_and(|at| Instant::now() >= at) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the connection never opened");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!b.handle().is_open(a_id, Channel::Reliable));
+        assert_eq!(b.handle().channel_mode(a_id, Channel::Reliable), None);
     }
 
     #[test]
