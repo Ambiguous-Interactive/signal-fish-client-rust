@@ -2256,6 +2256,7 @@ mod ci_workflow_policy {
         "test",
         "server-mesh-e2e",
         "webrtc-driver-e2e",
+        "webrtc-browser-interop",
         "msrv",
         "webrtc-msrv",
         "doc",
@@ -2348,6 +2349,42 @@ mod ci_workflow_policy {
         }
 
         Ok(())
+    }
+
+    /// The driver runs against a browser `RTCPeerConnection` (client issue
+    /// #333): the run must fail closed when the ignored tests skip, the
+    /// Playwright pin must key its browser cache, and the gate must need it.
+    #[test]
+    fn ci_runs_the_webrtc_driver_against_a_browser() {
+        let contents = ci_contents();
+        let job = extract_job_block(&contents, "webrtc-browser-interop")
+            .expect("CI must contain the WebRTC browser interop job");
+        for contract in [
+            "PLAYWRIGHT_VERSION: \"1.62.1\"",
+            "key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}",
+            "npm install --no-save --no-package-lock \"playwright@${PLAYWRIGHT_VERSION}\"",
+            "npx playwright install --with-deps chromium",
+            "SIGNAL_FISH_BROWSER_PEER=\"${PWD}/scripts/webrtc-browser-peer.mjs\"",
+            "cargo test --locked -p signal-fish-webrtc --test browser_interop -- --ignored --test-threads=1",
+            "grep -Fq 'test result: ok. 7 passed; 0 failed; 0 ignored'",
+        ] {
+            assert!(
+                job.contains(contract),
+                "the WebRTC browser interop job must keep: {contract}"
+            );
+        }
+        let ignored = read_project_file("crates/signal-fish-webrtc/tests/browser_interop.rs")
+            .matches("#[ignore")
+            .count();
+        assert_eq!(
+            ignored, 7,
+            "the job's pass count must match the ignored browser tests"
+        );
+        let required = extract_job_block(&contents, "required").expect("CI must gate on required");
+        assert!(
+            required.contains("webrtc-browser-interop"),
+            "CI Required must need the WebRTC browser interop job"
+        );
     }
 
     #[test]
