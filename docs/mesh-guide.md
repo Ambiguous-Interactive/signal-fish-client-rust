@@ -33,6 +33,20 @@ Use mesh when you have (or are willing to integrate) a WebRTC stack and want
 direct peer-to-peer data. Stay on the relay floor if you want zero extra
 dependencies. The choice is per-client: see [Protocol Versioning](protocol-versioning.md).
 
+Mesh suits rooms of 2 to 8 players: each player uploads one copy of each
+message to each peer, which stays small at that size. For a native game, use
+the [`signal-fish-webrtc`](#native-driver-signal-fish-webrtc) crate. A direct
+path also has costs:
+
+- Each player sees the IP addresses of its peers.
+- The server applies no rate limits and no size caps to direct traffic, so
+  check what a peer sends before you use it.
+
+The server's
+[Choose a Session Topology](https://ambiguous-interactive.github.io/signal-fish-server/concepts/choosing-a-topology/)
+page gives the numbers, the choice for larger rooms (a host topology), and
+when to stay on the relay.
+
 ---
 
 ## Signaling-only boundary
