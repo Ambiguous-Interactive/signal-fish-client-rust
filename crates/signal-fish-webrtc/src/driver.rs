@@ -22,10 +22,15 @@ use crate::{Channel, ChannelMode, Delivery, DriverConfig, SendError};
 /// arrives. Later ones are dropped (a peer sends a handful).
 const EARLY_CANDIDATE_LIMIT: usize = 64;
 
-/// The most driver events queued while the controller does not poll. Later
-/// data messages are dropped (the seam's `send` is best effort); connection
-/// and signaling events are always queued.
+/// The most data messages queued while the controller does not poll. At this
+/// limit the driver stops reading a connection's str0m output until the
+/// controller takes events: str0m keeps the rest, and SCTP flow control slows
+/// the sender, so no reliable message is lost. Connection and signaling
+/// events are always queued.
 const EVENT_DATA_LIMIT: usize = 4096;
+
+/// The most outputs read from a connection while it sends its close.
+const CLOSE_OUTPUT_LIMIT: usize = 64;
 
 /// The most remote addresses remembered for routing early datagrams.
 const ROUTE_LIMIT: usize = 256;
@@ -62,6 +67,15 @@ pub struct Str0mDriver {
 pub struct DriverHandle {
     core: Arc<Mutex<Core>>,
     inbox: Inbox,
+}
+
+impl Drop for Str0mDriver {
+    /// Closes every connection and releases the sockets. A [`DriverHandle`]
+    /// that outlives the driver reaches no peer: `send` returns
+    /// [`SendError::UnknownPeer`].
+    fn drop(&mut self) {
+        lock(&self.core).shut_down();
+    }
 }
 
 impl std::fmt::Debug for Str0mDriver {
@@ -114,6 +128,7 @@ impl Str0mDriver {
             peers: HashMap::new(),
             events: VecDeque::new(),
             data_events: 0,
+            data_limit: EVENT_DATA_LIMIT,
             reflexive: Vec::new(),
             stun: Vec::new(),
             stun_epoch: 0,
@@ -284,6 +299,8 @@ impl WebRtcDriver for Str0mDriver {
 struct Slot {
     id: Option<ChannelId>,
     open: bool,
+    /// This side created the channel.
+    local: bool,
 }
 
 /// One peer connection.
@@ -299,6 +316,12 @@ struct Peer {
     held_offer: Option<String>,
     /// Whether the remote description is applied.
     described: bool,
+    /// This side's offer made the connection (its answer was accepted).
+    offerer: bool,
+    /// Channels closed because both sides opened the same label at once.
+    /// Their open and close events are ignored; data that arrived on them
+    /// before the close is still delivered.
+    discarded: Vec<ChannelId>,
     early_candidates: Vec<Candidate>,
     /// The `a=mid` of the data m-section, for candidate payloads.
     mid: Option<String>,
@@ -357,6 +380,8 @@ struct Core {
     events: VecDeque<DriverEvent>,
     /// Queued [`DriverEvent::Data`] events.
     data_events: usize,
+    /// The limit for `data_events` ([`EVENT_DATA_LIMIT`]; tests lower it).
+    data_limit: usize,
     reflexive: Vec<Candidate>,
     stun: Vec<StunQuery>,
     stun_epoch: u64,
@@ -391,6 +416,22 @@ fn sdp_mid(sdp: &str) -> Option<String> {
 }
 
 impl Core {
+    fn shut_down(&mut self) {
+        let ids: Vec<PlayerId> = self.peers.keys().copied().collect();
+        for id in ids {
+            self.disconnect(id);
+        }
+        // Dropping a socket stops its reader thread.
+        self.sockets.clear();
+        self.events.clear();
+        self.data_events = 0;
+        self.reflexive.clear();
+        self.stun.clear();
+        // A STUN thread that is still resolving names finds a new epoch.
+        self.stun_epoch = self.stun_epoch.wrapping_add(1);
+        self.routes.clear();
+    }
+
     fn pop_event(&mut self) -> Option<DriverEvent> {
         let event = self.events.pop_front()?;
         if matches!(event, DriverEvent::Data { .. }) {
@@ -425,6 +466,8 @@ impl Core {
             pending_offer: None,
             held_offer: None,
             described: false,
+            offerer: false,
+            discarded: Vec::new(),
             early_candidates: Vec::new(),
             mid: None,
             reliable: Slot::default(),
@@ -477,8 +520,16 @@ impl Core {
             let sdp = offer.to_sdp_string();
             peer.mid = sdp_mid(&sdp);
             peer.pending_offer = Some(pending);
-            peer.reliable.id = Some(reliable);
-            peer.unreliable.id = Some(unreliable);
+            peer.reliable = Slot {
+                id: Some(reliable),
+                open: false,
+                local: true,
+            };
+            peer.unreliable = Slot {
+                id: Some(unreliable),
+                open: false,
+                local: true,
+            };
             self.events.push_back(DriverEvent::Signal {
                 peer: id,
                 generation,
@@ -547,7 +598,22 @@ impl Core {
                 .get_mut(&id)
                 .map(|peer| std::mem::take(&mut peer.early_candidates))
                 .unwrap_or_default();
-            self.disconnect(id);
+            let replaced = self
+                .peers
+                .get(&id)
+                .filter(|peer| peer.connected && !peer.done)
+                .map(|peer| peer.generation);
+            // The remote side started again, so its old connection is gone:
+            // end this one without a close notification.
+            self.remove_peer(id, false);
+            if let Some(old_generation) = replaced {
+                // The controller sees the down edge before the new connection's
+                // up edge.
+                self.events.push_back(DriverEvent::Disconnected {
+                    peer: id,
+                    generation: old_generation,
+                });
+            }
             let peer = self.new_peer(generation, initiate, now);
             self.peers.insert(id, peer);
             early
@@ -565,6 +631,7 @@ impl Core {
         };
         peer.mid = sdp_mid(sdp);
         peer.described = true;
+        peer.offerer = false;
         for candidate in std::mem::take(&mut peer.early_candidates) {
             peer.rtc.add_remote_candidate(candidate);
         }
@@ -591,6 +658,11 @@ impl Core {
             return;
         }
         peer.described = true;
+        peer.offerer = true;
+        // The remote side answered this side's offer, so an offer it sent
+        // during glare is obsolete. A later flip to answerer keeps this
+        // connection.
+        peer.held_offer = None;
         for candidate in std::mem::take(&mut peer.early_candidates) {
             peer.rtc.add_remote_candidate(candidate);
         }
@@ -680,13 +752,25 @@ impl Core {
             .rtc
             .direct_api()
             .create_data_channel(channel_config(channel));
-        peer.slot_mut(channel).id = Some(channel_id);
+        let slot = peer.slot_mut(channel);
+        slot.id = Some(channel_id);
+        slot.local = true;
         self.flush(id, now);
         true
     }
 
     fn disconnect(&mut self, id: PlayerId) {
+        self.remove_peer(id, true);
+    }
+
+    /// Removes a peer. With `notify`, its connection sends an SCTP shutdown
+    /// and a DTLS close notification first, so the remote side reports the
+    /// end at once instead of after its ICE consent timeout.
+    fn remove_peer(&mut self, id: PlayerId, notify: bool) {
         if let Some(mut peer) = self.peers.remove(&id) {
+            if notify {
+                close_rtc(&mut peer.rtc, &self.sockets);
+            }
             peer.rtc.disconnect();
         }
         self.routes.retain(|_, owner| *owner != id);
@@ -784,6 +868,7 @@ impl Core {
             peers,
             events,
             data_events,
+            data_limit,
             ..
         } = self;
         let Some(peer) = peers.get_mut(&id) else {
@@ -791,6 +876,12 @@ impl Core {
         };
         let mut failed = false;
         while !peer.done && peer.rtc.is_alive() {
+            if *data_events >= *data_limit {
+                // Leave the rest in str0m until the controller takes events.
+                // The due timer makes the next pump read on from here.
+                peer.timeout = Some(now);
+                break;
+            }
             match peer.rtc.poll_output() {
                 Ok(Output::Transmit(transmit)) => {
                     if let Some(socket) = sockets.iter().find(|s| s.local() == transmit.source) {
@@ -834,6 +925,7 @@ impl Core {
         peer.connected = false;
         peer.reliable.open = false;
         peer.unreliable.open = false;
+        close_rtc(&mut peer.rtc, &self.sockets);
         peer.rtc.disconnect();
         if report {
             self.events.push_back(DriverEvent::Disconnected {
@@ -948,7 +1040,31 @@ fn map_event(
                 label if label == Channel::Unreliable.label() => Channel::Unreliable,
                 _ => return false,
             };
+            if peer.discarded.contains(&channel_id) {
+                return false;
+            }
+            let (current, local) = {
+                let slot = peer.slot(channel);
+                (slot.id, slot.local)
+            };
+            if let Some(current) = current.filter(|current| *current != channel_id) {
+                // Both sides opened this label at once, so DCEP made two
+                // streams. Both sides keep the channel of the side that
+                // offered this connection and close the other one, so they
+                // send on the same stream.
+                if local {
+                    let loser = if peer.offerer { channel_id } else { current };
+                    peer.rtc.direct_api().close_data_channel(loser);
+                    peer.discarded.push(loser);
+                    if loser == channel_id {
+                        return false;
+                    }
+                }
+            }
             let slot = peer.slot_mut(channel);
+            if slot.id != Some(channel_id) {
+                slot.local = false;
+            }
             slot.id = Some(channel_id);
             slot.open = true;
             // The first connection waits for both channels, so a game can
@@ -965,7 +1081,8 @@ fn map_event(
             }
         }
         Event::ChannelData(data) => {
-            if peer.channel_by_id(data.id).is_some() && *data_events < EVENT_DATA_LIMIT {
+            // `flush` stops reading before the queue passes its limit.
+            if peer.channel_by_id(data.id).is_some() || peer.discarded.contains(&data.id) {
                 *data_events = data_events.saturating_add(1);
                 events.push_back(DriverEvent::Data {
                     peer: id,
@@ -975,6 +1092,10 @@ fn map_event(
             }
         }
         Event::ChannelClose(channel_id) => {
+            if let Some(index) = peer.discarded.iter().position(|id| *id == channel_id) {
+                peer.discarded.swap_remove(index);
+                return false;
+            }
             let Some(channel) = peer.channel_by_id(channel_id) else {
                 return false;
             };
@@ -995,9 +1116,34 @@ fn map_event(
         Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
             return peer.established;
         }
+        // The remote side closed the connection (a DTLS close notification)
+        // or the SCTP association was lost. Nothing reopens it.
+        Event::Closed => return true,
         _ => {}
     }
     false
+}
+
+/// Starts the close of `rtc` and sends its close output: an SCTP shutdown and
+/// a DTLS close notification. str0m does not wait for replies.
+fn close_rtc(rtc: &mut Rtc, sockets: &[LocalSocket]) {
+    if !rtc.is_alive() || rtc.close().is_err() {
+        return;
+    }
+    for _ in 0..CLOSE_OUTPUT_LIMIT {
+        match rtc.poll_output() {
+            Ok(Output::Transmit(transmit)) => {
+                if let Some(socket) = sockets.iter().find(|s| s.local() == transmit.source) {
+                    socket.send_to(&transmit.contents, transmit.destination);
+                }
+            }
+            Ok(Output::Event(_)) => {}
+            Ok(Output::Timeout(_)) | Err(_) => return,
+        }
+        if !rtc.is_alive() {
+            return;
+        }
+    }
 }
 
 fn event_peer(event: &DriverEvent) -> PlayerId {
@@ -1035,5 +1181,53 @@ mod tests {
             unreliable.reliability,
             Reliability::MaxRetransmits { retransmits: 0 }
         );
+    }
+
+    fn loopback() -> Str0mDriver {
+        let config =
+            DriverConfig::default().with_local_addresses(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        Str0mDriver::new(config).unwrap()
+    }
+
+    #[test]
+    fn a_burst_past_the_queue_limit_loses_no_reliable_message() {
+        // With a queue limit of 8, one datagram carries more data messages
+        // than that, so the driver must stop reading and resume once the
+        // controller takes events, not drop the rest.
+        let (mut a, mut b) = (loopback(), loopback());
+        lock(&b.core).data_limit = 8;
+        let (a_id, b_id) = (PlayerId::new_v4(), PlayerId::new_v4());
+        let generation = Some(SessionGeneration::new_v4());
+        a.connect(b_id, generation, true);
+        b.connect(a_id, generation, false);
+        let total: u8 = 80;
+        let (mut connected, mut sent, mut received) = (0_u8, false, Vec::new());
+        let deadline = Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+        while received.len() < usize::from(total) {
+            assert!(Instant::now() < deadline, "received {received:?}");
+            while let Some(event) = a.poll() {
+                match event {
+                    DriverEvent::Signal { signal, .. } => b.on_signal(a_id, generation, signal),
+                    DriverEvent::Connected { .. } => connected = connected.saturating_add(1),
+                    _ => {}
+                }
+            }
+            while let Some(event) = b.poll() {
+                match event {
+                    DriverEvent::Signal { signal, .. } => a.on_signal(b_id, generation, signal),
+                    DriverEvent::Connected { .. } => connected = connected.saturating_add(1),
+                    DriverEvent::Data { data, .. } => received.extend(data),
+                    DriverEvent::Disconnected { .. } => panic!("disconnected"),
+                }
+            }
+            if connected == 2 && !sent {
+                for index in 0..total {
+                    a.send(b_id, &[index]);
+                }
+                sent = true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(received, (0..total).collect::<Vec<_>>());
     }
 }

@@ -19,9 +19,22 @@ Browser (WASM) games keep the browser's `RTCPeerConnection`.
 
 ## Usage
 
+```toml
+signal-fish-client = { version = "0.14.0", features = ["mesh", "tokio-runtime", "transport-websocket"] }
+signal-fish-webrtc = "0.14.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+```
+
+The example connects to a local server with `ws://`. For a `wss://` server,
+add the `tls` feature to `signal-fish-client`. The crate's
+[`mesh_chat`](examples/mesh_chat.rs) example runs the complete flow for two
+players: join, ready, start, and exchange on both channels.
+
 ```rust,no_run
+use std::time::Duration;
+
 use signal_fish_client::webrtc::{MeshController, MeshEvent};
-use signal_fish_client::{SignalFishConfig, WebSocketTransport};
+use signal_fish_client::{JoinRoomParams, SignalFishConfig, SignalFishEvent, WebSocketTransport};
 use signal_fish_webrtc::{Channel, DriverConfig, Str0mDriver};
 
 #[tokio::main]
@@ -29,17 +42,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let driver = Str0mDriver::new(DriverConfig::default())?;
     // A handle reaches the driver after the controller owns it.
     let handle = driver.handle();
-    let transport = WebSocketTransport::connect("wss://example.com/v2/ws").await?;
+    let transport = WebSocketTransport::connect("ws://127.0.0.1:3536/v2/ws").await?;
     let mut mesh = MeshController::start(transport, SignalFishConfig::new("my-app"), driver);
-    while let Some(event) = mesh.recv().await {
-        match event {
-            // `send_to` uses the reliable channel.
-            MeshEvent::PeerConnected(peer) => mesh.send_to(peer, b"hello"),
-            MeshEvent::Data { from, data } => {
-                // The unreliable channel suits frequent state updates.
-                let _ = handle.send(from, Channel::Unreliable, &data);
+    let mut peers = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+        tokio::select! {
+            event = mesh.recv() => match event {
+                // Join a room, then mark this player ready. When every player
+                // is ready, one of them calls `mesh.start_game()` and the server
+                // plans the mesh.
+                Some(MeshEvent::Signaling(event)) => match *event {
+                    SignalFishEvent::Authenticated { .. } => {
+                        mesh.join_room(JoinRoomParams::new("my-game", "player"))?;
+                    }
+                    SignalFishEvent::RoomJoined { .. } => mesh.set_ready()?,
+                    _ => {}
+                },
+                // `send_to` uses the reliable channel.
+                Some(MeshEvent::PeerConnected(peer)) => {
+                    mesh.send_to(peer, b"hello");
+                    peers.push(peer);
+                }
+                Some(MeshEvent::PeerDisconnected(peer)) => peers.retain(|known| *known != peer),
+                Some(MeshEvent::Data { from, data }) => println!("{from}: {} bytes", data.len()),
+                None => break,
+            },
+            // Send frequent state updates on the unreliable channel from a
+            // timer, not in reply to received data.
+            _ = tick.tick() => {
+                for peer in &peers {
+                    let _ = handle.send(*peer, Channel::Unreliable, b"state");
+                }
             }
-            _ => {}
         }
     }
     Ok(())
@@ -56,7 +91,11 @@ Signal Fish reference engines:
 | `reliable` | yes | reliable | `MeshController::send_to` or `DriverHandle::send` |
 | `unreliable` | no | no retransmissions | `DriverHandle::send` |
 
-The driver reports a peer connected when both channels are open.
+On the first connection, the driver reports a peer connected when both
+channels are open. After the reliable channel closes and opens again, it
+reports the peer connected when the reliable channel is open; the
+unreliable channel can still be closed, and `DriverHandle::send` on it
+returns `SendError::NotOpen`.
 `DriverHandle` also reads a channel's negotiated mode (`channel_mode`), closes
 a channel (`close_channel`) and opens it again (`open_channel`). Closing the
 reliable channel reports the peer disconnected; opening it again reports the

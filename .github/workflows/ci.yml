@@ -342,16 +342,12 @@ jobs:
           set -euo pipefail
           server_bin="$(find .signal-fish-server -type f -name signal-fish-server -print -quit)"
           chmod +x "${server_bin}"
-          # Fail closed: the tests skip without a server, so require that all
-          # three ran and passed.
+          # Fail closed: require that all three ran and passed (each test also
+          # fails when SIGNAL_FISH_SERVER_BIN is unset).
           SIGNAL_FISH_SERVER_BIN="${PWD}/${server_bin}" \
             cargo test --locked -p signal-fish-webrtc --test real_server -- --ignored \
             | tee "${RUNNER_TEMP}/webrtc-e2e.log"
           grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored' "${RUNNER_TEMP}/webrtc-e2e.log"
-          if grep -Fq 'skipping: SIGNAL_FISH_SERVER_BIN is not set' "${RUNNER_TEMP}/webrtc-e2e.log"; then
-            printf 'A WebRTC driver test skipped without the server.\n' >&2
-            exit 1
-          fi
 
   # ──────────────────────────────────────────────────────────────
   # MSRV — verify minimum supported Rust version (1.87.0)

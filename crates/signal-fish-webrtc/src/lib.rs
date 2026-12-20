@@ -9,23 +9,48 @@
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::time::Duration;
+//!
 //! use signal_fish_client::webrtc::{MeshController, MeshEvent};
-//! use signal_fish_client::{SignalFishConfig, WebSocketTransport};
+//! use signal_fish_client::{JoinRoomParams, SignalFishConfig, SignalFishEvent, WebSocketTransport};
 //! use signal_fish_webrtc::{Channel, DriverConfig, Str0mDriver};
 //!
 //! let driver = Str0mDriver::new(DriverConfig::default())?;
+//! // A handle reaches the driver after the controller owns it.
 //! let handle = driver.handle();
-//! let transport = WebSocketTransport::connect("wss://example.com/v2/ws").await?;
+//! let transport = WebSocketTransport::connect("ws://127.0.0.1:3536/v2/ws").await?;
 //! let mut mesh = MeshController::start(transport, SignalFishConfig::new("my-app"), driver);
-//! while let Some(event) = mesh.recv().await {
-//!     match event {
-//!         // `send_to` uses the reliable channel.
-//!         MeshEvent::PeerConnected(peer) => mesh.send_to(peer, b"hello"),
-//!         MeshEvent::Data { from, data } => {
-//!             // The unreliable channel suits frequent state updates.
-//!             let _ = handle.send(from, Channel::Unreliable, &data);
+//! let mut peers = Vec::new();
+//! let mut tick = tokio::time::interval(Duration::from_millis(50));
+//! loop {
+//!     tokio::select! {
+//!         event = mesh.recv() => match event {
+//!             // Join a room, then mark this player ready. When every player
+//!             // is ready, one of them calls `mesh.start_game()` and the server
+//!             // plans the mesh.
+//!             Some(MeshEvent::Signaling(event)) => match *event {
+//!                 SignalFishEvent::Authenticated { .. } => {
+//!                     mesh.join_room(JoinRoomParams::new("my-game", "player"))?;
+//!                 }
+//!                 SignalFishEvent::RoomJoined { .. } => mesh.set_ready()?,
+//!                 _ => {}
+//!             },
+//!             // `send_to` uses the reliable channel.
+//!             Some(MeshEvent::PeerConnected(peer)) => {
+//!                 mesh.send_to(peer, b"hello");
+//!                 peers.push(peer);
+//!             }
+//!             Some(MeshEvent::PeerDisconnected(peer)) => peers.retain(|known| *known != peer),
+//!             Some(MeshEvent::Data { from, data }) => println!("{from}: {} bytes", data.len()),
+//!             None => break,
+//!         },
+//!         // Send frequent state updates on the unreliable channel from a
+//!         // timer, not in reply to received data.
+//!         _ = tick.tick() => {
+//!             for peer in &peers {
+//!                 let _ = handle.send(*peer, Channel::Unreliable, b"state");
+//!             }
 //!         }
-//!         _ => {}
 //!     }
 //! }
 //! # Ok(())
@@ -150,7 +175,6 @@ impl DriverConfig {
 
 /// Why [`DriverHandle::send`] did not send a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum SendError {
     /// The driver has no connection to the peer.
     UnknownPeer,

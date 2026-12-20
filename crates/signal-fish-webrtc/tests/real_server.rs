@@ -48,10 +48,12 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
-/// Starts the server from `SIGNAL_FISH_SERVER_BIN`. Returns `None` when the
-/// variable is unset.
-async fn spawn_server() -> Option<(ServerGuard, String)> {
-    let bin = std::env::var("SIGNAL_FISH_SERVER_BIN").ok()?;
+/// Starts the server from `SIGNAL_FISH_SERVER_BIN`. A test that runs without
+/// it fails: these tests are ignored unless asked for, and CI must not count
+/// a run without a server as a pass.
+async fn spawn_server() -> (ServerGuard, String) {
+    let bin = std::env::var("SIGNAL_FISH_SERVER_BIN")
+        .expect("set SIGNAL_FISH_SERVER_BIN to a signal-fish-server binary");
     let port = free_port();
     let child = Command::new(&bin)
         .env("SIGNAL_FISH__PORT", port.to_string())
@@ -77,19 +79,7 @@ async fn spawn_server() -> Option<(ServerGuard, String)> {
             Err(error) => panic!("server did not become ready on port {port}: {error}"),
         }
     }
-    Some((guard, format!("ws://127.0.0.1:{port}/v2/ws")))
-}
-
-macro_rules! server_or_skip {
-    () => {
-        match spawn_server().await {
-            Some(server) => server,
-            None => {
-                eprintln!("skipping: SIGNAL_FISH_SERVER_BIN is not set");
-                return;
-            }
-        }
-    };
+    (guard, format!("ws://127.0.0.1:{port}/v2/ws"))
 }
 
 // ── Players ─────────────────────────────────────────────────────────
@@ -332,7 +322,7 @@ async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a Signal Fish server; set SIGNAL_FISH_SERVER_BIN"]
 async fn three_players_connect_in_both_offer_roles_and_exchange_on_both_channels() {
-    let (_server, url) = server_or_skip!();
+    let (_server, url) = spawn_server().await;
     let mut room = start_room(
         &url,
         vec![
@@ -442,7 +432,7 @@ async fn three_players_connect_in_both_offer_roles_and_exchange_on_both_channels
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a Signal Fish server; set SIGNAL_FISH_SERVER_BIN"]
 async fn a_channel_closes_and_opens_again() {
-    let (_server, url) = server_or_skip!();
+    let (_server, url) = spawn_server().await;
     let mut room = start_room(
         &url,
         vec![("alpha", loopback_v4()), ("bravo", loopback_v4())],
@@ -508,7 +498,7 @@ async fn a_channel_closes_and_opens_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a Signal Fish server; set SIGNAL_FISH_SERVER_BIN"]
 async fn a_pair_that_cannot_connect_falls_back_to_the_server_relay() {
-    let (_server, url) = server_or_skip!();
+    let (_server, url) = spawn_server().await;
     // An IPv4-only driver and an IPv6-only driver share no candidate pair, as
     // two peers behind NATs that need TURN share no working pair.
     let timeout = Duration::from_secs(2);

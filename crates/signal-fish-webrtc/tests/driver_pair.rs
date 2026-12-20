@@ -488,6 +488,174 @@ fn a_pair_with_no_common_address_family_reports_disconnected() {
 }
 
 #[test]
+fn both_sides_reopening_a_channel_at_once_settle_on_one_stream() {
+    let mut pair = Pair::new(loopback(), loopback());
+    pair.connect_and_wait(true);
+    let (a, b) = (pair.a.id, pair.b.id);
+    assert!(pair.a.handle.close_channel(b, Channel::Reliable));
+    pair.run_until("both sides disconnected", Duration::from_secs(10), |pair| {
+        pair.disconnected(Who::A) == 1 && pair.disconnected(Who::B) == 1
+    });
+
+    // Both sides reopen before either hears from the other: DCEP opens two
+    // streams with the same label, and both sides must keep the same one.
+    assert!(pair.a.handle.open_channel(b, Channel::Reliable));
+    assert!(pair.b.handle.open_channel(a, Channel::Reliable));
+    pair.run_until(
+        "both sides connected again",
+        Duration::from_secs(10),
+        |pair| pair.connected(Who::A) == 2 && pair.connected(Who::B) == 2,
+    );
+    for index in 0..20_u8 {
+        pair.a
+            .handle
+            .send(b, Channel::Reliable, &[1, index])
+            .unwrap();
+        pair.b
+            .handle
+            .send(a, Channel::Reliable, &[2, index])
+            .unwrap();
+    }
+    pair.run_until(
+        "20 reliable messages each way",
+        Duration::from_secs(10),
+        |pair| pair.data(Who::A).len() == 20 && pair.data(Who::B).len() == 20,
+    );
+    let expected = |tag: u8| (0..20_u8).map(|index| vec![tag, index]).collect::<Vec<_>>();
+    assert_eq!(pair.data(Who::B), expected(1));
+    assert_eq!(pair.data(Who::A), expected(2));
+    assert_eq!(pair.disconnected(Who::A) + pair.disconnected(Who::B), 2);
+}
+
+#[test]
+fn a_flip_to_answerer_after_glare_keeps_the_answered_connection() {
+    let mut pair = Pair::new(loopback(), loopback());
+    let generation = pair.generation;
+    let (a, b) = (pair.a.id, pair.b.id);
+    // Glare: each side holds the other's offer. The flip reaches B, so B
+    // answers A's offer and A's connection is made by A's own offer.
+    pair.a.driver.connect(b, generation, true);
+    pair.b.driver.connect(a, generation, true);
+    pair.poll();
+    pair.deliver();
+    pair.poll();
+    pair.b.driver.connect(a, generation, false);
+    pair.run_until("both sides connected", Duration::from_secs(10), |pair| {
+        pair.connected(Who::A) == 1 && pair.connected(Who::B) == 1
+    });
+
+    // A later flip of A to answerer in the same generation must not apply
+    // the offer A held during the glare: that offer is obsolete.
+    pair.a.driver.connect(b, generation, false);
+    pair.a.driver.send(b, b"after-flip");
+    pair.run_until("a reliable message", Duration::from_secs(10), |pair| {
+        pair.data(Who::B).contains(&b"after-flip".to_vec())
+    });
+    assert_eq!(pair.disconnected(Who::A) + pair.disconnected(Who::B), 0);
+    assert!(pair.signals.is_empty(), "no new offer or answer");
+}
+
+#[test]
+fn a_new_offer_on_an_established_connection_reports_the_down_edge_first() {
+    let mut pair = Pair::new(loopback(), loopback());
+    pair.connect_and_wait(true);
+    let (a, b) = (pair.a.id, pair.b.id);
+    let generation = pair.generation;
+
+    // A starts the handshake again in the same generation. Its new offer
+    // reaches B before B reads anything else from A.
+    pair.a.driver.disconnect(b);
+    pair.a.driver.connect(b, generation, true);
+    let offer = std::iter::from_fn(|| pair.a.driver.poll())
+        .find_map(|event| match event {
+            DriverEvent::Signal {
+                signal: signal @ PeerSignal::Offer(_),
+                ..
+            } => Some(signal),
+            _ => None,
+        })
+        .expect("A's new offer");
+    pair.b.driver.on_signal(a, generation, offer);
+    pair.run_until(
+        "both sides connected again",
+        Duration::from_secs(10),
+        |pair| pair.connected(Who::A) == 2 && pair.connected(Who::B) == 2,
+    );
+
+    let b_edges: Vec<&str> = pair
+        .events
+        .iter()
+        .filter(|(side, _)| *side == Who::B)
+        .filter_map(|(_, event)| match event {
+            DriverEvent::Connected { .. } => Some("up"),
+            DriverEvent::Disconnected { .. } => Some("down"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(b_edges, ["up", "down", "up"]);
+    pair.a.driver.send(b, b"new-connection");
+    pair.run_until("a reliable message", Duration::from_secs(10), |pair| {
+        pair.data(Who::B).contains(&b"new-connection".to_vec())
+    });
+}
+
+#[test]
+fn a_disconnect_is_reported_on_the_other_side_at_once() {
+    // The side that disconnects sends a DTLS close notification, so the
+    // other side reports the peer disconnected at once instead of after its
+    // ICE consent timeout.
+    let mut pair = Pair::new(loopback(), loopback());
+    pair.connect_and_wait(true);
+    let b = pair.b.id;
+    let started = Instant::now();
+    pair.a.driver.disconnect(b);
+    pair.run_until(
+        "B reports A disconnected",
+        Duration::from_secs(30),
+        |pair| pair.disconnected(Who::B) == 1,
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        pair.disconnected(Who::A),
+        0,
+        "the side that disconnected reports nothing"
+    );
+}
+
+#[test]
+fn dropping_the_driver_closes_its_connections_and_its_handles() {
+    let mut pair = Pair::new(loopback(), loopback());
+    pair.connect_and_wait(true);
+    let b = pair.b.id;
+    let retained = pair.a.handle.clone();
+    let started = Instant::now();
+    drop(std::mem::replace(
+        &mut pair.a.driver,
+        Str0mDriver::new(loopback()).unwrap(),
+    ));
+
+    assert_eq!(
+        retained.send(b, Channel::Reliable, b"x"),
+        Err(SendError::UnknownPeer)
+    );
+    assert!(!retained.is_open(b, Channel::Unreliable));
+    pair.run_until(
+        "B reports A disconnected",
+        Duration::from_secs(30),
+        |pair| pair.disconnected(Who::B) == 1,
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn disconnect_retires_queued_output_for_the_peer() {
     let mut side = Side::new(loopback());
     let peer = PlayerId::new_v4();

@@ -83,6 +83,8 @@ signal-fish-webrtc = "0.14.0"
 ```
 
 ```rust,ignore
+use std::time::Duration;
+
 use signal_fish_client::webrtc::{MeshController, MeshEvent};
 use signal_fish_webrtc::{Channel, DriverConfig, Str0mDriver};
 
@@ -90,15 +92,28 @@ let driver = Str0mDriver::new(DriverConfig::default())?;
 // The handle reaches the driver after the controller owns it.
 let handle = driver.handle();
 let mut mesh = MeshController::start(transport, config, driver);
-while let Some(event) = mesh.recv().await {
-    match event {
-        // `send_to` uses the reliable channel.
-        MeshEvent::PeerConnected(peer) => mesh.send_to(peer, b"hello"),
-        // The unreliable channel suits frequent state updates.
-        MeshEvent::Data { from, .. } => {
-            let _ = handle.send(from, Channel::Unreliable, b"state");
+let mut peers = Vec::new();
+let mut tick = tokio::time::interval(Duration::from_millis(50));
+loop {
+    tokio::select! {
+        event = mesh.recv() => match event {
+            // `send_to` uses the reliable channel.
+            Some(MeshEvent::PeerConnected(peer)) => {
+                mesh.send_to(peer, b"hello");
+                peers.push(peer);
+            }
+            Some(MeshEvent::PeerDisconnected(peer)) => peers.retain(|known| *known != peer),
+            Some(MeshEvent::Data { from, data }) => apply_update(from, &data),
+            Some(MeshEvent::Signaling(_)) => {} // Join, ready, and start as above.
+            None => break,
+        },
+        // Send frequent state updates on the unreliable channel from a
+        // timer, not in reply to received data.
+        _ = tick.tick() => {
+            for peer in &peers {
+                let _ = handle.send(*peer, Channel::Unreliable, b"state");
+            }
         }
-        _ => {}
     }
 }
 ```
@@ -111,9 +126,11 @@ reference engines:
 | `reliable` | yes | reliable | `MeshController::send_to` or `DriverHandle::send` |
 | `unreliable` | no | no retransmissions | `DriverHandle::send` |
 
-`MeshEvent::PeerConnected` arrives when both channels are open.
-`DriverHandle` also reads a channel's negotiated mode, closes a channel and
-opens it again. Closing the reliable channel reports the peer disconnected.
+On the first connection, `MeshEvent::PeerConnected` arrives when both
+channels are open. `DriverHandle` also reads a channel's negotiated mode,
+closes a channel and opens it again. Closing the reliable channel reports the
+peer disconnected; opening it again reports the peer connected when the
+reliable channel is open, even if the unreliable channel is still closed.
 
 The driver offers a host candidate for each local address and a
 server-reflexive candidate from each `stun:` server of the session plan. It
