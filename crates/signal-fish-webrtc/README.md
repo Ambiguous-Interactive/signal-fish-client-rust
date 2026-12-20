@@ -139,6 +139,16 @@ its latest assignment: an offer that crosses the remote side's offer is held
 until the role flip arrives, and an offer in flight stays valid if this side
 becomes the answerer.
 
+## Browser interoperability
+
+CI runs the driver against an `RTCPeerConnection` in headless Chromium
+(`tests/browser_interop.rs` and `scripts/webrtc-browser-peer.mjs`). The tests
+cover both offer roles, data on both channels with the channel modes, a
+channel close and reopen from either side, and a prompt disconnect report
+from either side. The browser keeps its default settings, so its host
+candidates are mDNS names: the pair connects through the browser's checks to
+the driver's candidates. The test file's header tells how to run them.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
