@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- New crate `signal-fish-webrtc`: `Str0mDriver`, a native WebRTC data-channel
+  driver for `MeshController`, built on str0m 0.26 (Rust 1.89.0; its DTLS
+  builds the aws-lc C library). Each peer gets an ordered reliable channel
+  and an unordered unreliable channel; the first `PeerConnected` arrives when
+  both are open, and a `reliable` channel that is not ordered and reliable is
+  refused. A new offer from a connected peer replaces the connection only
+  after str0m accepts it, and the peer's `PeerDisconnected` still arrives
+  first. A full UDP send buffer drops datagrams instead of blocking, and a new
+  session plan replaces the STUN candidates. A cloneable `DriverHandle` sends on either channel, reads a
+  channel's negotiated mode, and closes and opens a channel. The driver offers
+  host candidates and STUN server-reflexive candidates; it does not use TURN,
+  so a pair that cannot connect directly is reported disconnected after
+  `DriverConfig::connect_timeout` and the game uses the server relay. A
+  disconnect, or dropping the driver, sends a close notification, so the
+  other side reports the peer disconnected at once. (#333)
 - **Breaking:** `promote_to_mesh()` on both drivers and the
   `SignalFishClientApi` trait asks a finalized relay-floor room to promote to
   mesh + WebRTC through the correlated room-operation envelope. The exhaustive

@@ -18,7 +18,9 @@ frame-driven engines such as Godot.
 
 The SDK does not provide a game engine, rollback implementation, or WebRTC
 backend. It handles the Signal Fish protocol while your game owns simulation
-and peer networking.
+and peer networking. For direct peer links in a native Rust game, the
+companion `signal-fish-webrtc` crate is a ready WebRTC data-channel driver for
+the SDK's mesh.
 
 ## Start here
 
@@ -92,6 +94,7 @@ before depending on `main`.
 | Native or web Godot 4.5 game | `SignalFishPollingClient` with `signal-fish-client-godot` |
 | Browser or another frame-driven host | `SignalFishPollingClient` with your own `Transport` |
 | Custom async network stack | `SignalFishClient` with your own `Transport + Send` |
+| Native game with direct peer links | `MeshController` with `signal-fish-webrtc` |
 
 Start with protocol v2 relay unless you need Server 0.8 delivery
 accountability or WebRTC mesh signaling. Opt into those features deliberately;
@@ -136,12 +139,18 @@ batching (`with_game_data_batching`) sends several binary messages in one
 compressed frame. The codec crate also supports Rust 1.87.0 and builds the
 bundled C zstd library, so it needs a C compiler for its target; build with
 `default-features = false` to leave it out.
+The `signal-fish-webrtc` crate (a native WebRTC data-channel driver for the
+mesh, built on str0m) requires Rust 1.89.0 and builds the aws-lc C library
+for DTLS, so it also needs a C compiler for its target.
 
 Desktop targets are first-class: `cargo check` passes for every target
 (including tests) on Windows (MSVC and GNU) and macOS ARM64, and the full
 build-and-test matrix runs on Linux CI. The opt-in `tls` feature uses
 `ring`, which supports those targets when its target C toolchain is
 available; `signal-fish-codec` needs that toolchain for zstd in the same way.
+The cross-target checks leave out `signal-fish-webrtc`, whose aws-lc build
+needs the target C toolchain; Linux CI builds and tests it, including through a
+real server.
 Browser (wasm32-unknown-unknown) and Emscripten builds are covered by
 dedicated CI lanes.
 

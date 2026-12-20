@@ -42,6 +42,10 @@ media. It ferries WebRTC *signals* (offers, answers, ICE candidates) and
 orchestrates the handshake; you bring the WebRTC backend. This keeps the core
 crate small and lets you pick the backend that fits your platform.
 
+For a native Rust game, the companion
+[`signal-fish-webrtc`](#native-driver-signal-fish-webrtc) crate is a ready
+backend. Browser (WASM) games use the browser's `RTCPeerConnection`.
+
 ---
 
 ## Enabling mesh
@@ -63,6 +67,87 @@ it can fulfill.
     Only call `enable_mesh()` if you actually bridge the resulting signaling
     events to a WebRTC implementation (or use `MeshController`). See
     [Protocol Versioning](protocol-versioning.md#opting-in).
+
+---
+
+## Native driver: `signal-fish-webrtc`
+
+`signal-fish-webrtc` implements `WebRtcDriver` on the sans-I/O
+[str0m](https://crates.io/crates/str0m) stack for Linux, macOS and Windows. It
+needs Rust 1.89.0 and a C compiler for the target (str0m's DTLS builds the
+aws-lc library).
+
+```toml
+signal-fish-client = { version = "0.14.0", features = ["mesh", "tokio-runtime", "transport-websocket"] }
+signal-fish-webrtc = "0.14.0"
+```
+
+```rust,ignore
+use std::time::Duration;
+
+use signal_fish_client::webrtc::{MeshController, MeshEvent};
+use signal_fish_webrtc::{Channel, DriverConfig, Str0mDriver};
+
+let driver = Str0mDriver::new(DriverConfig::default())?;
+// The handle reaches the driver after the controller owns it.
+let handle = driver.handle();
+let mut mesh = MeshController::start(transport, config, driver);
+let mut peers = Vec::new();
+let mut tick = tokio::time::interval(Duration::from_millis(50));
+loop {
+    tokio::select! {
+        event = mesh.recv() => match event {
+            // `send_to` uses the reliable channel.
+            Some(MeshEvent::PeerConnected(peer)) => {
+                mesh.send_to(peer, b"hello");
+                peers.push(peer);
+            }
+            Some(MeshEvent::PeerDisconnected(peer)) => peers.retain(|known| *known != peer),
+            Some(MeshEvent::Data { from, data }) => apply_update(from, &data),
+            Some(MeshEvent::Signaling(_)) => {} // Join, ready, and start as above.
+            None => break,
+        },
+        // Send frequent state updates on the unreliable channel from a
+        // timer, not in reply to received data.
+        _ = tick.tick() => {
+            for peer in &peers {
+                let _ = handle.send(*peer, Channel::Unreliable, b"state");
+            }
+        }
+    }
+}
+```
+
+Each peer connection has two data channels, the layout of the Signal Fish
+reference engines:
+
+| Label | Ordered | Delivery | Send with |
+| --- | --- | --- | --- |
+| `reliable` | yes | reliable | `MeshController::send_to` or `DriverHandle::send` |
+| `unreliable` | no | no retransmissions | `DriverHandle::send` |
+
+The driver refuses a `reliable` channel from the other side that is not
+ordered and reliable, so `send_to` never uses a channel that can lose
+messages. Such a peer does not connect, and the game uses the relay.
+
+On the first connection, `MeshEvent::PeerConnected` arrives when both
+channels are open. `DriverHandle` also reads a channel's negotiated mode,
+closes a channel and opens it again. Closing the reliable channel reports the
+peer disconnected; opening it again reports the peer connected when the
+reliable channel is open, even if the unreliable channel is still closed.
+
+The driver offers a host candidate for each local address and a
+server-reflexive candidate from each `stun:` server of the session plan. It
+does not use `turn:` servers: a pair that cannot connect directly gets
+`MeshEvent::PeerDisconnected` after `DriverConfig::connect_timeout` (10 seconds
+by default), and the game sends that peer's data through the server relay.
+
+Run the crate's `mesh_chat` example against a local server to see two players
+connect:
+
+```sh
+SIGNAL_FISH_URL=ws://127.0.0.1:3536/v2/ws cargo run -p signal-fish-webrtc --example mesh_chat
+```
 
 ---
 

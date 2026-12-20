@@ -1272,8 +1272,10 @@ mod workflow_existence {
             "portability.yml must run the check with --locked against the matrix target"
         );
         assert!(
-            workflow.contains("--exclude signal-fish-codec --all-targets"),
-            "portability.yml must exclude the codec crate (zstd-sys needs the target C toolchain)"
+            workflow
+                .contains("--exclude signal-fish-codec --exclude signal-fish-webrtc --all-targets"),
+            "portability.yml must exclude the codec crate (zstd-sys needs the target C toolchain) \
+             and the WebRTC driver crate (aws-lc-sys needs the target C toolchain)"
         );
         assert!(
             workflow.contains("cron: \"30 6 * * 1\""),
@@ -2253,7 +2255,9 @@ mod ci_workflow_policy {
         "clippy",
         "test",
         "server-mesh-e2e",
+        "webrtc-driver-e2e",
         "msrv",
+        "webrtc-msrv",
         "doc",
         "deny",
         "publish-dry-run",
@@ -2359,6 +2363,59 @@ mod ci_workflow_policy {
                  The main CI pipeline must include all of: {REQUIRED_JOBS:?}."
             );
         }
+    }
+
+    /// The signal-fish-webrtc driver runs through a pinned server binary
+    /// (client issue #333): the digest must be the manifest's, the run must
+    /// fail closed when the ignored tests skip, and the MSRV job must use the
+    /// crate's declared rust-version.
+    #[test]
+    fn ci_pins_the_webrtc_driver_server_and_msrv() {
+        let contents = ci_contents();
+        let job = extract_job_block(&contents, "webrtc-driver-e2e")
+            .expect("CI must contain the WebRTC driver E2E job");
+        let compatibility: toml::Value =
+            toml::from_str(&read_project_file("tests/compatibility.toml"))
+                .expect("compatibility manifest must parse");
+        let digest = compatibility["server_release_artifacts"]
+            ["signal-fish-server-v0.17.0-x86_64-unknown-linux-gnu.tar.gz"]
+            .as_str()
+            .expect("the 0.17.0 release digest must be a string");
+        assert!(
+            job.contains("SERVER_VERSION: \"0.17.0\"")
+                && job.contains(&format!("SERVER_SHA256: \"{digest}\"")),
+            "the WebRTC driver job must pin server 0.17.0 to the manifest digest {digest}"
+        );
+        assert!(
+            job.contains(
+                "printf '%s  %s\\n' \"${SERVER_SHA256}\" \"${asset}\" | sha256sum --check"
+            ),
+            "the WebRTC driver job must verify the pinned digest"
+        );
+        assert!(
+            job.contains(
+                "cargo test --locked -p signal-fish-webrtc --test real_server -- --ignored"
+            ),
+            "the WebRTC driver job must run the ignored real-server tests"
+        );
+        assert!(
+            job.contains("grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored'"),
+            "the WebRTC driver job must fail unless all three real-server tests ran"
+        );
+
+        let msrv = extract_job_block(&contents, "webrtc-msrv")
+            .expect("CI must contain the WebRTC driver MSRV job");
+        let crate_msrv = read_project_file("crates/signal-fish-webrtc/Cargo.toml")
+            .lines()
+            .find(|line| line.starts_with("rust-version"))
+            .and_then(|line| line.split('"').nth(1))
+            .map(std::string::ToString::to_string)
+            .expect("the driver crate must declare a quoted rust-version");
+        assert!(
+            msrv.contains(&format!("toolchain: {crate_msrv}"))
+                && msrv.contains("cargo test --locked -p signal-fish-webrtc"),
+            "the WebRTC driver MSRV job must test the crate with Rust {crate_msrv}"
+        );
     }
 
     #[test]

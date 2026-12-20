@@ -86,6 +86,14 @@ fn compatibility_manifest_binds_exact_server_artifacts() {
             .as_str(),
         Some("4c1b3c530188a75618e9f98ebbaa7a328fb4a7fc835e014c57e72ebb9fec088f")
     );
+    // The server the signal-fish-webrtc driver tests run through (client
+    // issue #333). It is not the runtime compatibility binding above.
+    assert_eq!(
+        manifest["server_release_artifacts"]
+            ["signal-fish-server-v0.17.0-x86_64-unknown-linux-gnu.tar.gz"]
+            .as_str(),
+        Some("034fd0c4a5546c397aed40bf0f7bafd93637005723c3f43b43264e8261bffe67")
+    );
 
     let wire_provenance: toml::Value = toml::from_str(
         &fs::read_to_string(root.join("tests/wire-samples/PROVENANCE.toml"))
