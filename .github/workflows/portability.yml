@@ -19,7 +19,9 @@
 # its `zstd-sys` build script compiles the bundled C zstd for the target (an
 # ubuntu host has no MSVC or Apple C toolchain), so those targets rely on
 # upstream zstd-rs coverage. The "workspace default" cell is therefore the
-# default feature set minus `game-data-codecs`.
+# default feature set minus `game-data-codecs`. The lanes also exclude
+# `signal-fish-webrtc`: its str0m DTLS stack builds the C library aws-lc-sys
+# for the target, so those targets rely on upstream aws-lc-rs coverage.
 #
 # The concurrency group includes the event name so scheduled and manual runs
 # on the same ref do not cancel each other.
@@ -98,4 +100,4 @@ jobs:
           save-if: ${{ strategy.job-index == 0 }}
 
       - name: Check workspace compiles for target
-        run: cargo check ${{ matrix.cell.flags }} --exclude signal-fish-codec --all-targets --locked --target ${{ matrix.target }}
+        run: cargo check ${{ matrix.cell.flags }} --exclude signal-fish-codec --exclude signal-fish-webrtc --all-targets --locked --target ${{ matrix.target }}

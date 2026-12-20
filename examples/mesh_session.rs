@@ -15,7 +15,9 @@
 //!
 //! In a real game, replace [`DemoDriver`] with a wrapper around a real WebRTC
 //! backend (str0m, webrtc-rs, or the browser's `RTCPeerConnection` via web-sys)
-//! — the integration points are marked with `// REAL DRIVER:` comments.
+//! — the integration points are marked with `// REAL DRIVER:` comments. For a
+//! native game, the `signal-fish-webrtc` crate is a ready str0m driver; its
+//! `mesh_chat` example runs against a real server.
 //!
 //! ## Running
 //!

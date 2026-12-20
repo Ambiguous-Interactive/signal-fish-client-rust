@@ -1,0 +1,57 @@
+[package]
+name = "signal-fish-webrtc"
+version.workspace = true
+publish = ["crates-io"]
+edition = "2021"
+license = "MIT"
+authors = ["Ambiguous Interactive <eli@theambiguous.co>"]
+description = "Native WebRTC data-channel driver (str0m) for the Signal Fish client SDK mesh"
+repository = "https://github.com/Ambiguous-Interactive/signal-fish-client-rust"
+homepage = "https://Ambiguous-Interactive.github.io/signal-fish-client-rust/"
+documentation = "https://docs.rs/signal-fish-webrtc"
+keywords = ["webrtc", "gamedev", "multiplayer", "p2p", "networking"]
+categories = ["game-development", "network-programming"]
+# str0m 0.26 needs Rust 1.89. The core crate keeps its own MSRV (1.87) and
+# does not depend on this crate.
+rust-version = "1.89.0"
+readme = "README.md"
+include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[dependencies]
+# The `WebRtcDriver` seam and the `MeshWaker` it registers (tokio-runtime).
+signal-fish-client = { workspace = true, features = ["mesh", "tokio-runtime"] }
+# Sans-I/O WebRTC: ICE, DTLS, SCTP and data channels. No default features: the
+# defaults add an HTTP server for str0m's own examples. Its DTLS certificate
+# generation always builds aws-lc, so `aws-lc-rs` is also the smallest crypto
+# choice (see Ambiguous-Interactive/signal-fish-client-rust#333).
+str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }
+# The matchbox-compatible `IceCandidate` payload (an `RTCIceCandidateInit` JSON).
+serde_json = "1.0.68"
+# Random STUN transaction ids (already in the core crate's graph).
+uuid = { version = "1", features = ["v4"] }
+tracing = "0.1.35"
+
+[dev-dependencies]
+signal-fish-client = { workspace = true, features = ["mesh", "tokio-runtime", "transport-websocket"] }
+tokio = { version = "1.50", features = ["full"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Kept in lockstep with the core crate's panic-free and overflow policy.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+dbg_macro = "deny"
+exit = "deny"
+mem_forget = "deny"

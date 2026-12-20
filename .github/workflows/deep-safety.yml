@@ -28,6 +28,8 @@ on:
       - Cargo.toml
       # The codec crate's decoders are a fuzz subject.
       - crates/signal-fish-codec/**
+      # The WebRTC driver's reader threads and shared state are a TSan subject.
+      - crates/signal-fish-webrtc/**
       - fuzz/**
       - scripts/cargo-retry.sh
       # Every production source change re-runs the analyzers: the drivers and

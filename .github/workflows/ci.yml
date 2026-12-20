@@ -307,6 +307,53 @@ jobs:
               -- --ignored --exact --test-threads=1
 
   # ──────────────────────────────────────────────────────────────
+  # WebRTC driver E2E — signal-fish-webrtc through a pinned server: a
+  # three-player mesh in both offer roles on both channels, channel close
+  # and reopen, and the relay fallback when ICE fails.
+  # ──────────────────────────────────────────────────────────────
+  webrtc-driver-e2e:
+    name: WebRTC driver E2E (0.17.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: fmt
+    env:
+      SERVER_VERSION: "0.17.0"
+      SERVER_SHA256: "034fd0c4a5546c397aed40bf0f7bafd93637005723c3f43b43264e8261bffe67"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2.9.2
+      - name: Download pinned Signal Fish server
+        run: |
+          set -euo pipefail
+          asset="signal-fish-server-v${SERVER_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          base="https://github.com/Ambiguous-Interactive/signal-fish-server/releases/download/v${SERVER_VERSION}"
+          curl --fail --location --retry 5 --retry-all-errors --output "${asset}" "${base}/${asset}"
+          printf '%s  %s\n' "${SERVER_SHA256}" "${asset}" | sha256sum --check
+          mkdir -p .signal-fish-server
+          tar -xzf "${asset}" -C .signal-fish-server
+      - name: Run the WebRTC driver tests through the server
+        run: |
+          set -euo pipefail
+          server_bin="$(find .signal-fish-server -type f -name signal-fish-server -print -quit)"
+          chmod +x "${server_bin}"
+          # Fail closed: the tests skip without a server, so require that all
+          # three ran and passed.
+          SIGNAL_FISH_SERVER_BIN="${PWD}/${server_bin}" \
+            cargo test --locked -p signal-fish-webrtc --test real_server -- --ignored \
+            | tee "${RUNNER_TEMP}/webrtc-e2e.log"
+          grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored' "${RUNNER_TEMP}/webrtc-e2e.log"
+          if grep -Fq 'skipping: SIGNAL_FISH_SERVER_BIN is not set' "${RUNNER_TEMP}/webrtc-e2e.log"; then
+            printf 'A WebRTC driver test skipped without the server.\n' >&2
+            exit 1
+          fi
+
+  # ──────────────────────────────────────────────────────────────
   # MSRV — verify minimum supported Rust version (1.87.0)
   # ──────────────────────────────────────────────────────────────
   msrv:
@@ -403,6 +450,28 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.2
       - name: Test adapter with its MSRV
         run: cargo test --locked -p signal-fish-client-godot
+
+  # ──────────────────────────────────────────────────────────────
+  # WebRTC driver MSRV — str0m 0.26 requires a newer compiler than core
+  # ──────────────────────────────────────────────────────────────
+  webrtc-msrv:
+    name: WebRTC driver MSRV (1.89.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: fmt
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install driver Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.89.0
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2.9.2
+      - name: Test the driver with its MSRV
+        run: cargo test --locked -p signal-fish-webrtc
 
   # ──────────────────────────────────────────────────────────────
   # Documentation — ensure docs build cleanly
@@ -523,7 +592,7 @@ jobs:
   required:
     name: CI Required
     if: ${{ always() }}
-    needs: [fmt, spell-check, clippy, test, server-mesh-e2e, msrv, adapter-msrv, doc, deny, performance-contract, publish-dry-run]
+    needs: [fmt, spell-check, clippy, test, server-mesh-e2e, webrtc-driver-e2e, msrv, adapter-msrv, webrtc-msrv, doc, deny, performance-contract, publish-dry-run]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
