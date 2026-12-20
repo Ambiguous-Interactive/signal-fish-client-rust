@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an unordered unreliable channel; the first `PeerConnected` arrives when
   both are open, and a `reliable` channel that is not ordered and reliable is
   refused. A new offer from a connected peer replaces the connection only
-  after str0m accepts it. A cloneable `DriverHandle` sends on either channel, reads a
+  after str0m accepts it, and the peer's `PeerDisconnected` still arrives
+  first. A full UDP send buffer drops datagrams instead of blocking, and a new
+  session plan replaces the STUN candidates. A cloneable `DriverHandle` sends on either channel, reads a
   channel's negotiated mode, and closes and opens a channel. The driver offers
   host candidates and STUN server-reflexive candidates; it does not use TURN,
   so a pair that cannot connect directly is reported disconnected after

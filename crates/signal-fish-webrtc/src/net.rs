@@ -6,6 +6,7 @@
 //! the controller when the next str0m timer is due, so ICE, DTLS and SCTP
 //! timers run on time while no signaling event arrives.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -28,6 +29,14 @@ const IDLE_WAIT: Duration = Duration::from_millis(50);
 
 /// The shortest read timeout (a zero timeout is an error on some platforms).
 const MIN_WAIT: Duration = Duration::from_millis(1);
+
+/// The longest a send waits for room in a full send buffer. The driver sends
+/// while it holds its lock, so a full buffer must not block the controller.
+const SEND_WAIT: Duration = Duration::from_millis(1);
+
+/// How long a socket drops datagrams after a send found its buffer full, so
+/// one pump waits for a full buffer at most once.
+const FULL_PAUSE: Duration = Duration::from_millis(10);
 
 /// A received datagram.
 pub(crate) struct Datagram {
@@ -104,12 +113,15 @@ pub(crate) struct LocalSocket {
     socket: Arc<UdpSocket>,
     local: SocketAddr,
     stop: Arc<AtomicBool>,
+    /// Sends are dropped until then: the send buffer was full.
+    full_until: Cell<Option<Instant>>,
 }
 
 impl LocalSocket {
     /// Binds a socket on `ip` (port 0) and starts its reader thread.
     pub(crate) fn bind(ip: IpAddr, inbox: &Inbox) -> std::io::Result<Self> {
         let socket = Arc::new(UdpSocket::bind(SocketAddr::new(ip, 0))?);
+        socket.set_write_timeout(Some(SEND_WAIT))?;
         let local = socket.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let reader = Reader {
@@ -125,6 +137,7 @@ impl LocalSocket {
             socket,
             local,
             stop,
+            full_until: Cell::new(None),
         })
     }
 
@@ -136,8 +149,21 @@ impl LocalSocket {
     /// Sends one datagram. A failed send is a lost datagram, which ICE,
     /// DTLS and SCTP already tolerate.
     pub(crate) fn send_to(&self, bytes: &[u8], destination: SocketAddr) {
+        let now = Instant::now();
+        if self.full_until.get().is_some_and(|until| now < until) {
+            return;
+        }
         if let Err(error) = self.socket.send_to(bytes, destination) {
+            self.note_send_error(error.kind(), now);
             tracing::debug!(%error, "signal-fish-webrtc: a UDP send failed");
+        }
+    }
+
+    /// A send that timed out found the send buffer full: drop the next
+    /// datagrams for [`FULL_PAUSE`] instead of waiting again.
+    fn note_send_error(&self, kind: ErrorKind, now: Instant) {
+        if matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            self.full_until.set(now.checked_add(FULL_PAUSE));
         }
     }
 }
@@ -235,6 +261,35 @@ impl Reader {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_send_buffer_pauses_sends_instead_of_blocking() {
+        let inbox: Inbox = Arc::default();
+        let socket = LocalSocket::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), &inbox).unwrap();
+        assert!(socket.socket.write_timeout().unwrap().is_some());
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buffer = [0_u8; 16];
+
+        socket.note_send_error(ErrorKind::ConnectionRefused, Instant::now());
+        socket.send_to(b"sent", receiver.local_addr().unwrap());
+        assert_eq!(
+            receiver.recv(&mut buffer).ok(),
+            Some(4),
+            "not a full buffer"
+        );
+
+        socket.note_send_error(ErrorKind::WouldBlock, Instant::now());
+        socket.send_to(b"lost", receiver.local_addr().unwrap());
+        assert!(receiver.recv(&mut buffer).is_err(), "sent during the pause");
+
+        std::thread::sleep(FULL_PAUSE);
+        socket.send_to(b"next", receiver.local_addr().unwrap());
+        assert_eq!(receiver.recv(&mut buffer).ok(), Some(4));
+        assert_eq!(buffer.get(..4), Some(&b"next"[..]));
+    }
 
     #[test]
     fn a_reader_queues_datagrams_from_its_socket() {

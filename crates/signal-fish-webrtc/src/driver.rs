@@ -133,6 +133,9 @@ impl Str0mDriver {
             reflexive: Vec::new(),
             stun: Vec::new(),
             stun_epoch: 0,
+            stun_names: None,
+            resolving: false,
+            resolve: system_resolve,
             routes: HashMap::new(),
         };
         Ok(Self {
@@ -219,13 +222,19 @@ impl WebRtcDriver for Str0mDriver {
             .flat_map(|server| server.urls.iter())
             .filter_map(|url| stun::stun_host_port(url))
             .collect();
-        let epoch = {
+        let start = {
             let mut core = lock(&self.core);
             core.stun_epoch = core.stun_epoch.wrapping_add(1);
             core.stun.clear();
-            core.stun_epoch
+            // A mapped address belongs to the servers that reported it: new
+            // peers do not offer it after the servers change.
+            core.reflexive.clear();
+            core.stun_names = (!targets.is_empty()).then(|| (core.stun_epoch, targets));
+            let start = core.stun_names.is_some() && !core.resolving;
+            core.resolving |= start;
+            start
         };
-        if targets.is_empty() {
+        if !start {
             return;
         }
         // Name resolution blocks, so it runs off the controller's task.
@@ -233,16 +242,9 @@ impl WebRtcDriver for Str0mDriver {
         let inbox = Arc::clone(&self.inbox);
         let spawned = std::thread::Builder::new()
             .name("signal-fish-webrtc stun".to_owned())
-            .spawn(move || {
-                let servers: Vec<SocketAddr> = targets
-                    .iter()
-                    .filter_map(|(host, port)| (host.as_str(), *port).to_socket_addrs().ok())
-                    .flatten()
-                    .collect();
-                lock(&core).start_stun(epoch, &servers, Instant::now());
-                net::wake(&inbox);
-            });
+            .spawn(move || resolve_stun_servers(&core, &inbox));
         if let Err(error) = spawned {
+            lock(&self.core).resolving = false;
             tracing::warn!(%error, "signal-fish-webrtc: no thread for STUN gathering");
         }
     }
@@ -389,12 +391,47 @@ struct Core {
     reflexive: Vec<Candidate>,
     stun: Vec<StunQuery>,
     stun_epoch: u64,
+    /// The latest STUN server names to resolve, with their epoch.
+    stun_names: Option<(u64, Vec<(String, u16)>)>,
+    /// A resolver thread runs. At most one runs per driver.
+    resolving: bool,
+    /// Resolves one STUN server name ([`system_resolve`]; tests change it).
+    resolve: fn(&str, u16) -> Vec<SocketAddr>,
     /// The peer whose connection accepted an ICE check from each remote
     /// address. str0m accepts a DTLS datagram only from a pair that already
     /// succeeded, so the first DTLS flight can arrive before this side's
     /// check on that pair succeeds; this map routes it to its connection
     /// instead of waiting for a DTLS retransmission (about one second).
     routes: HashMap<SocketAddr, PlayerId>,
+}
+
+/// Resolves the latest STUN server names until no new ones wait. One such
+/// thread runs per driver: names set during a slow lookup replace the
+/// waiting ones, so a run of plans starts no more threads.
+fn resolve_stun_servers(core: &Mutex<Core>, inbox: &Inbox) {
+    loop {
+        let (epoch, names, resolve) = {
+            let mut core = lock(core);
+            let Some((epoch, names)) = core.stun_names.take() else {
+                core.resolving = false;
+                return;
+            };
+            (epoch, names, core.resolve)
+        };
+        let servers: Vec<SocketAddr> = names
+            .iter()
+            .flat_map(|(host, port)| resolve(host, *port))
+            .collect();
+        lock(core).start_stun(epoch, &servers, Instant::now());
+        net::wake(inbox);
+    }
+}
+
+fn system_resolve(host: &str, port: u16) -> Vec<SocketAddr> {
+    (host, port)
+        .to_socket_addrs()
+        .map(Iterator::collect)
+        .unwrap_or_default()
 }
 
 fn channel_config(channel: Channel) -> ChannelConfig {
@@ -448,6 +485,7 @@ impl Core {
         self.data_events = 0;
         self.reflexive.clear();
         self.stun.clear();
+        self.stun_names = None;
         // A STUN thread that is still resolving names finds a new epoch.
         self.stun_epoch = self.stun_epoch.wrapping_add(1);
         self.routes.clear();
@@ -635,11 +673,18 @@ impl Core {
                 .get_mut(&id)
                 .map(|old| std::mem::take(&mut old.early_candidates))
                 .unwrap_or_default();
+            // A down edge still queued for the old connection is owed too:
+            // `remove_peer` drops queued output.
+            let queued_down = self.events.iter().find_map(|event| match event {
+                DriverEvent::Disconnected { peer, generation } if *peer == id => Some(*generation),
+                _ => None,
+            });
             let replaced = self
                 .peers
                 .get(&id)
                 .filter(|old| old.connected && !old.done)
-                .map(|old| old.generation);
+                .map(|old| old.generation)
+                .or(queued_down);
             // The remote side started again, so its old connection is gone:
             // end this one without a close notification.
             self.remove_peer(id, false);
@@ -1199,6 +1244,8 @@ fn event_peer(event: &DriverEvent) -> PlayerId {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -1278,6 +1325,132 @@ mod tests {
         }
         assert!(!b.handle().is_open(a_id, Channel::Reliable));
         assert_eq!(b.handle().channel_mode(a_id, Channel::Reliable), None);
+    }
+
+    fn first_offer(driver: &mut Str0mDriver) -> String {
+        loop {
+            match driver.poll() {
+                Some(DriverEvent::Signal {
+                    signal: PeerSignal::Offer(sdp),
+                    ..
+                }) => return sdp,
+                Some(_) => {}
+                None => panic!("no offer"),
+            }
+        }
+    }
+
+    #[test]
+    fn new_ice_servers_drop_the_mapped_address_of_the_old_ones() {
+        let mut driver = loopback();
+        {
+            let mut core = lock(&driver.core);
+            let base = core.sockets.first().unwrap().local();
+            core.add_reflexive("203.0.113.9:40000".parse().unwrap(), base);
+        }
+        driver.connect(PlayerId::new_v4(), None, true);
+        assert!(first_offer(&mut driver).contains("203.0.113.9"));
+
+        driver.set_ice_servers(&[]);
+        driver.connect(PlayerId::new_v4(), None, true);
+        assert!(!first_offer(&mut driver).contains("203.0.113.9"));
+    }
+
+    static RESOLVING: AtomicUsize = AtomicUsize::new(0);
+    static MOST_RESOLVING: AtomicUsize = AtomicUsize::new(0);
+    static RESOLVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn slow_resolve(host: &str, _port: u16) -> Vec<SocketAddr> {
+        let now = RESOLVING.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        MOST_RESOLVING.fetch_max(now, Ordering::SeqCst);
+        lock(&RESOLVED).push(host.to_owned());
+        std::thread::sleep(Duration::from_millis(100));
+        RESOLVING.fetch_sub(1, Ordering::SeqCst);
+        Vec::new()
+    }
+
+    #[test]
+    fn ice_server_updates_share_one_resolver_that_takes_the_latest() {
+        let mut driver = loopback();
+        lock(&driver.core).resolve = slow_resolve;
+        for index in 0..10 {
+            driver.set_ice_servers(&[IceServer {
+                urls: vec![format!("stun:host{index}.invalid:3478")],
+                username: None,
+                credential: None,
+            }]);
+        }
+        let deadline = Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+        while lock(&driver.core).resolving {
+            assert!(Instant::now() < deadline, "the resolver did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let resolved = lock(&RESOLVED).clone();
+        assert_eq!(MOST_RESOLVING.load(Ordering::SeqCst), 1, "{resolved:?}");
+        assert!(resolved.len() <= 2, "{resolved:?}");
+        assert_eq!(resolved.last().map(String::as_str), Some("host9.invalid"));
+    }
+
+    #[test]
+    fn a_new_offer_keeps_a_down_edge_that_is_still_queued() {
+        let (mut a, mut b) = (loopback(), loopback());
+        let (a_id, b_id) = (PlayerId::new_v4(), PlayerId::new_v4());
+        let generation = Some(SessionGeneration::new_v4());
+        a.connect(b_id, generation, true);
+        b.connect(a_id, generation, false);
+        let deadline = Instant::now().checked_add(Duration::from_secs(10)).unwrap();
+        let mut connected = 0_u8;
+        while connected < 2 {
+            assert!(Instant::now() < deadline, "the pair never connected");
+            while let Some(event) = a.poll() {
+                match event {
+                    DriverEvent::Signal { signal, .. } => b.on_signal(a_id, generation, signal),
+                    DriverEvent::Connected { .. } => connected = connected.saturating_add(1),
+                    _ => {}
+                }
+            }
+            while let Some(event) = b.poll() {
+                match event {
+                    DriverEvent::Signal { signal, .. } => a.on_signal(b_id, generation, signal),
+                    DriverEvent::Connected { .. } => connected = connected.saturating_add(1),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // B's reliable channel closed, and the controller has not polled
+        // the down edge yet.
+        {
+            let mut core = lock(&b.core);
+            core.peers.get_mut(&a_id).unwrap().connected = false;
+            core.events.push_back(DriverEvent::Disconnected {
+                peer: a_id,
+                generation,
+            });
+        }
+        // A new offer reaches B as A's: the remote side started again.
+        let mut other = loopback();
+        other.connect(b_id, generation, true);
+        let Some(DriverEvent::Signal {
+            signal: offer @ PeerSignal::Offer(_),
+            ..
+        }) = other.poll()
+        else {
+            panic!("an offer")
+        };
+        b.on_signal(a_id, generation, offer);
+
+        let edges: Vec<&str> = std::iter::from_fn(|| b.poll())
+            .filter_map(|event| match event {
+                DriverEvent::Disconnected { .. } => Some("down"),
+                DriverEvent::Signal {
+                    signal: PeerSignal::Answer(_),
+                    ..
+                } => Some("answer"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edges, ["down", "answer"]);
     }
 
     #[test]

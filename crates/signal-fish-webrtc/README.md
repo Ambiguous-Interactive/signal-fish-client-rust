@@ -112,7 +112,14 @@ The driver binds one UDP socket for each local address and offers it as a
 host candidate: by default the address of the default IPv4 and IPv6 route,
 or the addresses in `DriverConfig::with_local_addresses`. It asks each `stun:`
 server of the session plan for a server-reflexive candidate and sends that
-candidate to the peer as a trickled `IceCandidate` signal.
+candidate to the peer as a trickled `IceCandidate` signal. A new session plan
+replaces the server list: new peers no longer offer a candidate from the old
+servers. One background thread per driver resolves the server names, and it
+resolves only the latest list.
+
+A send never blocks the controller for long: when a socket's send buffer is
+full, the driver drops datagrams for a short time, as a lost packet. ICE, DTLS
+and SCTP send them again.
 
 The driver does not use `turn:` servers. A pair that cannot connect directly
 (for example, two peers behind symmetric NATs) is reported disconnected after
