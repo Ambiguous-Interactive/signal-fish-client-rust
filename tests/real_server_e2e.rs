@@ -60,6 +60,12 @@ struct ServerGuard {
 }
 
 #[cfg(all(feature = "tls", feature = "token-binding"))]
+#[allow(deprecated)]
+fn test_rustls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[cfg(all(feature = "tls", feature = "token-binding"))]
 struct TlsFixture {
     directory: std::path::PathBuf,
     ca_certificate: std::path::PathBuf,
@@ -185,7 +191,6 @@ impl TlsFixture {
     }
 
     fn client_config(&self) -> std::sync::Arc<rustls::ClientConfig> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let certificate = rustls::pki_types::CertificateDer::from_pem_file(&self.ca_certificate)
             .expect("parse generated CA certificate");
         let mut roots = rustls::RootCertStore::empty();
@@ -193,7 +198,9 @@ impl TlsFixture {
             .add(certificate)
             .expect("trust generated token-binding server certificate");
         std::sync::Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(test_rustls_provider())
+                .with_safe_default_protocol_versions()
+                .expect("ring supports the default TLS versions")
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
@@ -212,7 +219,9 @@ impl TlsFixture {
         let private_key = rustls::pki_types::PrivateKeyDer::from_pem_file(&self.client_private_key)
             .expect("parse generated client private key");
         std::sync::Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(test_rustls_provider())
+                .with_safe_default_protocol_versions()
+                .expect("ring supports the default TLS versions")
                 .with_root_certificates(roots)
                 .with_client_auth_cert(vec![certificate], private_key)
                 .expect("configure generated client identity"),

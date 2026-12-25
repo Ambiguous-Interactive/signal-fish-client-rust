@@ -198,6 +198,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `wss://` connections with rustls 0.23.49 or later now send an X25519 key share first, so they connect to Signal Fish Server in one TLS round trip. A crypto provider that the application installs is unchanged. (#338)
 - Under `ProtocolViolationPolicy::Observe`, a `DeliveryReport` that delivery
   accountability refuses no longer starts a `zstd_stream` recovery. Only an
   accepted report records gaps, as in the C# SDK.
