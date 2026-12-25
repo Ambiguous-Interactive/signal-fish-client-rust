@@ -1215,7 +1215,7 @@ mod tests {
             // backend still delivers until the close event are handed over
             // after the clear.
             self.packets.clear();
-            self.packets.extend(self.inbound_after_close.drain(..));
+            self.packets.append(&mut self.inbound_after_close);
         }
 
         fn abort(&mut self) {

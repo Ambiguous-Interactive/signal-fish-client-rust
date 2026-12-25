@@ -111,9 +111,10 @@ zeroize = { version = "1.8", optional = true }
 tokio-tungstenite = { version = "0.30", optional = true }
 futures-util = { version = "0.3", optional = true, default-features = false, features = ["std", "sink"] }
 # Optional: rustls with the ring crypto provider for the `tls` feature. We call
-# `ring::default_provider().install_default()` in `connect_with_options` so the
-# wss:// path always has a provider — even when the dependency graph also pulls
-# rustls' aws_lc_rs provider, whose auto-detection otherwise panics on ambiguity.
+# `default_tls_provider().install_default()` in `connect_with_options` so the
+# wss:// path always has an X25519-first provider — even when the dependency
+# graph also pulls rustls' aws_lc_rs provider, whose auto-detection otherwise
+# panics on ambiguity.
 # 0.23.16 is the true minimum: `ResolvesClientCert::only_raw_public_keys`
 # first shipped there.
 rustls = { version = "0.23.16", default-features = false, features = ["ring"], optional = true }

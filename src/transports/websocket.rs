@@ -150,12 +150,31 @@ fn reject_unsatisfiable_client_fingerprint_requirement(
     Ok(())
 }
 
+/// ring with X25519, P-256, then P-384 key exchange.
+///
+/// rustls 0.23.49 sends one key share, for the first group, and its ring
+/// default lists P-384 first. A server that offers X25519 and P-256 then
+/// answers with a HelloRetryRequest, or chooses the slower P-384. Keep X25519
+/// first so `wss://` connects in one round trip. `ring::default_provider` is
+/// deprecated in 0.23.48 because ring has no post-quantum key exchange; the
+/// SDK still uses ring because the `tls` feature enables only that provider.
+#[cfg(feature = "tls")]
+#[allow(deprecated)]
+fn default_tls_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
+    provider
+}
+
 #[cfg(feature = "tls")]
 fn install_tls_provider() {
     use std::sync::Once;
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // `install_default` fails when an application already installed a
+        // provider. Leave that provider unchanged.
+        let _ = default_tls_provider().install_default();
     });
 }
 
@@ -1846,6 +1865,15 @@ mod tests {
     use std::task::{Wake, Waker};
     use tokio::io::AsyncWriteExt;
 
+    #[cfg(feature = "tls")]
+    fn test_tls_client_config() -> rustls::ClientConfig {
+        rustls::ClientConfig::builder_with_provider(Arc::new(default_tls_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("the SDK provider must support the default TLS versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth()
+    }
+
     #[test]
     fn websocket_transport_is_send() {
         fn assert_send<T: Send>() {}
@@ -1944,11 +1972,7 @@ mod tests {
     #[test]
     fn custom_tls_tracking_clones_even_when_resolver_reports_no_certificates() {
         install_tls_provider();
-        let config = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-        );
+        let config = Arc::new(test_tls_client_config());
         let (wrapped, tracker) = ClientCertificateFingerprintTracker::wrap(config.clone());
         assert!(!Arc::ptr_eq(&wrapped, &config));
         assert!(!wrapped.client_auth_cert_resolver.has_certs());
@@ -2250,11 +2274,7 @@ mod tests {
     #[cfg(all(feature = "tls", not(feature = "token-binding")))]
     #[tokio::test]
     async fn required_client_fingerprint_fails_closed_without_the_feature_on_custom_tls() {
-        let tls_config = std::sync::Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-        );
+        let tls_config = std::sync::Arc::new(test_tls_client_config());
         let result = WebSocketTransport::connect_with_tls_config(
             "not-a-valid-url",
             WebSocketConnectOptions::new().with_require_client_fingerprint(true),
@@ -2274,11 +2294,7 @@ mod tests {
     async fn required_client_fingerprint_fails_fast_without_token_binding_on_custom_tls() {
         // Disabled token binding produces no proofs, so the requirement is
         // unsatisfiable and must be rejected before network I/O.
-        let tls_config = std::sync::Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-        );
+        let tls_config = std::sync::Arc::new(test_tls_client_config());
         let result = WebSocketTransport::connect_with_tls_config(
             "not-a-valid-url",
             WebSocketConnectOptions::new()
@@ -2672,11 +2688,7 @@ mod tests {
             let _dropped = ws.next().await;
         });
 
-        let tls_config = std::sync::Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-        );
+        let tls_config = std::sync::Arc::new(test_tls_client_config());
         let result = WebSocketTransport::connect_with_tls_config(
             &format!("ws://{addr}"),
             required_token_binding_options().with_require_client_fingerprint(true),
@@ -2737,11 +2749,7 @@ mod tests {
             let _dropped = second.next().await;
         });
 
-        let tls_config = std::sync::Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-        );
+        let tls_config = std::sync::Arc::new(test_tls_client_config());
         let result = WebSocketTransport::connect_with_tls_config(
             &format!("ws://{addr}"),
             WebSocketConnectOptions::new()
@@ -4246,11 +4254,7 @@ mod tests {
         })
         .await;
         install_tls_provider();
-        let tls_config = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-        );
+        let tls_config = Arc::new(test_tls_client_config());
         let options = WebSocketConnectOptions::new().with_max_inbound_message_size(Some(256));
         let mut transport = WebSocketTransport::connect_with_tls_config(&url, options, tls_config)
             .await
